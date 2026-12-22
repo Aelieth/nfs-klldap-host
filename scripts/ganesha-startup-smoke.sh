@@ -24,6 +24,8 @@ set -uo pipefail
 
 # Expected custom package version; override when gating a different uplift.
 EXPECT_VERSION="${EXPECT_VERSION:-9.13-1+klldap4}"
+# Release gate: set to the version being released (-e EXPECT_APP_VERSION=1.1).
+EXPECT_APP_VERSION="${EXPECT_APP_VERSION:-}"
 
 pass=0; fail=0
 ok()  { echo "PASS: $*"; pass=$((pass+1)); }
@@ -34,6 +36,15 @@ v="$(dpkg-query -W -f='${Version}' nfs-ganesha)"
 [ "$v" = "$EXPECT_VERSION" ] && ok "nfs-ganesha $v" || bad "unexpected version: $v (expected $EXPECT_VERSION)"
 vv="$(dpkg-query -W -f='${Version}' nfs-ganesha-vfs)"
 [ "$vv" = "$EXPECT_VERSION" ] && ok "nfs-ganesha-vfs $vv" || bad "unexpected vfs version: $vv (expected $EXPECT_VERSION)"
+
+app="$(nfs-klldap-config --version 2>&1 | head -1 | grep -oE 'v[^ ]+( \([0-9a-f]+\))?' | head -1)"
+if [ -n "$EXPECT_APP_VERSION" ]; then
+    # 1.1 accepts 1.1 (built from the branch) and 1.1.0 (built from the tag).
+    want="^v${EXPECT_APP_VERSION//./\\.}(\.[0-9]+)? \([0-9a-f]+\)\$"
+    [[ "$app" =~ $want ]] && ok "nfs-klldap-host $app" || bad "the image calls itself '$app' (expected $EXPECT_APP_VERSION and a commit)"
+else
+    case "$app" in ""|v0.0.1*) bad "the image calls itself '$app'" ;; *) ok "nfs-klldap-host $app" ;; esac
+fi
 
 echo "== [2] binary provenance =="
 ganesha.nfsd -v 2>&1 | head -2

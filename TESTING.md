@@ -34,7 +34,7 @@ Run after a `docker build` when changing packaging, generator, or entrypoint.
 
 | Script | Proves |
 |--------|--------|
-| `scripts/ganesha-startup-smoke.sh` | Custom package identity (`+klldap4`), no MSPAC stub / no wbclient, POSIX-ACL backend present, daemon on 2049, VFS FSAL, GSS principal, clean NOACL export startup |
+| `scripts/ganesha-startup-smoke.sh` | The image shows the right version (for a release add `-e EXPECT_APP_VERSION=1.1`), custom package identity (`+klldap4`), no MSPAC stub / no wbclient, POSIX-ACL backend present, daemon on 2049, VFS FSAL, GSS principal, clean NOACL export startup |
 | `scripts/ganesha-export-reload-smoke.sh` | Export reread / reload path survives without client-visible hard fail |
 | `scripts/ganesha-log-audit.sh` | Startup / identity log contracts (no forbidden noise, expected idmap chain) |
 | `scripts/ganesha-chain-preflight.sh` | Before a Fedora mount: `UseGetpwnam`, idhelper materialize of a sample principal |

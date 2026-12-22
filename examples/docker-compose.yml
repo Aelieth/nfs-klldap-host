@@ -33,14 +33,14 @@ services:
 
     volumes:
       # Bind host parent dir(s) to container_root; see docs/ganesha-architecture.md for host_path mapping.
-      - /media/:/export:rw
-      - ./config:/config:rw
+      - /media/:/export:rw,z
+      - ./config:/config:rw,z
       # Keytab. If you have no file yet, or do not use KLLDAP, remove the next line:
       # Docker creates a folder in place of a missing file.
       - ./secrets/krb5.keytab:/etc/krb5.keytab:ro
       # NFSv4 client recovery state (RecoveryBackend=fs): persists across
       # container recreation so clients reclaim locks/opens through grace.
-      - ./ganesha-recovery:/var/lib/nfs/ganesha:rw
+      - ./ganesha-recovery:/var/lib/nfs/ganesha:rw,z
 
     environment:
       # Optional env overrides for core nfs-klldap.conf options (env wins; only NFS_KLLDAP_* prefixed forms).
@@ -61,9 +61,9 @@ services:
 
 # Example volume addition for HOST_NFS (add alongside the existing ones):
 #    volumes:
-#      - /etc/ganesha:/etc/ganesha:rw   # host Ganesha reads our exports.d fragments
-#      - /media/SSD-01:/export:rw
-#      - ./config:/config:rw
+#      - /etc/ganesha:/etc/ganesha:rw   # host Ganesha reads our exports.d fragments; SELinux label host-managed (no :z)
+#      - /media/SSD-01:/export:rw,z
+#      - ./config:/config:rw,z
 #      - ./secrets/krb5.keytab:/etc/krb5.keytab:ro
 #
 # The same keytab with nfs/ principals must be visible to the *host* ganesha.nfsd

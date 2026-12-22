@@ -49,9 +49,9 @@
      --network=host \
      --uts=host \
      --cap-add SYS_ADMIN --cap-add DAC_READ_SEARCH \
-     -v /path/to/config:/config \
-     -v /media/:/export \
-     -v /path/to/ganesha-recovery:/var/lib/nfs/ganesha \
+     -v /path/to/config:/config:z \
+     -v /media/:/export:z \
+     -v /path/to/ganesha-recovery:/var/lib/nfs/ganesha:z \
      aelieth/nfs-klldap-host:1.1
    ```
 

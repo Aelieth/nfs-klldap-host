@@ -16,7 +16,7 @@ See [examples/docker-compose.yml](../../examples/docker-compose.yml).
 | `SYS_ADMIN` | Serving your folders |
 | `DAC_READ_SEARCH` | Walking folders with strict permissions |
 
-Do not set `user:`. Do not use user namespace remapping: the numbers on disk must be the same inside and outside. Add `:Z` to volumes on SELinux.
+Do not set `user:`. Do not use user namespace remapping: the numbers on disk must be the same inside and outside. On SELinux, add `:z` to the persistent volumes (`/config`, `/export`, the Ganesha recovery dir) so a recreated container can read a volume an earlier one wrote (needed for upgrades); the keytab stays `:ro`.
 
 ## First run
 
@@ -148,9 +148,9 @@ Use this if the Docker host runs NFS itself. The container gives you the WebUI a
 
 ```yaml
 volumes:
-  - /etc/ganesha:/etc/ganesha:rw   # the host's server reads these files
-  - /media/SSD-01:/export:rw
-  - ./config:/config:rw
+  - /etc/ganesha:/etc/ganesha:rw   # the host's server reads these files; its SELinux label is host-managed (no :z)
+  - /media/SSD-01:/export:rw,z
+  - ./config:/config:rw,z
   - ./secrets/krb5.keytab:/etc/krb5.keytab:ro
 environment:
   - HOST_NFS=true

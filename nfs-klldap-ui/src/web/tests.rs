@@ -2036,18 +2036,45 @@ container_path = "{}"
     .await;
     assert!(cmd.contains("chown 0:0"), "typed nobody/root must chown 0:0, got: {cmd}");
 
-    // 3) Untouched owner fields keep the directory's current ownership
-    //    (never a hardcoded default).
-    let md = std::fs::metadata(&real_root).unwrap();
-    let (cur_uid, cur_gid) = (md.uid(), md.gid());
+    // 3) Blank owner/group fields mean "keep" — no chown is run (neither on the
+    //    top folder nor on children during a recursive apply). Partial blank
+    //    changes only the specified field.
+    let _ = std::fs::metadata(&real_root).unwrap().uid();
     let cmd = post_and_get_cmd(format!(
-        "path={p}&owner_user=&owner_group=&mode=0770&owner_user_uid=&owner_group_gid="
+        "path={p}&owner_user=&owner_group=&mode=0770&owner_user_uid=&owner_group_gid=&recursive_scope=all"
     ))
     .await;
     assert!(
-        cmd.contains(&format!("chown {cur_uid}:{cur_gid}")),
-        "blank owner fields must keep current {cur_uid}:{cur_gid}, got: {cmd}"
+        !cmd.contains("chown"),
+        "blank owner+group must omit chown so child ownership stays untouched, got: {cmd}"
     );
+    let cmd_user_only = post_and_get_cmd(format!(
+        "path={p}&owner_user=nobody&owner_group=&mode=0770&owner_user_uid=&owner_group_gid="
+    ))
+    .await;
+    assert!(
+        cmd_user_only.contains("chown 0: "),
+        "blank group with explicit owner must only chown owner, got: {cmd_user_only}"
+    );
+
+    // Malformed mode must be rejected without running apply.
+    let bad_req = add_session_cookie(
+        Request::builder()
+            .method("POST")
+            .uri("/apply")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "path={p}&owner_user=&owner_group=&mode=notoctal&owner_user_uid=&owner_group_gid="
+            )))
+            .unwrap(),
+        &token,
+    );
+    let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+    let bad_body = String::from_utf8_lossy(
+        &axum::body::to_bytes(bad_resp.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .into_owned();
+    assert!(bad_body.contains("Invalid permission mode"), "{bad_body}");
 
     // 4) Directory modes normalize r-implies-x (an r-without-x dir lists
     //    as empty over NFS — round-4 users share at 0776): 0776 applies
@@ -3815,4 +3842,83 @@ async fn sys_shares_carry_a_warning_that_matches_their_squash() {
     let manifest = send_as(&app, &token, "/client-manifest.json", None).await;
     assert!(manifest.contains(r#""security":"sys""#), "{manifest}");
     assert!(!manifest.contains("kerberos"), "an unexported share is not offered: {manifest}");
+}
+
+#[tokio::test]
+async fn settings_save_shares_uses_orig_name_for_delete_add_rename_and_root_id_squash() {
+    let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    let cp = state.config_path.clone();
+    std::fs::write(
+        &cp,
+        r#"ldap_uri = "ldaps://klldap.test:6360"
+[storage]
+container_root = "/export"
+[sssd]
+ldap_default_bind_dn = "uid=admin,ou=people,dc=test,dc=com"
+ldap_default_authtok = "sekret"
+
+[[shares]]
+name = "a"
+host_path = "/media/a"
+container_path = "/export/a"
+source_path = "/export/src-a"
+
+[[shares]]
+name = "b"
+host_path = "/media/b"
+container_path = "/export/b"
+source_path = "/export/src-b"
+squash = "root_id_squash"
+
+[[shares]]
+name = "c"
+host_path = "/media/c"
+container_path = "/export/c"
+collab_group = "teamc"
+"#,
+    )
+    .unwrap();
+    let token = state.auth.create_privileged_session("localhost");
+    let app = router(state);
+
+    // Delete A and C, rename B -> B2 (carrying share_orig_name=b), and add brand-new D (blank orig_name).
+    let form = "share_orig_name_0=b&share_name_0=b2&share_host_0=%2Fmedia%2Fb&share_container_path_0=%2Fexport%2Fb&share_rw_0=true\
+                &share_orig_name_1=&share_name_1=d&share_host_1=%2Fmedia%2Fd&share_container_path_1=%2Fexport%2Fd&share_rw_1=true&share_root_squash_1=on";
+    let req = add_session_cookie(
+        Request::builder()
+            .method("POST")
+            .uri("/settings/save-shares")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap(),
+        &token,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cfg = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
+    assert_eq!(cfg.shares.len(), 2);
+    assert_eq!(cfg.shares[0].name, "b2");
+    assert_eq!(cfg.shares[0].source_path.as_deref(), Some("/export/src-b"));
+    assert_eq!(cfg.shares[0].squash.as_deref(), Some("root_id_squash"));
+    assert_eq!(cfg.shares[1].name, "d");
+    assert_eq!(cfg.shares[1].source_path, None);
+    assert_eq!(cfg.shares[1].collab_group, None);
+    assert_eq!(cfg.shares[1].squash.as_deref(), Some("root_squash"));
+
+    // Core Auto mode for ganesha.default_security resets explicit krb5 back to krb5p.
+    let raw = std::fs::read_to_string(&cp).unwrap();
+    std::fs::write(&cp, format!("{raw}\n[ganesha]\ndefault_security = \"krb5\"\n")).unwrap();
+    let req = add_session_cookie(
+        Request::builder()
+            .method("POST")
+            .uri("/settings/save")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("ganesha_default_security_present=1"))
+            .unwrap(),
+        &token,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cfg = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
+    assert_eq!(cfg.ganesha.default_security, "krb5p");
 }

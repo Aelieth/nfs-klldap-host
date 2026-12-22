@@ -335,6 +335,7 @@
                 {% if host_nfs_mode %}
                 <div class="derived-note">host-managed (NFS server runs outside this container)</div>
                 {% else %}
+                <input type="hidden" name="ganesha_default_security_present" value="1">
                 <input type="checkbox" name="override_ganesha_default_security" id="override_ganesha_default_security" value="true" {% if override_ganesha_default_security %}checked{% endif %} hidden>
                 {% endif %}
               </div>
@@ -685,10 +686,19 @@
     // Password fields and maintenance buttons never ride a save form.
     if (t.closest && t.closest('[data-nosave]')) return;
     if (t.closest && t.closest('#shares-container')) {
-      if (t.dataset.f === 'name') {
+      if (t.dataset.f === 'pseudo_path') {
+        t.dataset.manual = t.value.trim() ? '1' : '';
+      } else if (t.dataset.f === 'name') {
         const card = t.closest('.share-card-ed');
         const ps = card.querySelector('[data-f="pseudo_path"]');
-        if (ps && !ps.disabled && !ps.value.trim() && t.value.trim()) ps.value = '/' + t.value.trim();
+        if (ps && !ps.disabled && !ps.dataset.manual) {
+          const cur = ps.value.trim();
+          const prev = t.dataset.prevName || '';
+          if (!cur || (prev && cur === '/' + prev)) {
+            ps.value = t.value.trim() ? '/' + t.value.trim() : '';
+          }
+        }
+        t.dataset.prevName = t.value.trim();
       }
       buildToml();
     }

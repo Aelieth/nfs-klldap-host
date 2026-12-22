@@ -52,6 +52,16 @@ impl ShareHandle {
         Ok((child, meta))
     }
 
+    /// Opens one direct non-symlink child in this directory without moving
+    /// `self`. Links are rejected with `LINK_REFUSED`.
+    pub fn open_child(&self, name: &OsStr) -> io::Result<Self> {
+        let (child, meta) = self.child_or_link(name)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::other(LINK_REFUSED));
+        }
+        Ok(child)
+    }
+
     /// Opens `rel` below this directory, one name at a time. Any link on the
     /// way, or at the end, is an error.
     pub fn descend(self, rel: &Path) -> io::Result<Self> {

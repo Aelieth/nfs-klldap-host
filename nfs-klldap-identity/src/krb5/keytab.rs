@@ -53,23 +53,41 @@ pub fn read_keytab_realms(keytab_path: &Path) -> Vec<String> {
 }
 
 /// (principal without realm, realm) of every entry in a version 5.2 keytab,
-/// never the keys. Stops at the first entry that does not fit the file.
+/// never the keys. Validates the full MIT v5.2 entry layout (principal +
+/// name_type + timestamp + vno8 + keytype + keylen + key bytes) and rejects
+/// empty realms or components. Stops at the first entry that does not fit.
 pub fn keytab_principals(bytes: &[u8]) -> Vec<(String, String)> {
     fn text(entry: &[u8], at: &mut usize) -> Option<String> {
         let len = u16::from_be_bytes(entry.get(*at..*at + 2)?.try_into().ok()?) as usize;
+        if len == 0 {
+            return None;
+        }
         let value = entry.get(*at + 2..*at + 2 + len)?;
         *at += 2 + len;
         String::from_utf8(value.to_vec()).ok()
     }
     fn principal(entry: &[u8]) -> Option<(String, String)> {
-        // A 16-bit component count, the realm, then the components.
+        // MIT v5.2 entry: component count (2), realm, components,
+        // name_type (4), timestamp (4), vno8 (1), keytype (2), keylen (2),
+        // key[keylen], plus optional 32-bit vno / flags tail.
         let count = u16::from_be_bytes(entry.get(..2)?.try_into().ok()?);
+        if count == 0 {
+            return None;
+        }
         let mut at = 2;
         let realm = text(entry, &mut at)?;
         let parts = (0..count)
             .map(|_| text(entry, &mut at))
             .collect::<Option<Vec<_>>>()?;
-        (!parts.is_empty()).then(|| (parts.join("/"), realm))
+        // Validate name_type(4) + timestamp(4) + vno8(1) + keytype(2) + keylen(2).
+        let keylen_off = at.checked_add(11)?;
+        let keylen = u16::from_be_bytes(entry.get(keylen_off..keylen_off + 2)?.try_into().ok()?)
+            as usize;
+        let key_end = keylen_off.checked_add(2)?.checked_add(keylen)?;
+        if keylen == 0 || key_end > entry.len() {
+            return None;
+        }
+        Some((parts.join("/"), realm))
     }
     let mut found = Vec::new();
     let Some(mut rest) = bytes.strip_prefix(&[5, 2]) else {
@@ -83,7 +101,10 @@ pub fn keytab_principals(bytes: &[u8]) -> Vec<(String, String)> {
         };
         rest = &after[entry.len()..];
         if size > 0 {
-            found.extend(principal(entry));
+            match principal(entry) {
+                Some(p) => found.push(p),
+                None => break,
+            }
         }
         if size == 0 {
             break;
@@ -146,9 +167,26 @@ pub fn read_keytab_nfs_principals(
     Ok(parse_klist_nfs_principals(&text))
 }
 
-/// Convenience wrapper using the default container keytab path.
-pub(crate) fn read_default_keytab_nfs_principals(include_timestamps: bool) -> Result<Vec<String>, String> {
-    read_keytab_nfs_principals(Path::new(DEFAULT_KEYTAB_PATH), include_timestamps)
+/// Pure-Rust read of `nfs/*@REALM` principals from a keytab file.
+fn read_keytab_nfs_principals_direct(keytab_path: &Path) -> Result<Vec<String>, String> {
+    let bytes = std::fs::read(keytab_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("keytab not found at {}", keytab_path.display())
+        } else {
+            format!("unable to read {}: {e}", keytab_path.display())
+        }
+    })?;
+    let mut found: Vec<String> = keytab_principals(&bytes)
+        .into_iter()
+        .filter(|(name, realm)| {
+            name.starts_with("nfs/")
+                && !name.chars().chain(realm.chars()).any(char::is_control)
+        })
+        .map(|(name, realm)| format!("{name}@{realm}"))
+        .collect();
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
 /// Rich keytab status for operator UIs and diagnostics.
@@ -161,12 +199,16 @@ pub struct KeytabInfo {
     pub alert: Option<String>,
 }
 
-/// Build keytab info and optional user-visible alert.
+/// Build keytab info and optional user-visible alert. Reads the keytab directly
+/// in pure Rust (honoring `NFS_KLLDAP_KEYTAB_PATH`, defaulting to `/etc/krb5.keytab`).
 pub fn get_keytab_info(expected_host: &str, expected_realm: &str) -> KeytabInfo {
     let expected_list = format_nfs_principal_list(expected_host, expected_realm);
-    let path = DEFAULT_KEYTAB_PATH;
+    let path = std::env::var("NFS_KLLDAP_KEYTAB_PATH")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_KEYTAB_PATH.to_string());
 
-    let (found, alert) = match read_default_keytab_nfs_principals(true) {
+    let (found, alert) = match read_keytab_nfs_principals_direct(Path::new(&path)) {
         Ok(principals) => {
             let matching: Vec<&String> = principals
                 .iter()
@@ -198,7 +240,7 @@ pub fn get_keytab_info(expected_host: &str, expected_realm: &str) -> KeytabInfo 
     };
 
     KeytabInfo {
-        keytab_path: path.to_string(),
+        keytab_path: path,
         expected_host: expected_host.to_string(),
         expected_realm: expected_realm.to_string(),
         found_nfs_principals: found,
@@ -315,5 +357,25 @@ KVNO Timestamp           Principal
             "aurora",
             "TEST.COM"
         ));
+    }
+
+    #[test]
+    fn keytab_principals_rejects_missing_key_tail_and_empty_components() {
+        // Principal header only, missing name_type/timestamp/vno/key bytes.
+        let mut hdr = (2u16).to_be_bytes().to_vec();
+        for part in ["TEST.COM", "nfs", "nas"] {
+            hdr.extend((part.len() as u16).to_be_bytes());
+            hdr.extend(part.as_bytes());
+        }
+        let mut bad = vec![5, 2];
+        bad.extend((hdr.len() as i32).to_be_bytes());
+        bad.extend(&hdr);
+        assert!(keytab_principals(&bad).is_empty(), "header without key block must be rejected");
+
+        // Empty component or empty realm must be rejected.
+        let empty_realm = [vec![5, 2], entry("", &["nfs", "nas"])].concat();
+        assert!(keytab_principals(&empty_realm).is_empty());
+        let empty_comp = [vec![5, 2], entry("TEST.COM", &["nfs", ""])].concat();
+        assert!(keytab_principals(&empty_comp).is_empty());
     }
 }

@@ -15,7 +15,7 @@ use rustls::pki_types::CertificateDer;
 use serde::Deserialize;
 
 use super::settings::{
-    build_settings_template, render_restarting_page, save_config_text,
+    build_settings_template_async, render_restarting_page, save_config_text,
     try_schedule_service_recycle,
 };
 use super::{require_auth, AppState, RecycleKind};
@@ -354,7 +354,7 @@ pub(crate) async fn trust_certificate(
     .await
     .unwrap_or_else(|_| Err("Something went wrong. Nothing was changed.".into()));
     if let Err(why) = stored {
-        let mut page = build_settings_template(&state, Some(user.0), Some(why));
+        let mut page = build_settings_template_async(&state, Some(user.0), Some(why)).await;
         page.message_is_error = true;
         return Ok(Html(page.render().unwrap_or_default()).into_response());
     }

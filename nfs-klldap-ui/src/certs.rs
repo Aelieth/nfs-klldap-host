@@ -154,8 +154,8 @@ fn write_self_signed_material(
 }
 
 fn external_tls_env_set() -> bool {
-    std::env::var("NFS_KLLDAP_WEBUI_TLS_CERT").is_ok()
-        && std::env::var("NFS_KLLDAP_WEBUI_TLS_KEY").is_ok()
+    let non_empty = |k: &str| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty());
+    non_empty("NFS_KLLDAP_WEBUI_TLS_CERT") && non_empty("NFS_KLLDAP_WEBUI_TLS_KEY")
 }
 
 pub(crate) fn is_managed_self_signed_path(cert_path: &Path, key_path: &Path) -> bool {

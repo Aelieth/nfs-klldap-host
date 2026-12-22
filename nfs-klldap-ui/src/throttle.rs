@@ -12,14 +12,10 @@ use crate::auth::token_hash;
 
 /// Tries without a wait, for somebody who mistypes.
 const FREE_TRIES: u32 = 5;
-/// Per-IP aggregate tries across distinct usernames before slowing down.
-const FREE_IP_TRIES: u32 = FREE_TRIES * 4;
 const MAX_WAIT: Duration = Duration::from_secs(30);
 const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
 /// Upper bound for memory: about 150 bytes for each entry.
 const MAX_ENTRIES: usize = 4096;
-/// Sentinel bucket for per-IP aggregate throttling across all usernames.
-const IP_AGGREGATE_ACCOUNT: &str = "\0ip-aggregate";
 
 /// The account is kept as a hash, so a long name takes no more room.
 type Key = (Option<IpAddr>, String);
@@ -49,21 +45,10 @@ impl Throttle {
     ) -> Result<(), Duration> {
         let mut tries = self.tries.lock().unwrap_or_else(|p| p.into_inner());
         let acct_key = key(client, account);
-        let ip_key = client.map(|ip| key(Some(ip), IP_AGGREGATE_ACCOUNT));
-
-        // Check both per-(IP, account) and per-IP aggregate limits before mutating.
         if let Some(wait) = remaining_wait(&tries, &acct_key, now, FREE_TRIES) {
             return Err(wait);
         }
-        if let Some(ref ik) = ip_key {
-            if let Some(wait) = remaining_wait(&tries, ik, now, FREE_IP_TRIES) {
-                return Err(wait);
-            }
-        }
         record_try(&mut tries, acct_key, now);
-        if let Some(ik) = ip_key {
-            record_try(&mut tries, ik, now);
-        }
         Ok(())
     }
 
@@ -71,9 +56,6 @@ impl Throttle {
     pub fn clear(&self, client: Option<IpAddr>, account: &str) {
         let mut tries = self.tries.lock().unwrap_or_else(|p| p.into_inner());
         tries.remove(&key(client, account));
-        if let Some(ip) = client {
-            tries.remove(&key(Some(ip), IP_AGGREGATE_ACCOUNT));
-        }
     }
 }
 
@@ -210,22 +192,26 @@ mod tests {
     }
 
     #[test]
-    fn dummy_username_flood_triggers_per_ip_throttle_and_keeps_throttled_target() {
+    fn dummy_username_flood_keeps_throttled_target_without_delaying_other_accounts() {
         let throttle = Throttle::default();
         let now = Instant::now();
         for _ in 0..FREE_TRIES {
             assert!(throttle.begin_at(now, ip(1), ADMIN).is_ok());
         }
         assert!(throttle.begin_at(now, ip(1), ADMIN).is_err());
-        // Rotating usernames from the same IP hits the aggregate cap.
-        let mut throttled = false;
-        for i in 0..(FREE_IP_TRIES + 5) {
-            if throttle.begin_at(now, ip(1), &format!("spray{i}")).is_err() {
-                throttled = true;
-                break;
-            }
+        // Flooding distinct dummy usernames from the same IP (e.g. shared proxy)
+        // must not evict the throttled target and must not delay innocent accounts.
+        for i in 0..(MAX_ENTRIES + 50) {
+            let at = now + Duration::from_millis(i as u64);
+            assert!(throttle.begin_at(at, ip(1), &format!("spray{i}")).is_ok());
         }
-        assert!(throttled, "per-IP aggregate throttle must stop username spraying");
-        assert!(throttle.begin_at(now, ip(2), ADMIN).is_ok(), "other IPs unaffected");
+        assert!(
+            throttle.begin_at(now + Duration::from_secs(1), ip(1), ADMIN).is_err(),
+            "throttled account must survive unthrottled dummy-name flood"
+        );
+        assert!(
+            throttle.begin_at(now + Duration::from_secs(1), ip(1), "innocent").is_ok(),
+            "innocent account behind a shared proxy IP must not be delayed"
+        );
     }
 }

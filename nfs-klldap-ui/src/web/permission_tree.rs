@@ -473,7 +473,8 @@ fn gate_outside_shares() -> AclGateView {
 /// true/false wins; unset (auto) turns ACL on only when the write probe proves
 /// the serve path — same decision generate makes.
 fn share_acl_gate(state: &AppState, host_path: &std::path::Path) -> AclGateView {
-    let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+    // Snapshot config out of the read lock before mountinfo/write probes run.
+    let cfg = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
     let Some(s) = best_share_for(&cfg, host_path) else {
         return gate_outside_shares();
     };
@@ -498,7 +499,8 @@ fn share_acl_gate(state: &AppState, host_path: &std::path::Path) -> AclGateView 
 /// re-checks the node so an ACL write can never land on a divergent
 /// (ACL-incapable or unverified) submount — the server-side 422 backstop.
 fn acl_apply_gate(state: &AppState, host_path: &std::path::Path) -> AclGateView {
-    let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+    // Snapshot config and fs out of their locks before mountinfo/write probes.
+    let cfg = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
     let Some(s) = best_share_for(&cfg, host_path) else {
         return gate_outside_shares();
     };
@@ -516,10 +518,8 @@ fn acl_apply_gate(state: &AppState, host_path: &std::path::Path) -> AclGateView 
     // The selected node's own mount then narrows it: a vfat/ntfs child under an
     // ACL share cannot store ACLs even though the share serves them. The write
     // probe needs a directory, so file targets probe their parent.
-    let node_real = {
-        let fs = state.fs.read().unwrap_or_else(|p| p.into_inner());
-        fs.node_container_path(host_path)
-    };
+    let fs = state.fs.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let node_real = fs.node_container_path(host_path);
     let node_path = node_real.unwrap_or_else(|| serve.clone());
     let node_dir = if node_path.is_dir() {
         node_path.clone()
@@ -776,7 +776,7 @@ pub(crate) async fn index(
 
 fn index_html(state: &AppState, current_user: String) -> String {
     let server = &state.keytab_hostname;
-    let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+    let cfg = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
     let snap =
         nfs_klldap_config::MountinfoSnapshot::capture(state.fs_probe_mountinfo_path.as_deref());
     let display_shares: Vec<ShareInfo> = cfg
@@ -958,15 +958,11 @@ pub(crate) async fn dir_perms(
         let path = path.clone();
         tokio::task::spawn_blocking(move || {
             let host = std::path::Path::new(&path);
-            let (meta, diag) = {
-                let fs = state.fs.read().unwrap_or_else(|p| p.into_inner());
-                (fs.get_node_meta(host), fs.diagnose_path(host))
-            };
+            let fs = state.fs.read().unwrap_or_else(|p| p.into_inner()).clone();
+            let meta = fs.get_node_meta(host);
+            let diag = fs.diagnose_path(host);
             let gate = share_acl_gate(&state, host);
-            let table = {
-                let fs = state.fs.read().unwrap_or_else(|p| p.into_inner());
-                fs.get_acl_table(host).unwrap_or_default()
-            };
+            let table = fs.get_acl_table(host).unwrap_or_default();
             (meta, diag, gate, table)
         })
         .await
@@ -994,11 +990,11 @@ pub(crate) async fn dir_perms(
     if let Some(m) = meta {
         let (owner, group, mode) = (m.uid, m.gid, m.mode);
         is_dir = m.is_dir;
-        let l = state.lldap.read().await.clone();
-        owner_display = friendly_user_label(&l, owner).await;
-        group_display = friendly_group_label(&l, group).await;
-        drop(l);
-        if !state.directory_in_use() {
+        if state.directory_in_use() {
+            let l = state.lldap.read().await.clone();
+            owner_display = friendly_user_label(&l, owner).await;
+            group_display = friendly_group_label(&l, group).await;
+        } else {
             (owner_display, group_display) = (owner.to_string(), group.to_string());
         }
         // Always carry the numeric ids — 0 included — so a root/nobody-owned
@@ -1042,7 +1038,12 @@ pub(crate) async fn dir_perms(
     let mut default_users: Vec<AclEntryView> = Vec::new();
     let mut default_groups: Vec<AclEntryView> = Vec::new();
     {
-        let l = state.lldap.read().await.clone();
+        let dir_on = state.directory_in_use();
+        let l = if dir_on {
+            Some(state.lldap.read().await.clone())
+        } else {
+            None
+        };
         for (default, line) in table
             .access
             .iter()
@@ -1053,7 +1054,10 @@ pub(crate) async fn dir_perms(
             let capped = eff != line.perms;
             match line.tag {
                 crate::privileged::AclTag::NamedUser(uid) => {
-                    let (name, unknown) = friendly_user_name(&l, uid).await;
+                    let (name, unknown) = match &l {
+                        Some(client) => friendly_user_name(client, uid).await,
+                        None => (String::new(), false),
+                    };
                     let view = AclEntryView {
                         name,
                         id: uid,
@@ -1065,7 +1069,10 @@ pub(crate) async fn dir_perms(
                     if default { default_users.push(view) } else { users.push(view) }
                 }
                 crate::privileged::AclTag::NamedGroup(gid) => {
-                    let (name, unknown) = friendly_group_name(&l, gid).await;
+                    let (name, unknown) = match &l {
+                        Some(client) => friendly_group_name(client, gid).await,
+                        None => (String::new(), false),
+                    };
                     let view = AclEntryView {
                         name,
                         id: gid,
@@ -1080,12 +1087,6 @@ pub(crate) async fn dir_perms(
                 // are pulled out below.
                 _ => {}
             }
-        }
-    }
-    if !state.directory_in_use() {
-        // The number is all there is, and the row already shows it.
-        for list in [&mut users, &mut groups, &mut default_users, &mut default_groups] {
-            list.iter_mut().for_each(|v| (v.name, v.unknown) = (String::new(), false));
         }
     }
     let mask = table.mask_of(false).map(|m| AclMaskView { r: m.r, w: m.w, x: m.x });
@@ -1321,36 +1322,39 @@ pub(crate) async fn apply_permissions(
             }
         }
     }
-    // Untouched fields keep the directory's current ownership.
-    if owner_uid.is_none() || group_gid.is_none() {
-        let meta = {
-            let fs = state.fs.read().unwrap_or_else(|p| p.into_inner());
-            fs.get_dir_meta(std::path::Path::new(&form.path))
-        };
-        match meta {
-            Some((cur_uid, cur_gid, _)) => {
-                owner_uid = owner_uid.or(Some(cur_uid));
-                group_gid = group_gid.or(Some(cur_gid));
-            }
-            None => {
-                return Ok(Html(
-                    r#"<div class="note-danger">Owner/group left blank and the directory's current ownership could not be read — nothing was changed.</div>"#
-                        .to_string(),
-                ));
-            }
+    // Blank owner or group stays None so chown leaves that field untouched on
+    // every entry in scope (including recursive applies — never overwriting
+    // child ownership with the parent directory's owner/group).
+    let mode_trimmed = form.mode.trim();
+    let mode = match u32::from_str_radix(mode_trimmed, 8).ok().filter(|&m| m <= 0o7777) {
+        Some(m) => m,
+        None => {
+            return Ok(Html(
+                r#"<div class="note-danger">Invalid permission mode — expected an octal value like 0755; nothing was changed.</div>"#
+                    .to_string(),
+            ));
         }
-    }
-    let (owner_uid, group_gid) = (owner_uid.unwrap(), group_gid.unwrap());
-    let mode = u32::from_str_radix(&form.mode, 8).unwrap_or(0o770);
+    };
     // A file target never recurses and never gets the fused-directory advisory.
     // The file panel exposes no scope radios; this is the server-side belt for
     // hand-crafted POSTs.
     let target_is_file = {
-        let fs = state.fs.read().unwrap_or_else(|p| p.into_inner());
-        fs.get_node_meta(std::path::Path::new(&form.path))
-            .map(|m| !m.is_dir)
-            .unwrap_or(false)
+        let fs = state.fs.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let path_owned = form.path.clone();
+        tokio::task::spawn_blocking(move || {
+            fs.get_node_meta(std::path::Path::new(&path_owned))
+                .map(|m| !m.is_dir)
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
     };
+    if target_is_file && mode & 0o7000 != 0 {
+        return Ok(Html(
+            r#"<div class="note-danger">Special bits (setuid/setgid/sticky) are not allowed on regular files — nothing was changed.</div>"#
+                .to_string(),
+        ));
+    }
     let scope = if target_is_file {
         crate::fs::ApplyScope::DirOnly
     } else {
@@ -1360,11 +1364,24 @@ pub(crate) async fn apply_permissions(
             _ => crate::fs::ApplyScope::DirOnly,
         }
     };
-    // Files in a recursive scope get the explicit File-options bits; a missing
-    // or malformed value falls back to the directory's r/w without execute
-    // (the safe default). Special bits never belong on files.
+    // Files in a recursive scope get the explicit File-options bits; an omitted
+    // value defaults to the directory's r/w without execute, while a malformed
+    // value is rejected rather than silently rewritten. Special bits never belong on files.
     let file_mode = if scope != crate::fs::ApplyScope::DirOnly {
-        let fm = u32::from_str_radix(&form.file_mode, 8).unwrap_or(mode & 0o666);
+        let fm_trimmed = form.file_mode.trim();
+        let fm = if fm_trimmed.is_empty() {
+            mode & 0o666
+        } else {
+            match u32::from_str_radix(fm_trimmed, 8).ok().filter(|&m| m <= 0o7777) {
+                Some(m) => m,
+                None => {
+                    return Ok(Html(
+                        r#"<div class="note-danger">Invalid file mode — expected an octal value like 0660; nothing was changed.</div>"#
+                            .to_string(),
+                    ));
+                }
+            }
+        };
         if fm & !0o777 != 0 {
             return Ok(Html(
                 r#"<div class="note-danger">File mode may only contain read/write/execute bits — special bits (setuid/setgid/sticky) are not allowed on files; nothing was changed.</div>"#
@@ -1399,7 +1416,13 @@ pub(crate) async fn apply_permissions(
             // refuse ACL mutations outright, probed on the node's own mount —
             // a stale panel or hand-built POST can never smuggle ACL writes
             // into a POSIX apply.
-            let gate = acl_apply_gate(&state, std::path::Path::new(&form.path));
+            let gate_state = state.clone();
+            let gate_path = form.path.clone();
+            let gate = tokio::task::spawn_blocking(move || {
+                acl_apply_gate(&gate_state, std::path::Path::new(&gate_path))
+            })
+            .await
+            .unwrap_or_else(|_| gate_outside_shares());
             if !gate.editable {
                 return Ok(Html(format!(
                     r#"<div class="note-danger">ACL editing is not available here: {} — nothing was changed.</div>"#,
@@ -1420,26 +1443,31 @@ pub(crate) async fn apply_permissions(
                         .to_string(),
                 ));
             }
-            // Principal resolution mirrors /acl-apply: numeric id wins, then
-            // the typed name via LDAP; the mask op has no principal at all.
-            let mut id: u32 = spec.id.trim().parse().unwrap_or(0);
-            if id == 0 && op != "mask" && !spec.name.trim().is_empty() {
+            // Principal resolution mirrors /acl-apply: numeric id wins (0 is
+            // valid for root/nobody), then the typed name via LDAP when active;
+            // the mask op has no principal at all.
+            let mut id: Option<u32> = spec.id.trim().parse::<u32>().ok();
+            if id.is_none() && op != "mask" && !spec.name.trim().is_empty() {
                 if let Some(stripped) =
                     crate::ldap::LdapClient::normalize_editor_search_query(Some(&spec.name))
                 {
-                    let lldap = state.lldap.read().await.clone();
                     if let Ok(n) = stripped.parse::<u32>() {
-                        id = n;
-                    } else if is_user {
-                        if let Some((uid, _)) = lldap.resolve_user(&stripped).await {
-                            id = uid as u32;
+                        id = Some(n);
+                    } else if name_is_zero(&stripped) {
+                        id = Some(0);
+                    } else if state.directory_in_use() {
+                        let lldap = state.lldap.read().await.clone();
+                        if is_user {
+                            if let Some((uid, _)) = lldap.resolve_user(&stripped).await {
+                                id = Some(uid as u32);
+                            }
+                        } else if let Some((gid, _)) = lldap.resolve_group(&stripped).await {
+                            id = Some(gid as u32);
                         }
-                    } else if let Some((gid, _)) = lldap.resolve_group(&stripped).await {
-                        id = gid as u32;
                     }
                 }
             }
-            if id == 0 && op != "mask" {
+            if id.is_none() && op != "mask" {
                 let safe_name = escape_html(&spec.name);
                 return Ok(Html(format!(
                     r#"<div class="note-danger">Could not resolve ACL principal "{}" (unknown name or invalid id) — nothing was changed.</div>"#,
@@ -1475,41 +1503,49 @@ pub(crate) async fn apply_permissions(
             "note: the directory mode applies as {dir_mode:o} — read implies execute on directories (r-without-x lists as empty over NFS)"
         )
     });
-    let cmd = if target_is_file {
-        format!(
-            "chown {uid}:{gid} {path}\nchmod {mode:o} {path}",
-            uid = owner_uid,
-            gid = group_gid,
-            path = form.path,
-            mode = mode
-        )
+    let chown_spec = match (owner_uid, group_gid) {
+        (Some(u), Some(g)) => Some(format!("{u}:{g}")),
+        (Some(u), None) => Some(format!("{u}:")),
+        (None, Some(g)) => Some(format!(":{g}")),
+        (None, None) => None,
+    };
+    let mut cmd_lines: Vec<String> = Vec::new();
+    if target_is_file {
+        if let Some(ref spec) = chown_spec {
+            cmd_lines.push(format!("chown {spec} {}", form.path));
+        }
+        cmd_lines.push(format!("chmod {mode:o} {}", form.path));
     } else {
         match scope {
-            crate::fs::ApplyScope::All => format!(
-                "chown {uid}:{gid} -R {path}\nchmod -R dirs={mode:o} files={fm:o} {path}",
-                uid = owner_uid,
-                gid = group_gid,
-                path = form.path,
-                mode = mode,
-                fm = file_mode.unwrap_or(mode & 0o666)
-            ),
-            crate::fs::ApplyScope::ImmediateFiles => format!(
-                "chown {uid}:{gid} {path} (+ files directly inside)\nchmod dirs={mode:o} files={fm:o} {path} (single directory)",
-                uid = owner_uid,
-                gid = group_gid,
-                path = form.path,
-                mode = mode,
-                fm = file_mode.unwrap_or(mode & 0o666)
-            ),
-            crate::fs::ApplyScope::DirOnly => format!(
-                "chown {uid}:{gid} {path}\nchmod {mode:o} {path} (directory only)",
-                uid = owner_uid,
-                gid = group_gid,
-                path = form.path,
-                mode = mode
-            ),
+            crate::fs::ApplyScope::All => {
+                if let Some(ref spec) = chown_spec {
+                    cmd_lines.push(format!("chown {spec} -R {}", form.path));
+                }
+                cmd_lines.push(format!(
+                    "chmod -R dirs={mode:o} files={:o} {}",
+                    file_mode.unwrap_or(mode & 0o666),
+                    form.path
+                ));
+            }
+            crate::fs::ApplyScope::ImmediateFiles => {
+                if let Some(ref spec) = chown_spec {
+                    cmd_lines.push(format!("chown {spec} {} (+ files directly inside)", form.path));
+                }
+                cmd_lines.push(format!(
+                    "chmod dirs={mode:o} files={:o} {} (single directory)",
+                    file_mode.unwrap_or(mode & 0o666),
+                    form.path
+                ));
+            }
+            crate::fs::ApplyScope::DirOnly => {
+                if let Some(ref spec) = chown_spec {
+                    cmd_lines.push(format!("chown {spec} {}", form.path));
+                }
+                cmd_lines.push(format!("chmod {mode:o} {} (directory only)", form.path));
+            }
         }
-    };
+    }
+    let cmd = cmd_lines.join("\n");
     let cmd = match mode_warning {
         Some(w) => format!("{cmd}\n{w}"),
         None => cmd,
@@ -1894,7 +1930,7 @@ pub(crate) async fn cancel_apply(
 struct AclOpInput<'a> {
     op: &'a str,
     is_user: bool,
-    id: u32,
+    id: Option<u32>,
     /// Pre-parsed principals for delete (may be empty — a lone id falls back).
     delete_kinds: Vec<crate::privileged::AclEntryKind>,
     perms: &'a str,
@@ -1925,10 +1961,12 @@ fn build_acl_modification(
     let fuse_dir = |p: crate::privileged::AclPerms| {
         if node_is_dir { p.dir_r_implies_x() } else { p }
     };
-    let kind = if is_user {
-        crate::privileged::AclEntryKind::User(id)
-    } else {
-        crate::privileged::AclEntryKind::Group(id)
+    let kind_for = |num: u32| {
+        if is_user {
+            crate::privileged::AclEntryKind::User(num)
+        } else {
+            crate::privileged::AclEntryKind::Group(num)
+        }
     };
     if op == "mask" {
         let pstr = if perms.trim().is_empty() { "r--".to_string() } else { perms.trim().to_string() };
@@ -1941,6 +1979,8 @@ fn build_acl_modification(
             c,
         ))
     } else if op == "add" || op == "edit" || op == "set" {
+        let id = id?;
+        let kind = kind_for(id);
         let pstr = if perms.trim().is_empty() { "r--".to_string() } else { perms.trim().to_string() };
         let lit = crate::privileged::AclPerms::from_str(&pstr);
         let fused = fuse_dir(lit.clone());
@@ -1958,8 +1998,10 @@ fn build_acl_modification(
             c,
         ))
     } else if op == "delete" || op == "del" {
-        if delete_kinds.is_empty() && id > 0 {
-            delete_kinds.push(kind);
+        if delete_kinds.is_empty() {
+            if let Some(id) = id {
+                delete_kinds.push(kind_for(id));
+            }
         }
         let c = if delete_kinds.is_empty() {
             format!("setfacl {}-x (no-op) {}", dflag, path)
@@ -1991,7 +2033,6 @@ pub(crate) async fn acl_apply(
     if apply_in_progress(&state).await {
         return Ok((StatusCode::CONFLICT, Html(APPLY_BUSY_NOTE.to_string())).into_response());
     }
-    let _p = std::path::Path::new(&form.path);
     let op = form.op.trim().to_lowercase();
     let typ = form.typ.trim().to_lowercase();
     let is_user = typ == "user" || typ == "u";
@@ -2000,7 +2041,19 @@ pub(crate) async fn acl_apply(
     // default-on-file 422 pattern), so a stale panel or hand-built POST can
     // never write ACLs the export model does not carry. This is the one place
     // that still checks the selected node's mount, not just the share.
-    let gate = acl_apply_gate(&state, std::path::Path::new(&form.path));
+    let (gate, node_is_dir) = {
+        let gate_state = state.clone();
+        let gate_path = form.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let p = std::path::Path::new(&gate_path);
+            let gate = acl_apply_gate(&gate_state, p);
+            let fs = gate_state.fs.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let is_dir = fs.get_node_meta(p).map(|m| m.is_dir);
+            (gate, is_dir)
+        })
+        .await
+        .unwrap_or_else(|_| (gate_outside_shares(), None))
+    };
     let (acl_ok, acl_short) = (gate.editable, gate.short);
     if !acl_ok {
         return Ok((
@@ -2013,11 +2066,6 @@ pub(crate) async fn acl_apply(
             .into_response());
     }
     let default_layer = form.layer.trim().eq_ignore_ascii_case("default");
-    let node_is_dir = {
-        let fs = state.fs.read().unwrap_or_else(|p| p.into_inner());
-        fs.get_node_meta(std::path::Path::new(&form.path))
-            .map(|m| m.is_dir)
-    };
     if default_layer && node_is_dir != Some(true) {
         // POSIX has no default ACL for files: refuse rather than let setfacl
         // fail with a raw tool error.
@@ -2038,29 +2086,33 @@ pub(crate) async fn acl_apply(
         crate::fs::ApplyScope::DirOnly
     };
 
-    let mut id: u32 = form.id.trim().parse().or_else(|_| {
-        if let Some(first) = form.selected.split(',').next() {
-            if let Some(num) = first.split(':').next_back() {
-                return num.trim().parse();
-            }
-        }
-        Ok(0u32)
-    }).unwrap_or(0);
-    // No numeric id but a typed principal name: resolve it via LDAP (same name translation as POSIX).
+    let mut id: Option<u32> = form.id.trim().parse::<u32>().ok().or_else(|| {
+        form.selected
+            .split(',')
+            .next()
+            .and_then(|first| first.split(':').next_back())
+            .and_then(|num| num.trim().parse::<u32>().ok())
+    });
+    let name_is_zero = |s: &str| s.eq_ignore_ascii_case("nobody") || s.eq_ignore_ascii_case("root");
+    // No numeric id but a typed principal name: resolve it via LDAP when active.
     // The mask op has no principal at all.
-    if id == 0 && op != "delete" && op != "mask" && !form.name.trim().is_empty() {
+    if id.is_none() && op != "delete" && op != "mask" && !form.name.trim().is_empty() {
         if let Some(stripped) = crate::ldap::LdapClient::normalize_editor_search_query(Some(&form.name)) {
-            let lldap = state.lldap.read().await.clone();
             if let Ok(n) = stripped.parse::<u32>() {
-                id = n;
-            } else if is_user {
-                if let Some((uid, _)) = lldap.resolve_user(&stripped).await { id = uid as u32; }
-            } else if let Some((gid, _)) = lldap.resolve_group(&stripped).await {
-                id = gid as u32;
+                id = Some(n);
+            } else if name_is_zero(&stripped) {
+                id = Some(0);
+            } else if state.directory_in_use() {
+                let lldap = state.lldap.read().await.clone();
+                if is_user {
+                    if let Some((uid, _)) = lldap.resolve_user(&stripped).await { id = Some(uid as u32); }
+                } else if let Some((gid, _)) = lldap.resolve_group(&stripped).await {
+                    id = Some(gid as u32);
+                }
             }
         }
     }
-    if id == 0 && op != "delete" && op != "mask" {
+    if id.is_none() && op != "delete" && op != "mask" {
         // 422 so the client's fetch treats this as a rejection and surfaces it inline
         // (a 200 here used to read as success and silently reload the panel).
         return Ok((
@@ -2075,8 +2127,7 @@ pub(crate) async fn acl_apply(
         for tok in form.selected.split(',') {
             let t = tok.trim();
             if t.is_empty() { continue; }
-            let num: u32 = t.split(':').next_back().unwrap_or("0").trim().parse().unwrap_or(0);
-            if num > 0 {
+            if let Some(num) = t.split(':').next_back().and_then(|s| s.trim().parse::<u32>().ok()) {
                 if t.starts_with('g') || t.starts_with("group") {
                     delete_kinds.push(crate::privileged::AclEntryKind::Group(num));
                 } else {

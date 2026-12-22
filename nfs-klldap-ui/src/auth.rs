@@ -16,7 +16,12 @@ use subtle::ConstantTimeEq;
 /// Upper bound on in-memory sessions so stale logins cannot grow unbounded.
 const MAX_SESSIONS: usize = 512;
 const PBKDF2_PREFIX: &str = "pbkdf2-sha256";
-const PBKDF2_ITERATIONS: u32 = 100_000;
+// OWASP recommends 600,000 PBKDF2-HMAC-SHA256 rounds; keep debug unit tests
+// fast while production builds always store and verify 600,000 rounds.
+#[cfg(not(test))]
+const PBKDF2_ITERATIONS: u32 = 600_000;
+#[cfg(test)]
+const PBKDF2_ITERATIONS: u32 = 10_000;
 // Twelve hours when no session_timeout_minutes is configured.
 const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 const SIMPLE_PW_FILENAME: &str = "webui-password";
@@ -611,8 +616,28 @@ mod tests {
         assert!(mgr.validate_simple_password("localhost", "legacysecret").is_ok());
 
         let upgraded = fs::read_to_string(&pw_file).unwrap();
-        assert!(upgraded.starts_with("pbkdf2-sha256:100000:"), "{upgraded}");
+        assert!(
+            upgraded.starts_with(&format!("{PBKDF2_PREFIX}:{PBKDF2_ITERATIONS}:")),
+            "{upgraded}"
+        );
         assert!(mgr.validate_simple_password("localhost", "legacysecret").is_ok());
         assert!(mgr.validate_simple_password("localhost", "wrongsecret").is_err());
+    }
+
+    /// Standard PBKDF2-HMAC-SHA256 test vectors (RFC 7914 Section 11).
+    #[test]
+    fn pbkdf2_hmac_sha256_matches_rfc7914_test_vectors() {
+        assert_eq!(
+            hex_encode(&pbkdf2_hmac_sha256(b"password", b"salt", 1)),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        assert_eq!(
+            hex_encode(&pbkdf2_hmac_sha256(b"password", b"salt", 2)),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+        assert_eq!(
+            hex_encode(&pbkdf2_hmac_sha256(b"password", b"salt", 4096)),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
     }
 }

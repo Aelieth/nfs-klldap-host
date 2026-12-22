@@ -115,20 +115,33 @@ pub(crate) async fn acl_reprobe_tick(state: &AppState, tracker: &mut FlipTracker
             .map(|s| (s.name.clone(), s.enable_acl, PathBuf::from(cfg.serve_path_for(s))))
             .collect()
     };
-    let snap =
-        nfs_klldap_config::MountinfoSnapshot::capture(state.fs_probe_mountinfo_path.as_deref());
+    // Run mountinfo capture and forced ACL write probes off the async runtime.
+    let probed: Vec<(String, Option<bool>, AclProbeVerdict)> = {
+        let mountinfo_path = state.fs_probe_mountinfo_path.clone();
+        let acl_caps = state.acl_caps.clone();
+        tokio::task::spawn_blocking(move || {
+            let snap = nfs_klldap_config::MountinfoSnapshot::capture(mountinfo_path.as_deref());
+            shares
+                .into_iter()
+                .map(|(name, enable_acl, serve)| {
+                    let skip_probe = enable_acl == Some(false);
+                    let outcome =
+                        acl_caps.verdict_for_snapshot(&snap, &serve, &serve, skip_probe, true);
+                    (name, enable_acl, outcome.verdict)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    };
 
     let mut auto_flip_share: Option<String> = None;
     let mut failing: Vec<String> = Vec::new();
 
-    for (name, enable_acl, serve) in &shares {
-        let skip_probe = *enable_acl == Some(false);
-        let outcome = state
-            .acl_caps
-            .verdict_for_snapshot(&snap, serve, serve, skip_probe, true);
+    for (name, enable_acl, verdict) in &probed {
         match enable_acl {
             None => {
-                let capable = outcome.verdict == AclProbeVerdict::Capable;
+                let capable = *verdict == AclProbeVerdict::Capable;
                 if track_auto_flip(tracker.auto.entry(name.clone()).or_insert(FlipState {
                     baseline: capable,
                     last: capable,
@@ -139,7 +152,7 @@ pub(crate) async fn acl_reprobe_tick(state: &AppState, tracker: &mut FlipTracker
                 }
             }
             Some(true) => {
-                let incapable = outcome.verdict == AclProbeVerdict::Incapable;
+                let incapable = *verdict == AclProbeVerdict::Incapable;
                 let streak = tracker.incap.entry(name.clone()).or_insert(0);
                 *streak = if incapable { streak.saturating_add(1) } else { 0 };
                 if *streak >= FLIP_STREAK {

@@ -243,6 +243,10 @@ fn the_mount_table_gives_a_guess_and_spots_the_container_layer() {
     }
     let only_root = at("/", "overlay", "/");
     assert!(in_container_layer(&only_root, export));
+    assert!(in_container_layer(&at("/", "fuse-overlayfs", "/"), export));
+    assert!(in_container_layer(&at("/", "tmpfs", "/"), export));
+    assert!(in_container_layer(&at("/var/lib/docker/btrfs/subvolumes/abc", "btrfs", "/"), export));
+    assert!(in_container_layer(&at("/var/lib/containers/storage/vfs/dir/abc", "ext4", "/"), export));
     assert!(!in_container_layer(
         &(only_root + &at("/", "ext4", "/export")),
         export

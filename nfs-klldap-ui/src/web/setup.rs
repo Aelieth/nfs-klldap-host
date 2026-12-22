@@ -217,7 +217,7 @@ impl SetupPage {
             address: String::new(),
             account: String::new(),
             certificate: CertificateBox::default(),
-            can_upload: keytab.place == KeytabPlace::Missing,
+            can_upload: matches!(keytab.place, KeytabPlace::Missing | KeytabPlace::Uploaded),
             keytab_name: keytab_name(&keytab, &realm),
             keytab,
             needs_password: !state.auth.has_simple_password(),
@@ -420,11 +420,23 @@ fn save(
     ready: &Ready,
     new_password: bool,
 ) -> Result<(), String> {
+    let uploaded_path = nfs_klldap_config::uploaded_keytab_path(&state.config_path);
+    let prev_keytab = ready
+        .keytab
+        .as_ref()
+        .and_then(|_| std::fs::read(&uploaded_path).ok());
+    let mut stored_keytab = false;
     if let Some(keytab) = &ready.keytab {
         keytab::store_at(&state.config_path, &state.setup.keytab_path, keytab)?;
+        stored_keytab = true;
     }
     if new_password {
-        state.auth.set_simple_password(&form.webui_password)?;
+        if let Err(e) = state.auth.set_simple_password(&form.webui_password) {
+            if stored_keytab {
+                rollback_uploaded_keytab(&uploaded_path, &state.setup.keytab_path, prev_keytab.as_deref());
+            }
+            return Err(e);
+        }
     }
     let saved = save_config_text(&state.config_path, &ready.setup_file).and_then(|_notes| {
         if state.setup.finished() {
@@ -435,15 +447,34 @@ fn save(
                 .into())
         }
     });
-    if saved.is_err() && new_password {
-        // The page asks for it again.
-        state.auth.remove_simple_password();
+    if saved.is_err() {
+        if new_password {
+            // The page asks for it again.
+            state.auth.remove_simple_password();
+        }
+        if stored_keytab {
+            rollback_uploaded_keytab(&uploaded_path, &state.setup.keytab_path, prev_keytab.as_deref());
+        }
     }
     saved?;
     if let Err(e) = state.reload_config_after_setup() {
         eprintln!("WARN: could not load the new setup file: {e}");
     }
     Ok(())
+}
+
+fn rollback_uploaded_keytab(uploaded: &Path, system: &Path, previous: Option<&[u8]>) {
+    match previous {
+        Some(bytes) => {
+            let _ = nfs_klldap_config::atomic_write_secret(uploaded, bytes);
+        }
+        None => {
+            if std::fs::read_link(system).is_ok_and(|to| to == uploaded) {
+                let _ = std::fs::remove_file(system);
+            }
+            let _ = std::fs::remove_file(uploaded);
+        }
+    }
 }
 
 /// Puts every problem on the page. Writes nothing.
@@ -502,6 +533,31 @@ fn check_with_klldap(
         return None;
     }
 
+    // Check any uploaded keytab first so its realm is known before strict
+    // validation (useful when ldap_uri is a single-label host with no explicit
+    // [kerberos] realm).
+    let (host, _) = keytab::server_names(&state.config_path);
+    let explicit_realm = keytab::explicit_realm(&state.config_path);
+    let hint_realm = explicit_realm
+        .clone()
+        .or_else(|| derive_realm_from_uri(&page.address))
+        .unwrap_or_default();
+    let mut keytab = None;
+    if !form.keytab.trim().is_empty() {
+        match keytab::check_upload_for_realm(
+            &form.keytab,
+            &host,
+            &hint_realm,
+            explicit_realm.as_deref(),
+        ) {
+            Ok(checked) => keytab = Some(checked),
+            Err(why) => page.problems.keytab = Some(why),
+        }
+    }
+    if !page.problems.none() {
+        return None;
+    }
+
     // The same strict load as at every start, for what it derives.
     set_account(&mut doc, account, &form.account_password);
     let derived = match load_strictly(&doc) {
@@ -516,17 +572,9 @@ fn check_with_klldap(
     set_account(&mut doc, &dn, &form.account_password);
     note_container_settings(&derived, page, [account, dn.as_str()], &form.account_password);
 
-    let (host, _) = keytab::server_names(&state.config_path);
     let realm = realm_of(&derived);
     page.keytab = keytab::look_at(&state.config_path, &state.setup.keytab_path, &host, &realm);
     page.keytab_name = keytab_name(&page.keytab, &realm);
-    let mut keytab = None;
-    if !form.keytab.trim().is_empty() {
-        match keytab::check_upload(&form.keytab, &host, &realm) {
-            Ok(checked) => keytab = Some(checked),
-            Err(why) => page.problems.keytab = Some(why),
-        }
-    }
     if !page.problems.none() {
         return None;
     }
@@ -609,6 +657,28 @@ fn checks_certificate(cfg: &NfsKlldapConfig) -> bool {
     !unchecked && (start_tls || cfg.ldap_uri.starts_with("ldaps://"))
 }
 
+fn normalize_ldap_uri_for_compare(uri: &str) -> String {
+    let trimmed = uri.trim().trim_end_matches('/').to_ascii_lowercase();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let has_port = if let Some(after) = authority.strip_prefix('[') {
+        after.contains("]:")
+    } else {
+        authority.contains(':')
+    };
+    if has_port {
+        format!("{scheme}://{authority}")
+    } else if scheme == "ldaps" {
+        format!("{scheme}://{authority}:636")
+    } else if scheme == "ldap" {
+        format!("{scheme}://{authority}:389")
+    } else {
+        format!("{scheme}://{authority}")
+    }
+}
+
 /// Settings in the container's environment win over the setup file, so the
 /// page must not test one thing and the services then use another.
 fn note_container_settings(
@@ -623,7 +693,9 @@ fn note_container_settings(
              or remove it there and start the container again."
         ))
     };
-    if derived.ldap_uri.trim() != page.address {
+    if normalize_ldap_uri_for_compare(&derived.ldap_uri)
+        != normalize_ldap_uri_for_compare(&page.address)
+    {
         page.problems.address = other("address (NFS_KLLDAP_LDAP_URI)");
     }
     if !accounts.contains(&derived.sssd.ldap_default_bind_dn.as_str()) {
@@ -642,7 +714,7 @@ fn note_bind_problem(problem: &BindProblem, page: &mut SetupPage, account: &str,
         BindProblem::NotAccepted if dn != account => {
             page.problems.account = Some(format!("{text} This server tried it as {dn}. If the account is in another part of KLLDAP, enter its full name, like uid=nfs_bind,ou=service,dc=example,dc=com."));
         }
-        BindProblem::NotAccepted | BindProblem::Refused { .. } => {
+        BindProblem::NotAccepted | BindProblem::CannotReadDirectory | BindProblem::Refused { .. } => {
             page.problems.account = Some(text);
         }
         BindProblem::Certificate(CertRefusal::UnknownIssuer) => {
@@ -854,7 +926,7 @@ pub(crate) fn read_ldap_uri_from_disk(path: &Path) -> String {
 
 pub(crate) fn validate_ldap_uri(uri: &str) -> Result<&str, String> {
     let uri = uri.trim();
-    if uri.is_empty() || (!uri.starts_with("ldap://") && !uri.starts_with("ldaps://")) {
+    if uri.is_empty() || !nfs_klldap_config::has_ldap_scheme(uri) {
         return Err("ldap_uri must start with ldap:// or ldaps://".into());
     }
     if host_is_ip(&extract_host_from_uri(uri)) {
@@ -988,5 +1060,21 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         let (result, _log) = run_bind_probe_blocking(&path, "uid=admin", Some("pw"));
         assert!(result.unwrap_err().contains("ldap_uri is not set"));
+    }
+
+    #[test]
+    fn ldap_uri_env_comparison_ignores_case_trailing_slash_and_default_port() {
+        assert_eq!(
+            normalize_ldap_uri_for_compare("LDAPS://KLLDAP.Test:6360/"),
+            normalize_ldap_uri_for_compare("ldaps://klldap.test:6360")
+        );
+        assert_eq!(
+            normalize_ldap_uri_for_compare("ldaps://klldap.test"),
+            normalize_ldap_uri_for_compare("ldaps://klldap.test:636")
+        );
+        assert_ne!(
+            normalize_ldap_uri_for_compare("ldaps://klldap.test"),
+            normalize_ldap_uri_for_compare("ldaps://klldap.test:6360")
+        );
     }
 }

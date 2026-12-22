@@ -5,6 +5,7 @@
                       <button type="button" class="sc-caret">&#9656;</button>
                       <span class="share-dot {% if row.effective_acl_capable %}acl{% else %}noacl{% endif %}"
                             title="{% if row.effective_acl_capable %}ACL supported{% else %}Non-ACL limited{% endif %}"></span>
+                      <input type="hidden" name="share_orig_name_{{ row.idx }}" value="{{ row.name }}">
                       <input class="sc-name" data-f="name" name="share_name_{{ row.idx }}" value="{{ row.name }}" placeholder="name" required>
                       <span class="sc-sum">
                         <span class="sc-chip">{% if row.rw %}RW{% else %}RO{% endif %}</span>

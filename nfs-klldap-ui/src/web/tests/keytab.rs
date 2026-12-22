@@ -2,7 +2,10 @@
 
 use super::first_run::send;
 use super::*;
-use crate::web::keytab::{check_upload, look_at, render_card, store_at, KeytabPlace, KeytabView};
+use crate::web::keytab::{
+    check_upload, check_upload_for_realm, look_at, render_card, store_at,
+    uploaded_keytab_backup_path, KeytabPlace, KeytabView,
+};
 use std::path::Path;
 
 const HOST: &str = "nas";
@@ -74,11 +77,22 @@ fn an_upload_for_this_server_is_accepted_under_any_of_its_names() {
 }
 
 #[test]
-fn the_keytab_realm_is_never_a_reason_to_refuse() {
+fn the_keytab_supplies_the_realm_when_none_is_set() {
     for (name, realm) in [("nas", "home.Lan"), ("nas", "CORP.TEST"), ("nas.corp.test", "CORP.TEST")] {
         let upload = base64(&keytab_for(name, realm));
         assert!(check_upload(&upload, HOST, REALM).is_ok(), "{name}@{realm}");
     }
+}
+
+#[test]
+fn an_explicit_realm_refuses_a_keytab_for_another_realm() {
+    // Same realm differing only in case is accepted.
+    let same_case_folded = base64(&keytab_for("nas", "home.Lan"));
+    assert!(check_upload_for_realm(&same_case_folded, HOST, REALM, Some(REALM)).is_ok());
+    // A genuinely different realm is refused when [kerberos] realm is explicit.
+    let wrong_realm = base64(&keytab_for("nas", "CORP.TEST"));
+    let why = check_upload_for_realm(&wrong_realm, HOST, REALM, Some(REALM)).unwrap_err();
+    assert!(why.contains(REALM) && why.contains("CORP.TEST"), "{why}");
 }
 
 #[test]
@@ -143,10 +157,14 @@ fn a_stored_keytab_is_private_linked_and_reported_as_uploaded() {
     let before = std::fs::read(&kept).unwrap();
     assert!(check_upload(&base64(&keytab_for("other", REALM)), HOST, REALM).is_err());
     assert_eq!(std::fs::read(&kept).unwrap(), before);
-    // A second good one replaces it, and the link stays.
+    // A second good one replaces it, keeps one 0600 backup of the prior upload,
+    // and leaves the system symlink intact.
     let next = check_upload(&base64(&keytab_for("nas.home.lan", REALM)), HOST, REALM).unwrap();
     store_at(&config, &system, &next).unwrap();
     assert_eq!(std::fs::read(&system).unwrap(), next.bytes);
+    let bak = uploaded_keytab_backup_path(&config);
+    assert_eq!(std::fs::read(&bak).unwrap(), before);
+    assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o600);
 }
 
 #[test]

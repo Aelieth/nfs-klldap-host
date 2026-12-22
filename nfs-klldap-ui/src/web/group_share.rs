@@ -156,13 +156,24 @@ pub(crate) fn mounted_from_guess(mountinfo: &str, root: &Path) -> Option<String>
 /// True when `dir` is part of the container's own filesystem, where anything
 /// made is lost once the container is recreated.
 pub(crate) fn in_container_layer(mountinfo: &str, dir: &Path) -> bool {
-    mountinfo
+    let Some((from, at, kind)) = mountinfo
         .lines()
         .filter_map(mount_fields)
         .filter(|(_, at, _)| dir.starts_with(at))
         // The longest mount point covers the folder; of equals, the last one.
         .max_by_key(|(_, at, _)| at.len())
-        .is_some_and(|(_, at, kind)| at == "/" && kind == "overlay")
+    else {
+        return false;
+    };
+    if at != "/" {
+        return false;
+    }
+    matches!(
+        kind,
+        "overlay" | "overlayfs" | "fuse-overlayfs" | "aufs" | "tmpfs" | "rootfs"
+    ) || from.contains("/docker/")
+        || from.contains("/containers/storage/")
+        || from.contains("/containerd/")
 }
 
 pub(crate) fn ground(config_path: &Path) -> Result<Ground, String> {
@@ -283,9 +294,11 @@ pub(crate) fn remove_new_folder(root: &ShareHandle, name: &str) {
     }
 }
 
-/// Gives a folder made just now to the group, and checks that it took.
+/// Gives a folder made just now to the group, strips any inherited default
+/// POSIX ACL so group-share semantics stay clean, and checks that it took.
 fn hand_to_group(folder: &ShareHandle, gid: u32) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("The folder's permissions could not be set: {e}");
+    crate::privileged::strip_default_acl(&folder.path()).map_err(failed)?;
     // The group first: a change of owner or group clears setgid.
     chown(folder.path(), None, Some(gid)).map_err(failed)?;
     std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(FOLDER_MODE))
@@ -327,7 +340,11 @@ pub(crate) fn create(
         ));
     }
     let root = ShareHandle::share_root(&ground.root).map_err(failed)?;
-    let folder_existed = match std::fs::create_dir(root.path().join(&entry.name)) {
+    // Create new folders 0700 first so they are never momentarily world-readable
+    // before stripping default ACLs and handing ownership + 2770 to the group.
+    let mut builder = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let folder_existed = match builder.create(root.path().join(&entry.name)) {
         Ok(()) => false,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
         Err(e) => return Err(failed(e)),
@@ -411,8 +428,21 @@ pub(crate) async fn preview(
     if let Some(refusal) = turned_away(&state, &headers).await {
         return refusal;
     }
-    let ground = match ground(&state.config_path) {
-        Ok(ground) => ground,
+    let st = state.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let g = ground(&st.config_path)?;
+        let ask = g.host_parent.is_none();
+        let guess = if ask {
+            mounted_from_guess(&mountinfo(&st), &g.root).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok::<_, String>((g, ask, guess))
+    })
+    .await
+    .unwrap_or_else(|_| Err("Something went wrong checking the setup file.".into()));
+    let (ground, ask, guess) = match loaded {
+        Ok(v) => v,
         Err(line) => {
             return Json(Preview {
                 line,
@@ -420,12 +450,6 @@ pub(crate) async fn preview(
             })
             .into_response()
         }
-    };
-    let ask = ground.host_parent.is_none();
-    let guess = if ask {
-        mounted_from_guess(&mountinfo(&state), &ground.root).unwrap_or_default()
-    } else {
-        String::new()
     };
     let mut answer = Preview {
         ask,
@@ -436,20 +460,32 @@ pub(crate) async fn preview(
     let group = form.group.trim();
     if !group.is_empty() {
         let typed = if form.host_folder.trim().is_empty() {
-            answer.guess.as_str()
+            answer.guess.clone()
         } else {
-            form.host_folder.as_str()
+            form.host_folder.clone()
         };
         let planned = match group_number(&state, group).await {
-            Ok(_) => entry(&state.config_path, &ground, group, typed),
+            Ok(_) => {
+                let config_path = state.config_path.clone();
+                let group_owned = group.to_string();
+                let st2 = state.clone();
+                tokio::task::spawn_blocking(move || {
+                    let e = entry(&config_path, &ground, &group_owned, &typed)?;
+                    let exists = e.container_path.symlink_metadata().is_ok();
+                    let srv = server_name(&st2, &ground.cfg);
+                    Ok::<_, String>((e, exists, srv))
+                })
+                .await
+                .unwrap_or_else(|_| Err("Something went wrong planning the share.".into()))
+            }
             Err(e) => Err(e),
         };
         match planned {
-            Ok(entry) => {
+            Ok((entry, exists, srv)) => {
                 let host = entry.host_path.display();
-                let mount = format!("{}:/{}", server_name(&state, &ground.cfg), entry.name);
+                let mount = format!("{}:/{}", srv, entry.name);
                 answer.ok = true;
-                answer.line = if entry.container_path.symlink_metadata().is_ok() {
+                answer.line = if exists {
                     format!(
                         "The folder {host} already exists. Its permissions will not be \
                          changed. Mount it as {mount}."
@@ -478,13 +514,16 @@ pub(crate) async fn create_share(
     let group = form.group.trim().to_string();
     let _one_at_a_time = state.config_write_lock.lock().await;
     let made = match group_number(&state, &group).await {
-        Ok(gid) => create(
-            &state.config_path,
-            &mountinfo(&state),
-            gid,
-            &group,
-            &form.host_folder,
-        ),
+        Ok(gid) => {
+            let st = state.clone();
+            let group_owned = group.clone();
+            let host_folder = form.host_folder.clone();
+            tokio::task::spawn_blocking(move || {
+                create(&st.config_path, &mountinfo(&st), gid, &group_owned, &host_folder)
+            })
+            .await
+            .unwrap_or_else(|_| Err("Something went wrong creating the share.".into()))
+        }
         Err(e) => Err(e),
     };
     let made = match made {
@@ -504,7 +543,11 @@ pub(crate) async fn create_share(
         message = format!("{message} {NOT_CHANGED}");
     }
     message.push_str(&notes_text(&made.notes));
-    if let Err(e) = state.reload_config_and_fs() {
+    let reload_state = state.clone();
+    let reload_res = tokio::task::spawn_blocking(move || reload_state.reload_config_and_fs())
+        .await
+        .unwrap_or_else(|_| Err("reload task failed".into()));
+    if let Err(e) = reload_res {
         message = format!("{message} (in-memory reload failed: {e})");
     }
     let log = format!("Share '{}' created from a group", made.name);

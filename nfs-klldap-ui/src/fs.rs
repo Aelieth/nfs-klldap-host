@@ -241,6 +241,7 @@ impl FsManager {
 
     /// Stat-only (uid, gid, mode) for one node; kept for the call sites that
     /// don't care about the dir/file kind.
+    #[cfg(test)]
     pub fn get_dir_meta(&self, path: &Path) -> Option<(u32, u32, u32)> {
         self.get_node_meta(path).map(|m| (m.uid, m.gid, m.mode))
     }
@@ -440,14 +441,28 @@ impl FsManager {
         let Ok((real_dir, Ok(dir_handle))) = self.open_in_share(&normalized) else {
             return extended;
         };
-        let handle_dir = dir_handle.path();
         for chunk in names.chunks(CHUNK) {
-            let paths: Vec<PathBuf> = chunk.iter().map(|n| handle_dir.join(n)).collect();
+            // Open each child through dir_handle (O_NOFOLLOW) so symlinks are
+            // never followed by getfacl and fd paths map back unambiguously.
+            let mut opened: Vec<(ShareHandle, &str)> = Vec::with_capacity(chunk.len());
+            let mut by_fd: std::collections::HashMap<PathBuf, &str> =
+                std::collections::HashMap::with_capacity(chunk.len());
+            for name in chunk {
+                if let Ok(h) = dir_handle.open_child(name.as_ref()) {
+                    let fd_path = h.path();
+                    by_fd.insert(fd_path, name.as_str());
+                    opened.push((h, name.as_str()));
+                }
+            }
+            if opened.is_empty() {
+                continue;
+            }
+            let paths: Vec<PathBuf> = opened.iter().map(|(h, _)| h.path()).collect();
             match crate::privileged::extended_acl_paths(&paths) {
                 Ok(marked) => {
                     for abs in marked {
-                        if let Some(name) = abs.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                            extended.insert(name);
+                        if let Some(name) = by_fd.get(&abs) {
+                            extended.insert((*name).to_string());
                         }
                     }
                 }
@@ -490,15 +505,16 @@ impl FsManager {
     }
 
     /// Applies permissions with progress atomics after progress.total is set.
-    /// Directory modes are normalized r-implies-x per entry (see
-    /// dir_mode_r_implies_x); file entries receive `file_mode` when given
-    /// (the explicit file bits for recursive scopes), otherwise the
-    /// main mode exactly as given (file targets).
+    /// `owner_uid` / `group_gid` being `None` leaves that field untouched on
+    /// every entry in scope. Directory modes are normalized r-implies-x per
+    /// entry (see dir_mode_r_implies_x); file entries receive `file_mode` when
+    /// given (the explicit file bits for recursive scopes), otherwise the main
+    /// mode exactly as given (file targets).
     pub fn apply_permissions_with_progress(
         &self,
         path: &Path,
-        owner_uid: u32,
-        group_gid: u32,
+        owner_uid: Option<u32>,
+        group_gid: Option<u32>,
         spec: ApplySpec,
         progress: &ApplyProgress,
     ) -> Result<ApplyResult, String> {
@@ -540,6 +556,9 @@ impl FsManager {
                 return Ok(result);
             }
         };
+        if start.metadata().is_ok_and(|m| !m.is_dir()) && spec.mode & 0o7000 != 0 {
+            return Err("Refusing special bits (setuid/setgid/sticky) on a regular file".into());
+        }
         self.apply_tree_with_progress(&start, &shown, owner_uid, group_gid, spec.mode, &opts, progress)
             .map_err(|e| format!("apply failed: {}", e))
     }
@@ -680,8 +699,8 @@ impl FsManager {
         &self,
         start: &ShareHandle,
         shown: &Path,
-        uid: u32,
-        gid: u32,
+        uid: Option<u32>,
+        gid: Option<u32>,
         mode: u32,
         opts: &ApplyOptions,
         progress: &ApplyProgress,
@@ -719,11 +738,11 @@ impl FsManager {
 
             // Directories take the r-implies-x normalized mode; files take the
             // explicit file mode when one was chosen (recursive scopes), else
-            // the raw main mode.
+            // the raw main mode (never carrying special bits onto files).
             let entry_mode = if entry.is_dir {
                 dir_mode_r_implies_x(mode)
             } else {
-                opts.file_mode.unwrap_or(mode)
+                opts.file_mode.unwrap_or(mode & 0o777)
             };
             let target = entry.handle.path();
             let done = crate::privileged::chown(&target, uid, gid)
@@ -1374,7 +1393,7 @@ mod tests {
         prog.total.store(3, Ordering::Relaxed);
         let res = fs
             .apply_permissions_with_progress(
-                logical, u, g,
+                logical, Some(u), Some(g),
                 ApplySpec { mode: 0o776, scope: ApplyScope::All, file_mode: None },
                 &prog,
             )
@@ -1409,7 +1428,7 @@ mod tests {
         let prog = ApplyProgress::default();
         let res = fs
             .apply_permissions_with_progress(
-                logical, u, g,
+                logical, Some(u), Some(g),
                 ApplySpec { mode: 0o644, scope: ApplyScope::All, file_mode: Some(0o644) },
                 &prog,
             )
@@ -1423,7 +1442,7 @@ mod tests {
         let prog2 = ApplyProgress::default();
         let res2 = fs
             .apply_permissions_with_progress(
-                logical, u, g,
+                logical, Some(u), Some(g),
                 ApplySpec { mode: 0o755, scope: ApplyScope::All, file_mode: Some(0o644) },
                 &prog2,
             )
@@ -1453,7 +1472,7 @@ mod tests {
                 let prog = ApplyProgress::default();
                 assert_eq!(fs.count_applicable_with_live(path, scope, &prog), Ok(0));
                 let spec = ApplySpec { mode: 0o700, scope, file_mode: Some(0o600) };
-                let res = fs.apply_permissions_with_progress(path, u, g, spec, &prog).unwrap();
+                let res = fs.apply_permissions_with_progress(path, Some(u), Some(g), spec, &prog).unwrap();
                 assert_eq!((res.changed, res.errors.len()), (0, 1), "{path:?} {scope:?}");
                 assert!(res.errors[0].1.contains("never followed"), "{:?}", res.errors);
             }
@@ -1587,7 +1606,7 @@ mod tests {
         prog.total.store(1, Ordering::Relaxed);
         let res = fs
             .apply_permissions_with_progress(
-                Path::new("/rootbind/f1.txt"), u, g,
+                Path::new("/rootbind/f1.txt"), Some(u), Some(g),
                 ApplySpec { mode: 0o640, scope: ApplyScope::DirOnly, file_mode: None },
                 &prog,
             )
@@ -1639,7 +1658,7 @@ mod tests {
         prog.total.store(1, Ordering::Relaxed);
         let res = fs
             .apply_permissions_with_progress(
-                logical, u, g,
+                logical, Some(u), Some(g),
                 ApplySpec { mode: 0o660, scope: ApplyScope::DirOnly, file_mode: None },
                 &prog,
             )
@@ -1664,7 +1683,7 @@ mod tests {
         prog.total.store(2, Ordering::Relaxed);
         let res = fs
             .apply_permissions_with_progress(
-                logical, u, g,
+                logical, Some(u), Some(g),
                 ApplySpec { mode: 0o660, scope: ApplyScope::ImmediateFiles, file_mode: Some(0o640) },
                 &prog,
             )
@@ -1685,7 +1704,7 @@ mod tests {
         prog.total.store(4, Ordering::Relaxed);
         let res = fs
             .apply_permissions_with_progress(
-                logical, u, g,
+                logical, Some(u), Some(g),
                 ApplySpec { mode: 0o660, scope: ApplyScope::All, file_mode: Some(0o754) },
                 &prog,
             )
@@ -1705,13 +1724,27 @@ mod tests {
         let prog = ApplyProgress::default();
         let err = fs
             .apply_permissions_with_progress(
-                logical, u, g,
+                logical, Some(u), Some(g),
                 ApplySpec { mode: 0o660, scope: ApplyScope::All, file_mode: Some(0o2660) },
                 &prog,
             )
             .expect_err("special bits in the file mode must be refused");
         assert!(err.contains("special bits"), "{err}");
         assert_eq!(mode_of(&root.join("f1.txt")), 0o600, "refusal happens before the walk");
+
+        // Regular file targets also refuse setgid/sticky/setuid bits directly.
+        for bad_mode in [0o1644, 0o2644, 0o4644] {
+            let err = fs
+                .apply_permissions_with_progress(
+                    Path::new("/rootbind/f1.txt"),
+                    None,
+                    None,
+                    ApplySpec { mode: bad_mode, scope: ApplyScope::DirOnly, file_mode: None },
+                    &ApplyProgress::default(),
+                )
+                .expect_err("special bits on a regular file must be refused");
+            assert!(err.contains("special bits") || err.contains("setuid"), "{err}");
+        }
     }
 
     // uid/gid 0 is the designed share-root ownership (nobody over NFS via the
@@ -1733,7 +1766,7 @@ mod tests {
         prog.total.store(1, Ordering::Relaxed);
         let res = fs
             .apply_permissions_with_progress(
-                logical, 0, 0,
+                logical, Some(0), Some(0),
                 ApplySpec { mode: 0o776, scope: ApplyScope::ImmediateFiles, file_mode: None },
                 &prog,
             )
@@ -1790,7 +1823,7 @@ mod tests {
         prog.total.store(3, Ordering::Relaxed); // root + sub + f (approx)
         let res = fs
             .apply_permissions_with_progress(
-                logical, target_uid, target_gid,
+                logical, Some(target_uid), Some(target_gid),
                 ApplySpec { mode: target_mode, scope: ApplyScope::All, file_mode: None },
                 &prog,
             )
@@ -1815,7 +1848,7 @@ mod tests {
         // Direct drive of shipped privileged fns (real path) + verify chmod (always succeeds for owner).
         // chown may EPERM in restricted test env but the nix call is exercised (error mentions it).
         let fpath = root.join("f.txt");
-        let _ = crate::privileged::chown(&fpath, target_uid, target_gid); // may fail; path hit
+        let _ = crate::privileged::chown(&fpath, Some(target_uid), Some(target_gid)); // may fail; path hit
         crate::privileged::chmod(&fpath, target_mode).expect("chmod via std must succeed on owned path");
         let meta_f = std::fs::metadata(&fpath).expect("stat after direct");
         assert_eq!(meta_f.permissions().mode() & 0o7777, target_mode, "real std chmod path must affect disk mode");
@@ -1870,7 +1903,7 @@ mod tests {
             cfg2.shares[0].container_path = container2;
             let fs2 = FsManager::new(cfg2);
             fs2.apply_permissions_with_progress(
-                &pth, target_uid, target_gid,
+                &pth, Some(target_uid), Some(target_gid),
                 ApplySpec { mode: target_mode, scope: ApplyScope::All, file_mode: None },
                 &prog_clone,
             )

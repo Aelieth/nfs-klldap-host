@@ -11,7 +11,7 @@ pub mod tls;
 pub mod trust;
 
 pub use filter::escape_ldap_filter;
-pub use bind_check::{check_bind, BindProblem};
+pub use bind_check::{check_bind, check_bind_with_bases, BindProblem};
 pub use tls::{ldap_conn_settings, ldap_conn_settings_trusting, ldap_tls_policy};
 pub use trust::{
     certs_from_pem, holds_root, probe_server, probe_server_with_custom_ca, to_pem, CertRefusal,

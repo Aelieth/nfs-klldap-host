@@ -16,18 +16,30 @@ pub(super) fn write_export_fragments_with_mode(
 ) -> Result<(), ConfigError> {
     // Validate all shares before any write; an abort mid-loop split the dir.
     let mut staged: Vec<(String, String)> = Vec::new();
+    // Settle Export_Id collisions in sorted share-name order for stability.
+    let mut exported_names: Vec<&str> = cfg
+        .shares
+        .iter()
+        .filter(|s| mode.share_is_exported(s))
+        .map(|s| s.name.as_str())
+        .collect();
+    exported_names.sort_unstable();
     let mut used_ids: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut id_by_name: std::collections::HashMap<&str, u16> = std::collections::HashMap::new();
+    for name in exported_names {
+        let mut export_id = derive_export_id(name, 1000);
+        while !used_ids.insert(export_id) {
+            export_id = if export_id >= 55999 { 1000 } else { export_id + 1 };
+        }
+        id_by_name.insert(name, export_id);
+    }
     let mountinfo_once: Option<String> = std::env::var("NFS_KLLDAP_MOUNTINFO_PATH").ok().and_then(|p| std::fs::read_to_string(p).ok()).or_else(|| std::fs::read_to_string("/proc/self/mountinfo").ok());
 
     for (i, share) in cfg.shares.iter().enumerate() {
         if !mode.share_is_exported(share) {
             continue;
         }
-        // Stable name-derived Export_Id with linear probing on collision.
-        let mut export_id = derive_export_id(&share.name, 1000);
-        while !used_ids.insert(export_id) {
-            export_id = if export_id >= 55999 { 1000 } else { export_id + 1 };
-        }
+        let export_id = id_by_name[share.name.as_str()];
         let path = cfg.serve_path_for(share);
         let pseudo = crate::derive_share_pseudo(share);
         let navahi = mode.share_navahi(share);

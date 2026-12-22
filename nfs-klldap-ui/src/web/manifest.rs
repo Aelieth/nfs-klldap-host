@@ -50,28 +50,35 @@ struct ManifestShare {
 /// require_auth) and exempt from the redirect to /setup: machine clients
 /// need JSON, not a 303 to an HTML page.
 pub(crate) async fn client_manifest(State(state): State<AppState>) -> impl IntoResponse {
-    let snap =
-        nfs_klldap_config::MountinfoSnapshot::capture(state.fs_probe_mountinfo_path.as_deref());
-    // Poison-recover, never panic: this endpoint is unauthenticated, so a
-    // poisoned config lock must not become an anonymous crash amplifier —
-    // shares data is read-only here and safe to serve regardless.
-    let cfg = state
-        .config
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let shares: Vec<ManifestShare> = share_list(&cfg, &state.acl_caps, &snap)
-        .into_iter()
-        .map(|s| ManifestShare {
-            name: s.name,
-            pseudo: s.pseudo,
-            security: s.security,
-            rw: s.rw,
-            acl: if s.acl { "acl" } else { "noacl" },
-            acl_state: s.acl_state,
-            navahi: s.navahi,
-            collab_group: s.collab_group,
-        })
-        .collect();
+    // Snapshot config out of the read lock and run mountinfo/ACL probes on
+    // the blocking pool so anonymous hits never block Tokio workers or hold
+    // the config lock across subprocesses.
+    let st = state.clone();
+    let shares: Vec<ManifestShare> = tokio::task::spawn_blocking(move || {
+        let cfg = st
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let snap = nfs_klldap_config::MountinfoSnapshot::capture(
+            st.fs_probe_mountinfo_path.as_deref(),
+        );
+        share_list(&cfg, &st.acl_caps, &snap)
+            .into_iter()
+            .map(|s| ManifestShare {
+                name: s.name,
+                pseudo: s.pseudo,
+                security: s.security,
+                rw: s.rw,
+                acl: if s.acl { "acl" } else { "noacl" },
+                acl_state: s.acl_state,
+                navahi: s.navahi,
+                collab_group: s.collab_group,
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
     let manifest = ClientManifest {
         manifest_version: 1,
         server: state.keytab_hostname.clone(),

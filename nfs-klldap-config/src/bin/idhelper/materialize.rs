@@ -680,15 +680,26 @@ fn write_atomic_if_changed(path: &Path, content: &str) -> io::Result<bool> {
             return Ok(false);
         }
     }
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(format!(".{}.{}.new", std::process::id(), seq));
-    let tmp = path.with_file_name(tmp_name);
+    let (mut f, tmp) = {
+        let mut attempts = 0u32;
+        loop {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+            tmp_name.push(format!(".{}.{}.new", std::process::id(), seq));
+            let candidate = path.with_file_name(tmp_name);
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(file) => break (file, candidate),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
+                    attempts += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
     let write_res: io::Result<()> = (|| {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(content.as_bytes())?;
         f.flush()?;
-        let _ = f.sync_all();
+        f.sync_all()?;
         Ok(())
     })();
     if let Err(e) = write_res {

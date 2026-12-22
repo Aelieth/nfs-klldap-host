@@ -15,12 +15,11 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
-    write_and_rename(&tmp_sibling(path), path, bytes, &options)
+    write_and_rename(path, bytes, &options)
 }
 
 /// atomic_write for files holding secrets: the file is created with mode 0600.
 pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = tmp_sibling(path);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -28,7 +27,7 @@ pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    write_and_rename(&tmp, path, bytes, &options)?;
+    write_and_rename(path, bytes, &options)?;
     // Clean up any legacy fixed-name temp file left by an older crash.
     let mut legacy_name = path.file_name().unwrap_or_default().to_os_string();
     legacy_name.push(".klldap-tmp");
@@ -40,26 +39,39 @@ pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn write_and_rename(
-    tmp: &Path,
     path: &Path,
     bytes: &[u8],
     options: &std::fs::OpenOptions,
 ) -> io::Result<()> {
+    // Retry on AlreadyExists so a stale temp file left by a prior crash
+    // (when PID + counter repeat across container restarts) never fails a save.
+    let (mut f, tmp) = {
+        let mut attempts = 0u32;
+        loop {
+            let candidate = tmp_sibling(path);
+            match options.open(&candidate) {
+                Ok(file) => break (file, candidate),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
+                    attempts += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
     let write_res: io::Result<()> = (|| {
-        let mut f = options.open(tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
-        let _ = f.sync_all();
+        f.sync_all()?;
         Ok(())
     })();
     if let Err(e) = write_res {
-        let _ = std::fs::remove_file(tmp);
+        let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    match std::fs::rename(tmp, path) {
+    match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
-            let _ = std::fs::remove_file(tmp);
+            let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
     }

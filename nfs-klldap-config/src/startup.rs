@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nfs_klldap_identity::{
-    certs_from_pem, check_bind, ldap_conn_settings, ldap_conn_settings_trusting, ldap_tls_policy,
-    BindProblem, CertRefusal,
+    certs_from_pem, check_bind_with_bases, ldap_conn_settings, ldap_conn_settings_trusting,
+    ldap_tls_policy, BindProblem, CertRefusal,
 };
 
 use crate::{extract_host_from_uri, host_is_ip, is_persistent_config, NfsKlldapConfig};
@@ -237,6 +237,9 @@ pub fn bind_problem_text(problem: &BindProblem) -> String {
              password. If both are right, look in KLLDAP whether the account is locked, or limited \
              to certain hours or networks."
             .into(),
+        BindProblem::CannotReadDirectory => "This account signed in, but it can only see itself \
+             in KLLDAP. Add it to the lldap_strict_readonly group in KLLDAP and try again."
+            .into(),
         BindProblem::Certificate(refusal) => certificate_problem_text(refusal),
         BindProblem::Unreachable(detail) => format!(
             "KLLDAP could not be reached. Check that it is running, and that the address and port \
@@ -382,11 +385,13 @@ pub fn check_ldap_bind(cfg: &NfsKlldapConfig) -> Result<(), BindProblem> {
         ldap_conn_settings_trusting(start_tls, &confirmed)
             .map_err(|e| BindProblem::Certificate(CertRefusal::Other(e)))?
     };
-    check_bind(
+    check_bind_with_bases(
         cfg.ldap_uri.trim(),
         settings,
         s.ldap_default_bind_dn.trim(),
         &s.ldap_default_authtok,
+        s.ldap_user_search_base.as_deref().or(s.ldap_search_base.as_deref()),
+        s.ldap_group_search_base.as_deref().or(s.ldap_search_base.as_deref()),
     )
 }
 
@@ -497,7 +502,7 @@ pub fn compute_startup_step(config_path: &Path) -> StartupStep {
 /// rejects a first-run URI just because the realm auto-derives to a placeholder.
 pub fn ldap_uri_is_structurally_valid(uri: &str) -> bool {
     let uri = uri.trim();
-    if uri.is_empty() || (!uri.starts_with("ldap://") && !uri.starts_with("ldaps://")) {
+    if uri.is_empty() || !crate::has_ldap_scheme(uri) {
         return false;
     }
     let host = extract_host_from_uri(uri);

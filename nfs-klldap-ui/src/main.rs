@@ -267,13 +267,13 @@ async fn main() {
         !setup.finished() || !auth.has_simple_password(),
     );
 
-    // Keytab banner off-thread so klist cannot block startup.
+    // Keytab banner off-thread so file I/O cannot block startup.
     let keytab_alert: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
     if directory {
         let alert_slot = keytab_alert.clone();
         let h = keytab_host.clone();
         let r = keytab_realm.clone();
-        tokio::spawn(async move {
+        tokio::task::spawn_blocking(move || {
             // get_keytab_info expands short host + realm into expected nfs/* list.
             let alert = nfs_klldap_config::get_keytab_info(&h, &r).alert;
             if let Some(ref msg) = alert {
@@ -426,8 +426,8 @@ async fn main() {
                             tls_paths.cert.display()
                         );
                         tls_paths = crate::certs::regenerate_webui_tls_certs(
-                            &cert_path,
-                            &key_path,
+                            &tls_paths.cert,
+                            &tls_paths.key,
                             &cert_hostname,
                             &cert_realm,
                         )

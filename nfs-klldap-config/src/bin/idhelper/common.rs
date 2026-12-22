@@ -239,12 +239,23 @@ impl IdCache {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-        tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
-        let tmp = path.with_file_name(tmp_name);
+        let (f, tmp) = {
+            let mut attempts = 0u32;
+            loop {
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+                tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+                let candidate = path.with_file_name(tmp_name);
+                match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                    Ok(file) => break (file, candidate),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
+                        attempts += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
         let write_res: io::Result<()> = (|| {
-            let f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             let mut w = BufWriter::new(f);
             writeln!(w, "# nfs-klldap-idhelper cache v{}", CACHE_VERSION)?;
             writeln!(w, "# principal|uid|gid|kind|source|supplemental (comma sep, may be empty)")?;
@@ -261,7 +272,7 @@ impl IdCache {
             }
             w.flush()?;
             let f = w.into_inner().map_err(io::Error::from)?;
-            let _ = f.sync_all();
+            f.sync_all()?;
             Ok(())
         })();
         if let Err(e) = write_res {

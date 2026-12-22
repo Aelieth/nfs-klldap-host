@@ -432,8 +432,9 @@ pub fn serve_path_posix_acl_write_probe(dir: &Path) -> Option<bool> {
 }
 
 /// Best-effort cleanup of probe files a crashed/killed process left behind
-/// (>1h old). Rate-limited per directory to once per 10 minutes so generate
-/// never scans huge share roots on every reload.
+/// (>1h old). Rate-limited in-memory per process (once per 10 minutes per
+/// directory) so long-lived callers like the WebUI do not rescan huge share
+/// roots on repeated probes.
 fn reap_stale_probe_files(dir: &Path) {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};

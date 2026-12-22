@@ -109,6 +109,7 @@ pub use hostname::{
     NfsHostIdentity,
 };
 pub use persist::{atomic_write, atomic_write_secret, is_persistent_config};
+pub use validate::has_ldap_scheme;
 pub use startup::{
     attempt_realm_from_config, bind_problem_text, certificate_problem_text, check_ldap_bind, check_ldap_reachability, check_persistent_writable,
     compute_startup_step, compute_wizard_step, config_has_required_startup_fields,

@@ -79,17 +79,31 @@ fn is_odd_realm(realm: &str) -> bool {
         .contains(|c: char| c.is_whitespace() || "{}[]=\"".contains(c))
 }
 
+/// True when `uri` starts with `ldap://` or `ldaps://` (ASCII case-insensitive).
+pub fn has_ldap_scheme(uri: &str) -> bool {
+    let low = uri.trim().to_ascii_lowercase();
+    low.starts_with("ldap://") || low.starts_with("ldaps://")
+}
+
 /// One config string that reaches a generated file.
 struct GeneratedString<'a> {
     key: &'static str,
-    share: Option<usize>,
+    share: Option<(usize, String)>,
     value: &'a mut String,
 }
 
 impl GeneratedString<'_> {
     fn label(&self) -> String {
-        match self.share {
-            Some(i) => format!("shares[{i}].{}", self.key),
+        match &self.share {
+            Some((i, _)) => format!("shares[{i}].{}", self.key),
+            None => self.key.to_string(),
+        }
+    }
+
+    /// Stable key across share deletions/reorders for check_for_save diffing.
+    fn concern_key(&self) -> String {
+        match &self.share {
+            Some((_, name)) => format!("share:{name}.{}", self.key),
             None => self.key.to_string(),
         }
     }
@@ -167,15 +181,11 @@ impl NfsKlldapConfig {
             return Err(ConfigError::Validation("ldap_uri is required".into()));
         }
         if !self.standalone {
-            let uri_low = self.ldap_uri.trim().to_ascii_lowercase();
-            if !uri_low.is_empty()
-                && !uri_low.starts_with("ldap://")
-                && !uri_low.starts_with("ldaps://")
-            {
+            let uri = self.ldap_uri.trim();
+            if !uri.is_empty() && !has_ldap_scheme(uri) {
                 eprintln!(
-                    "WARN [nfs-klldap-config] ldap_uri '{}' is missing a scheme; \
-                     use ldaps:// or ldap://.",
-                    self.ldap_uri.trim()
+                    "WARN [nfs-klldap-config] ldap_uri '{uri}' is missing a scheme; \
+                     use ldaps:// or ldap://."
                 );
             }
         }
@@ -401,31 +411,49 @@ impl NfsKlldapConfig {
             }
         }
 
-        // Reject duplicate effective Pseudo paths and duplicate serve paths: both collide
-        // in Ganesha's NFSv4 pseudo-fs / export table and prevent the second export from
-        // loading. Also reject Pseudo "/" (reserved for the auto-synthesized pseudo root).
-        let mut seen_pseudo = HashSet::new();
-        let mut seen_serve = HashSet::new();
+        // Reject exact duplicate Pseudo paths and duplicate serve paths at load
+        // (1.0 behavior), and warn when two shares differ only by trailing
+        // slashes (check_for_save refuses new trailing-slash collisions).
+        let mut seen_pseudo_raw = HashSet::new();
+        let mut seen_serve_raw = HashSet::new();
+        let mut seen_pseudo_norm = HashSet::new();
+        let mut seen_serve_norm = HashSet::new();
         for share in &self.shares {
-            let pseudo = crate::normalize_path(&crate::derive_share_pseudo(share));
-            if pseudo == "/" {
+            let pseudo_raw = crate::derive_share_pseudo(share);
+            let pseudo_norm = crate::normalize_path(&pseudo_raw);
+            if pseudo_raw == "/" || pseudo_norm == "/" {
                 return Err(ConfigError::Validation(format!(
                     "share '{}': pseudo_path '/' collides with the NFSv4 pseudo-fs root; use a distinct path like /{}",
                     share.name, share.name
                 )));
             }
-            if !seen_pseudo.insert(pseudo.clone()) {
+            if !seen_pseudo_raw.insert(pseudo_raw.clone()) {
                 return Err(ConfigError::Validation(format!(
                     "share '{}': duplicate Pseudo path '{}' — each export needs a unique pseudo_path",
-                    share.name, pseudo
+                    share.name, pseudo_raw
                 )));
             }
-            let serve = crate::normalize_path(&self.serve_path_for(share));
-            if !seen_serve.insert(serve.clone()) {
+            if !seen_pseudo_norm.insert(pseudo_norm.clone()) {
+                eprintln!(
+                    "WARN [nfs-klldap-config] share '{}': pseudo_path '{}' collides with another \
+                     share once trailing slashes are removed; make each pseudo_path unique.",
+                    share.name, pseudo_raw
+                );
+            }
+            let serve_raw = self.serve_path_for(share);
+            let serve_norm = crate::normalize_path(&serve_raw);
+            if !seen_serve_raw.insert(serve_raw.clone()) {
                 return Err(ConfigError::Validation(format!(
                     "share '{}': duplicate container_path '{}' — two exports cannot serve the same Path",
-                    share.name, serve
+                    share.name, serve_raw
                 )));
+            }
+            if !seen_serve_norm.insert(serve_norm.clone()) {
+                eprintln!(
+                    "WARN [nfs-klldap-config] share '{}': container_path '{}' collides with \
+                     another share once trailing slashes are removed; make each container_path unique.",
+                    share.name, serve_raw
+                );
             }
         }
 
@@ -534,6 +562,7 @@ impl NfsKlldapConfig {
             .map(|(key, value)| GeneratedString { key, share: None, value })
             .collect();
         for (i, share) in self.shares.iter_mut().enumerate() {
+            let share_tag = first_text_line(&share.name).trim().to_string();
             let share_fields = [
                 ("name", Some(&mut share.name)),
                 ("container_path", Some(&mut share.container_path)),
@@ -541,7 +570,11 @@ impl NfsKlldapConfig {
             ];
             for (key, value) in share_fields {
                 if let Some(value) = value {
-                    all.push(GeneratedString { key, share: Some(i), value });
+                    all.push(GeneratedString {
+                        key,
+                        share: Some((i, share_tag.clone())),
+                        value,
+                    });
                 }
             }
         }
@@ -634,14 +667,15 @@ impl NfsKlldapConfig {
             );
         }
         for (i, share) in self.shares.iter().enumerate() {
+            let share_tag = first_text_line(&share.name).trim();
             for (key, value) in [
                 ("container_path", Some(share.container_path.as_str())),
                 ("source_path", share.source_path.as_deref()),
             ] {
                 if let Some(value) = value.filter(|v| has_parent_component(v)) {
-                    let indexed_key = format!("shares[{i}].{key}");
+                    let stable_key = format!("share:{share_tag}.{key}");
                     add(
-                        &indexed_key,
+                        &stable_key,
                         value,
                         format!(
                             "shares[{i}].{key} contains '..'. Write the directory \
@@ -656,6 +690,35 @@ impl NfsKlldapConfig {
 
     fn save_concerns(&self) -> Vec<SaveConcern> {
         let mut concerns = self.path_concerns();
+        // Normalized trailing-slash collisions load in 1.0 compat mode with a
+        // warning, but new saves refuse them.
+        let mut seen_pseudo_norm = HashSet::new();
+        let mut seen_serve_norm = HashSet::new();
+        for share in &self.shares {
+            let share_tag = first_text_line(&share.name).trim();
+            let pseudo_norm = crate::normalize_path(&crate::derive_share_pseudo(share));
+            if !seen_pseudo_norm.insert(pseudo_norm.clone()) {
+                concerns.push(SaveConcern {
+                    key: format!("share:{share_tag}.pseudo_path.dup"),
+                    value: pseudo_norm.clone(),
+                    message: format!(
+                        "share '{}': duplicate Pseudo path '{}' — each export needs a unique pseudo_path.",
+                        share.name, pseudo_norm
+                    ),
+                });
+            }
+            let serve_norm = crate::normalize_path(&self.serve_path_for(share));
+            if !seen_serve_norm.insert(serve_norm.clone()) {
+                concerns.push(SaveConcern {
+                    key: format!("share:{share_tag}.container_path.dup"),
+                    value: serve_norm.clone(),
+                    message: format!(
+                        "share '{}': duplicate container_path '{}' — two exports cannot serve the same Path.",
+                        share.name, serve_norm
+                    ),
+                });
+            }
+        }
         let mut copy = self.clone();
         for field in copy.generated_strings_mut() {
             // A loaded config holds the cut value, so look at the original.
@@ -674,18 +737,14 @@ impl NfsKlldapConfig {
             };
             let label = field.label();
             concerns.push(SaveConcern {
-                key: label.clone(),
+                key: field.concern_key(),
                 value: value.to_string(),
                 message: format!("{label} has {problem}"),
             });
         }
         if !self.standalone {
             let uri = self.ldap_uri.trim();
-            let uri_low = uri.to_ascii_lowercase();
-            if !uri.is_empty()
-                && !uri_low.starts_with("ldap://")
-                && !uri_low.starts_with("ldaps://")
-            {
+            if !uri.is_empty() && !has_ldap_scheme(uri) {
                 concerns.push(SaveConcern {
                     key: "ldap_uri".to_string(),
                     value: uri.to_string(),
@@ -782,11 +841,13 @@ impl NfsKlldapConfig {
         }
 
         if self.sssd.port.is_none() {
-            self.sssd.port = Some(if self.ldap_uri.starts_with("ldaps://") {
-                636
-            } else {
-                389
-            });
+            self.sssd.port = Some(
+                if self.ldap_uri.trim().to_ascii_lowercase().starts_with("ldaps://") {
+                    636
+                } else {
+                    389
+                },
+            );
         }
 
         let base_dn = format!(
@@ -1221,6 +1282,50 @@ mod container_path_validation_tests {
         // Load still succeeds for 1.0 backwards compatibility.
         cfg.kerberos.realm = Some("TEST.COM".into());
         assert!(cfg.validate_and_derive().is_ok());
+    }
+
+    #[test]
+    fn trailing_slash_duplicate_paths_load_for_1_0_compat_but_save_refuses_new() {
+        let mut a = minimal_share();
+        a.name = "a".into();
+        a.container_path = "/export/shared".into();
+        a.pseudo_path = Some("/shared".into());
+        let mut b = minimal_share();
+        b.name = "b".into();
+        b.container_path = "/export/shared/".into();
+        b.pseudo_path = Some("/shared/".into());
+        let mut cfg = minimal_cfg_with_share(a);
+        cfg.shares.push(b);
+        assert!(cfg.validate_and_derive().is_ok(), "1.0 trailing-slash config must still load");
+        assert!(cfg.check_for_save(None).is_err(), "new trailing-slash duplicate must be refused on save");
+        assert!(cfg.check_for_save(Some(&cfg)).is_ok(), "unchanged on-disk duplicate only warns");
+    }
+
+    #[test]
+    fn deleting_first_share_keeps_second_share_existing_concern_non_fatal() {
+        let mut first = minimal_share();
+        first.name = "first".into();
+        first.container_path = "/export/first".into();
+        let mut second = minimal_share();
+        second.name = "second".into();
+        second.container_path = "/export/a/../second".into();
+        let mut on_disk = minimal_cfg_with_share(first);
+        on_disk.shares.push(second.clone());
+
+        let after_delete = minimal_cfg_with_share(second);
+        let warnings = after_delete
+            .check_for_save(Some(&on_disk))
+            .expect("deleting share 0 must not turn share 1's existing concern into an error");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn uppercase_ldaps_scheme_passes_both_save_and_startup_checks() {
+        assert!(has_ldap_scheme("LDAPS://klldap.test:6360"));
+        assert!(crate::startup::ldap_uri_is_structurally_valid("LDAPS://klldap.test:6360"));
+        let mut cfg = minimal_cfg_with_share(minimal_share());
+        cfg.ldap_uri = "LDAPS://klldap.test:6360".into();
+        assert!(cfg.check_for_save(None).is_ok());
     }
 
     #[test]

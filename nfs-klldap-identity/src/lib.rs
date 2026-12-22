@@ -24,7 +24,7 @@ pub use krb5::{
     read_keytab_nfs_principals, read_keytab_realms, resolve_nfs_host_identity, KeytabInfo, NfsHostIdentity,
 };
 pub use ldap::{
-    BindProblem, CertRefusal, certs_from_pem, holds_root, check_bind, effective_ldap_search_bases, escape_ldap_filter, HeldRevision, IdentityCounts, IdLdapResolver, IdMapSnapshot, ldap_conn_settings, ldap_conn_settings_trusting, ldap_tls_policy, LdapResolverInputs, LdapSearchBasesInput, probe_server, probe_server_with_custom_ca, ServerTrust, to_pem,
+    BindProblem, CertRefusal, certs_from_pem, holds_root, check_bind, check_bind_with_bases, effective_ldap_search_bases, escape_ldap_filter, HeldRevision, IdentityCounts, IdLdapResolver, IdMapSnapshot, ldap_conn_settings, ldap_conn_settings_trusting, ldap_tls_policy, LdapResolverInputs, LdapSearchBasesInput, probe_server, probe_server_with_custom_ca, ServerTrust, to_pem,
     machine_group_gids_for_principal, machine_supplemental_gids_from_snapshot,
     PosixAttributeMapping, PosixGroupEntry, PosixMappingInput, PosixUserEntry,
     ReloadReason, ReloadSchedule, resolve_posix_attribute_mapping,

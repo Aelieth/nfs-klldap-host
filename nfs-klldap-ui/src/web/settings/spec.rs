@@ -450,7 +450,9 @@ pub(crate) fn apply_structured_form_to_toml_doc(
                         _ => (*default).to_string(),
                     };
                     set_key(doc, spec.section, spec.key, val);
-                } else if form.fields.contains_key(spec.name) {
+                } else if form.fields.contains_key(spec.name)
+                    || form.fields.contains_key(&format!("{}_present", spec.name))
+                {
                     set_key(doc, spec.section, spec.key, *default);
                 }
             }

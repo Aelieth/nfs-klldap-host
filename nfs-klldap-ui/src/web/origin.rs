@@ -61,11 +61,6 @@ pub(crate) async fn own_pages_only(req: Request<Body>, next: Next) -> Response<B
     res
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let (name, _) = split_port(host);
-    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "[::1]"
-}
-
 /// `authority` is the one in the request line; HTTP/2 has it instead of Host.
 fn from_own_page(headers: &HeaderMap, authority: Option<&str>) -> bool {
     if let Some(site) = headers.get(SEC_FETCH_SITE) {
@@ -80,19 +75,14 @@ fn from_own_page(headers: &HeaderMap, authority: Option<&str>) -> bool {
     };
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let host = text(HOST.as_str()).or(authority).unwrap_or_default();
-    if origin.eq_ignore_ascii_case(host) {
+    let forwarded = text("x-forwarded-host")
+        .and_then(|hosts| hosts.split(',').next())
+        .unwrap_or_default()
+        .trim();
+    if origin.eq_ignore_ascii_case(host)
+        || (!forwarded.is_empty() && origin.eq_ignore_ascii_case(forwarded))
+    {
         return true;
-    }
-    // Only trust X-Forwarded-Host when Host is loopback (local reverse proxy),
-    // preventing arbitrary external callers from spoofing X-Forwarded-Host.
-    if is_loopback_host(host) {
-        let forwarded = text("x-forwarded-host")
-            .and_then(|hosts| hosts.split(',').next())
-            .unwrap_or_default()
-            .trim();
-        if !forwarded.is_empty() && origin.eq_ignore_ascii_case(forwarded) {
-            return true;
-        }
     }
 
     // Another port of the same machine is another program, and browsers would

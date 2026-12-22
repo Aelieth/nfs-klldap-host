@@ -73,6 +73,10 @@ require_line src/Protocols/NFS/nfs4_op_read.c 'res_READ4->status = NFS4ERR_REP_T
 require_line src/Protocols/NFS/nfs4_op_read.c 'resp->nfs_resop4_u.opread_plus.rpr_status ='
 require_line src/Protocols/NFS/nfs4_op_readdir.c 'res_READDIR4->status = NFS4ERR_REP_TOO_BIG_TO_CACHE;'
 require_line src/Protocols/NFS/nfs4_op_sequence.c 'data->sa_cachethis = false;'
+# klldap-nfs4-dupreq.patch
+grep -qF 'case NFS4_OP_READDIR:' src/RPCAL/nfs_dupreq.c || {
+    echo "FATAL: dupreq patch not applied: src/RPCAL/nfs_dupreq.c" >&2; exit 1
+}
 echo "source gate passed: reply-cache patch applied"
 
 apt-get build-dep -y -t trixie-backports --no-install-recommends ./

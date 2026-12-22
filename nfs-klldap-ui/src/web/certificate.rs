@@ -330,6 +330,7 @@ pub(crate) async fn trust_certificate(
     Form(form): Form<TrustForm>,
 ) -> Result<Response, Redirect> {
     let user = require_auth(&state, &headers).await?;
+    let _write_guard = state.config_write_lock.lock().await;
     let path = state.config_path.clone();
     let stored = tokio::task::spawn_blocking(move || {
         if off_by_environment() {

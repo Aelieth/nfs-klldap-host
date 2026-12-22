@@ -205,3 +205,83 @@ async fn an_admin_stays_signed_in_while_the_directory_is_down() {
     let r = send(&app, "POST", "/settings/save", &[("cookie", &cookie)], form).await;
     assert_eq!(r.status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn setup_password_requires_setup_proof_or_live_admin_membership() {
+    let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    let admin = state.auth.create_privileged_session("someadmin");
+    let client = state.lldap.read().await.clone();
+    let app = router(state.clone());
+
+    // Unauthenticated POST /setup-password must be refused.
+    let r = send(
+        &app,
+        "POST",
+        "/setup-password",
+        &[],
+        "username=localhost&password=newpassword123",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(!state.auth.has_simple_password());
+
+    // Revoked LDAP admin session must fail closed on POST /setup-password.
+    *client.live_check_answer.lock().unwrap() =
+        Some(Err(MembershipError::NotMember("'someadmin' is not a member".into())));
+    let cookie = format!("session={admin}");
+    let r = send(
+        &app,
+        "POST",
+        "/setup-password",
+        &[("cookie", &cookie)],
+        "username=localhost&password=newpassword123",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(!state.auth.has_simple_password());
+}
+
+#[test]
+fn wrong_password_for_klldap_admin_is_refused() {
+    use crate::sign_in::{check_sign_in, Directory, FoundUser, SignInError};
+    struct MockDir {
+        good_pw: &'static str,
+    }
+    impl Directory for MockDir {
+        fn bind_service(&mut self) -> Result<(), SignInError> {
+            Ok(())
+        }
+        fn find_user(&mut self, name: &str, _posix_only: bool) -> Result<Option<FoundUser>, SignInError> {
+            Ok((name == "admin").then(|| FoundUser {
+                dn: "uid=admin,ou=people,dc=test".into(),
+                member_of: vec!["cn=lldap_admin,ou=groups,dc=test".into()],
+            }))
+        }
+        fn find_group(&mut self, name: &str, _posix_only: bool) -> Result<Option<String>, SignInError> {
+            Ok((name == "lldap_admin").then(|| "cn=lldap_admin,ou=groups,dc=test".into()))
+        }
+        fn is_member(&mut self, _user: &str, _group_dn: &str) -> Result<bool, SignInError> {
+            Ok(true)
+        }
+        fn usual_dn(&self, name: &str) -> String {
+            format!("uid={name},ou=people,dc=test")
+        }
+        fn bind_user(&mut self, dn: &str, password: &str) -> Result<(), SignInError> {
+            if dn == "uid=admin,ou=people,dc=test" && password == self.good_pw {
+                Ok(())
+            } else {
+                Err(SignInError::Refused("invalidCredentials".into()))
+            }
+        }
+    }
+    let mut dir = MockDir { good_pw: "correct-horse" };
+    assert!(matches!(
+        check_sign_in(&mut dir, "admin", "wrong-pass", "lldap_admin"),
+        Err(SignInError::Refused(_))
+    ));
+    assert!(matches!(
+        check_sign_in(&mut dir, "ghost", "correct-horse", "lldap_admin"),
+        Err(SignInError::Refused(_))
+    ));
+    assert_eq!(check_sign_in(&mut dir, "admin", "correct-horse", "lldap_admin"), Ok(()));
+}

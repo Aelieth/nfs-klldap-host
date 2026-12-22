@@ -21,6 +21,7 @@ use super::auth::cookie_values;
 
 const MARKER: &str = "own-page";
 const SET_MARKER: &str = "own-page=1; HttpOnly; SameSite=Strict; Path=/";
+const SET_MARKER_SECURE: &str = "own-page=1; HttpOnly; SameSite=Strict; Path=/; Secure";
 const SEC_FETCH_SITE: &str = "sec-fetch-site";
 
 /// Refuses requests from other web pages, and sets the marker on our own.
@@ -41,16 +42,28 @@ pub(crate) async fn own_pages_only(req: Request<Body>, next: Next) -> Response<B
     // Browsers that send Sec-Fetch-Site never need the marker.
     let needs_marker = !req.headers().contains_key(SEC_FETCH_SITE)
         && cookie_values(req.headers(), MARKER).is_empty();
+    let is_https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+        || req.uri().scheme_str() == Some("https");
     let mut res = next.run(req).await;
     let is_page = res
         .headers()
         .get(CONTENT_TYPE)
         .is_some_and(|ct| ct.as_bytes().starts_with(b"text/html"));
     if needs_marker && is_page {
+        let val = if is_https { SET_MARKER_SECURE } else { SET_MARKER };
         res.headers_mut()
-            .append(SET_COOKIE, HeaderValue::from_static(SET_MARKER));
+            .append(SET_COOKIE, HeaderValue::from_static(val));
     }
     res
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let (name, _) = split_port(host);
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "[::1]"
 }
 
 /// `authority` is the one in the request line; HTTP/2 has it instead of Host.
@@ -67,12 +80,19 @@ fn from_own_page(headers: &HeaderMap, authority: Option<&str>) -> bool {
     };
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let host = text(HOST.as_str()).or(authority).unwrap_or_default();
-    let forwarded = text("x-forwarded-host")
-        .and_then(|hosts| hosts.split(',').next())
-        .unwrap_or_default()
-        .trim();
-    if origin.eq_ignore_ascii_case(host) || origin.eq_ignore_ascii_case(forwarded) {
+    if origin.eq_ignore_ascii_case(host) {
         return true;
+    }
+    // Only trust X-Forwarded-Host when Host is loopback (local reverse proxy),
+    // preventing arbitrary external callers from spoofing X-Forwarded-Host.
+    if is_loopback_host(host) {
+        let forwarded = text("x-forwarded-host")
+            .and_then(|hosts| hosts.split(',').next())
+            .unwrap_or_default()
+            .trim();
+        if !forwarded.is_empty() && origin.eq_ignore_ascii_case(forwarded) {
+            return true;
+        }
     }
 
     // Another port of the same machine is another program, and browsers would

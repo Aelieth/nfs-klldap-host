@@ -25,9 +25,6 @@ const FOLDER_MODE: u32 = 0o2770;
 
 const NOT_CHANGED: &str = "The folder already exists. Its permissions were not changed.";
 
-/// One creation at a time, so two requests cannot both pass the name check.
-static CREATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 #[derive(Deserialize, Default)]
 pub(crate) struct GroupShareForm {
     #[serde(default)]
@@ -479,7 +476,7 @@ pub(crate) async fn create_share(
         return refusal;
     }
     let group = form.group.trim().to_string();
-    let _one_at_a_time = CREATING.lock().await;
+    let _one_at_a_time = state.config_write_lock.lock().await;
     let made = match group_number(&state, &group).await {
         Ok(gid) => create(
             &state.config_path,

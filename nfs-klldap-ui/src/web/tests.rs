@@ -59,6 +59,8 @@ fn test_app_state(cp: &std::path::Path, mountinfo: Option<PathBuf>) -> AppState 
         fs_probe_mountinfo_path: mountinfo,
         acl_caps: test_acl_caps(),
         acl_alert: test_acl_alert(),
+        webui_cert_alert: Arc::new(StdMutex::new(None)),
+        config_write_lock: Arc::new(Mutex::new(())),
         check_in: Default::default(),
     }
 }
@@ -494,16 +496,10 @@ async fn saving_the_klldap_web_address_hot_applies_only_that_field() {
     let probe = state.clone();
     let app = router(state);
 
-    // Raw TOML save: set the address AND change the bind DN on disk in one
-    // save. Only the web address may reach memory; the bind DN stays staged.
+    // Raw TOML save: changing klldap_web_url while the running account and
+    // ldap_uri match hot-applies klldap_web_url right away.
     let disk = std::fs::read_to_string(&cp).unwrap();
-    let raw = format!(
-        "klldap_web_url = \"https://klldap.raw.example\"\n{}",
-        disk.replace(
-            &format!("ldap_default_bind_dn = \"{bind_before}\""),
-            "ldap_default_bind_dn = \"uid=staged\"",
-        )
-    );
+    let raw = format!("klldap_web_url = \"https://klldap.raw.example\"\n{disk}");
     let (st, html) = post_settings_form(
         &app,
         "/settings/save-raw",
@@ -515,31 +511,66 @@ async fn saving_the_klldap_web_address_hot_applies_only_that_field() {
     assert_eq!(
         probe.config.read().unwrap().klldap_web_url.as_deref(),
         Some("https://klldap.raw.example"),
-        "raw save must hot-apply the web address into memory"
+        "raw save with matching account must hot-apply the web address into memory"
+    );
+    assert!(html.contains(APPLIED_NOW), "a changed raw save must say the web address applied now");
+
+    // Raw TOML save that ALSO changes the bind DN must NOT hot-apply a new web
+    // address into the running check-in client (both stay staged until restart).
+    let raw_other_acct = format!(
+        "klldap_web_url = \"https://klldap.staged.example\"\n{}",
+        disk.replace(
+            &format!("ldap_default_bind_dn = \"{bind_before}\""),
+            "ldap_default_bind_dn = \"uid=staged\"",
+        )
+    );
+    let (st, html) = post_settings_form(
+        &app,
+        "/settings/save-raw",
+        &token,
+        format!("raw_content={}", urlencoding::encode(&raw_other_acct)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.raw.example"),
+        "changing the bind DN alongside klldap_web_url must keep both staged"
     );
     assert_eq!(
         probe.config.read().unwrap().sssd.ldap_default_bind_dn,
         bind_before,
         "the bind DN changed on disk must stay staged in memory, not hot-applied"
     );
-    assert!(html.contains(APPLIED_NOW), "a changed raw save must say the web address applied now");
-
-    // A rejected save changes nothing: invalid TOML never reaches the config.
+    assert!(!html.contains(APPLIED_NOW));
+    // Restore original bind DN on disk for structured-save assertions below.
     let _ = post_settings_form(
+        &app,
+        "/settings/save-raw",
+        &token,
+        format!("raw_content={}", urlencoding::encode(&raw)),
+    )
+    .await;
+
+    // A rejected save changes nothing: invalid TOML never reaches the config
+    // and preserves the user's draft inside the full settings page.
+    let (st, bad_html) = post_settings_form(
         &app,
         "/settings/save-raw",
         &token,
         format!("raw_content={}", urlencoding::encode("[unclosed")),
     )
     .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(bad_html.contains("alert-danger") && bad_html.contains("[unclosed"));
     assert_eq!(
         probe.config.read().unwrap().klldap_web_url.as_deref(),
         Some("https://klldap.raw.example"),
         "a rejected save must not touch the in-memory web address"
     );
 
-    // Structured form save sets a corrected address (the path a home admin
-    // uses); a re-save applies again, not just the first one.
+    // Structured form save changing klldap_web_url WITHOUT re-entering the bind
+    // password is refused (Decision #2 / #13).
     let (st, html) = post_settings_form(
         &app,
         "/settings/save",
@@ -548,17 +579,41 @@ async fn saving_the_klldap_web_address_hot_applies_only_that_field() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert!(html.contains("alert-danger") && html.contains("sssd.bind_pw"), "{html}");
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.raw.example"),
+        "refused save must not change the in-memory web address"
+    );
+
+    // Structured form save WITH the bind password sets and hot-applies the
+    // corrected address; a re-save applies again, not just the first one.
+    let pw = probe.config.read().unwrap().sssd.ldap_default_authtok.clone();
+    let (st, html) = post_settings_form(
+        &app,
+        "/settings/save",
+        &token,
+        format!(
+            "klldap_web_url=https%3A%2F%2Fklldap.one.example&sssd_bind_pw={}",
+            urlencoding::encode(&pw)
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(
         probe.config.read().unwrap().klldap_web_url.as_deref(),
         Some("https://klldap.one.example"),
-        "form save must hot-apply the web address"
+        "form save with bind password must hot-apply the web address"
     );
     assert!(html.contains(APPLIED_NOW), "a changed form save must say the web address applied now");
     let (st, _) = post_settings_form(
         &app,
         "/settings/save",
         &token,
-        "klldap_web_url=https%3A%2F%2Fklldap.two.example".into(),
+        format!(
+            "klldap_web_url=https%3A%2F%2Fklldap.two.example&sssd_bind_pw={}",
+            urlencoding::encode(&pw)
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -568,7 +623,7 @@ async fn saving_the_klldap_web_address_hot_applies_only_that_field() {
         "a corrected address must hot-apply, not just the first save"
     );
 
-    // Clearing the field back to blank also applies at once (TextOrClear).
+    // Clearing the field back to blank also applies at once without re-entering the password.
     let (st, _) = post_settings_form(&app, "/settings/save", &token, "klldap_web_url=".into()).await;
     assert_eq!(st, StatusCode::OK);
     assert!(
@@ -588,6 +643,42 @@ async fn saving_the_klldap_web_address_hot_applies_only_that_field() {
         html.contains("take effect after"),
         "an unchanged save keeps the staged wording"
     );
+}
+
+#[tokio::test]
+async fn settings_save_shares_matches_by_name_preserves_all_squash_and_refuses_corrupt_toml() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (state, _mi) = acl_watch_state(&tmp, "", true);
+    let cp = state.config_path.clone();
+    // Seed two shares: first has source_path + collab_group; second has all_squash and no squash default.
+    let base = "ldap_uri = \"ldaps://klldap.test:6360\"\n\
+         [storage]\ncontainer_root = \"/export\"\n\
+         [sssd]\nldap_default_bind_dn = \"uid=admin,ou=people,dc=test\"\nldap_default_authtok = \"sekret\"\n\
+         [[shares]]\nname = \"first\"\nhost_path = \"/srv/first\"\ncontainer_path = \"/export/first\"\nsource_path = \"/export/first-src\"\ncollab_group = \"team1\"\n\
+         [[shares]]\nname = \"second\"\nhost_path = \"/srv/second\"\ncontainer_path = \"/export/second\"\nsquash = \"all_squash\"\n";
+    std::fs::write(&cp, base).unwrap();
+    let token = state.auth.create_privileged_session("localhost");
+    let app = router(state);
+
+    // Delete `first` and keep only `second` at index 0: `second` must NOT inherit
+    // `first`'s source_path/collab_group (#1) and must keep `all_squash` (#3).
+    let form = "share_name_0=second&share_host_0=%2Fsrv%2Fsecond&share_container_path_0=%2Fexport%2Fsecond&share_rw_0=true";
+    let (st, html) = post_settings_form(&app, "/settings/save-shares", &token, form.into()).await;
+    assert_eq!(st, StatusCode::OK, "{html}");
+    let after = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
+    assert_eq!(after.shares.len(), 1);
+    assert_eq!(after.shares[0].name, "second");
+    assert_eq!(after.shares[0].source_path, None, "deleted share's source_path must not leak");
+    assert_eq!(after.shares[0].collab_group, None, "deleted share's collab_group must not leak");
+    assert_eq!(after.shares[0].squash.as_deref(), Some("all_squash"), "all_squash must survive");
+
+    // Corrupt TOML on disk must NEVER be wiped by structured or shares save (#2).
+    let broken = "[unclosed\nldap_uri = \"ldaps://klldap.test:6360\"\n";
+    std::fs::write(&cp, broken).unwrap();
+    let (st, html) = post_settings_form(&app, "/settings/save", &token, "webui_session_timeout_minutes=45".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(html.contains("alert-danger") && html.contains("TOML syntax error"), "{html}");
+    assert_eq!(std::fs::read_to_string(&cp).unwrap(), broken);
 }
 
 fn write_watch_mountinfo(path: &std::path::Path, mount: &std::path::Path, capable: bool) {
@@ -3370,7 +3461,7 @@ async fn settings_maintenance_endpoints_gate_and_report() {
     let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
     let json = String::from_utf8_lossy(&body);
     assert!(json.contains(r#""ok":true"#), "{json}");
-    assert!(json.contains("share 'data'") && json.contains("incapable"), "{json}");
+    assert!(json.contains("share &#39;data&#39;") && json.contains("incapable"), "{json}");
 
     // Identity refresh fails honestly on the creds-less offline test client.
     let req = Request::builder()

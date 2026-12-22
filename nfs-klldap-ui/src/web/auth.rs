@@ -189,7 +189,10 @@ pub async fn login(
         return too_soon(render_sign_in_error(&state, error), wait);
     }
 
-    let result: Result<(), String> = if username == "localhost" {
+    let is_localhost = username.eq_ignore_ascii_case("localhost");
+    let canonical_user = if is_localhost { "localhost" } else { username };
+
+    let result: Result<(), String> = if is_localhost {
         check_localhost_password(&state, password.clone()).await
     } else if !state.directory_in_use() {
         Err("Only the account localhost can sign in on this server.".into())
@@ -220,7 +223,7 @@ pub async fn login(
             for old in cookie_values(&headers, SESSION_COOKIE) {
                 state.auth.logout(&old);
             }
-            let token = state.auth.create_privileged_session(username);
+            let token = state.auth.create_privileged_session(canonical_user);
             let mut response_headers = HeaderMap::new();
             insert_session_cookie(&state, &headers, &mut response_headers, &token);
 
@@ -261,6 +264,25 @@ pub async fn setup_password(
     if state.auth.has_simple_password() {
         let error = "The password has already been set. Sign in with it.".to_string();
         return (StatusCode::BAD_REQUEST, render_login(&state, false, Some(error))).into_response();
+    }
+    let has_setup_cookie = cookie_values(&headers, SETUP_COOKIE)
+        .iter()
+        .any(|c| state.setup_access.is_valid(c));
+    if !has_setup_cookie {
+        let Some(session_user) = validate_session_in_headers(&state, &headers) else {
+            return setup_token_refused(&state);
+        };
+        if !session_user.eq_ignore_ascii_case("localhost") && state.directory_in_use() {
+            let client = state.lldap.read().await.clone();
+            if let Err(e) = client
+                .verify_admin_group_membership_live(&session_user, state.auth.admin_group())
+                .await
+            {
+                let error = format!("Admin verification failed — {e}");
+                return (StatusCode::FORBIDDEN, render_login(&state, false, Some(error)))
+                    .into_response();
+            }
+        }
     }
     match store_localhost_password(&state, form.password).await {
         Ok(()) => {

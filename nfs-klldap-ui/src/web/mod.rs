@@ -107,6 +107,11 @@ pub struct AppState {
     /// Persistent banner set by the ACL re-probe loop when an explicit-ACL
     /// share lands on a filesystem that can no longer store ACLs.
     pub acl_alert: Arc<StdMutex<Option<String>>>,
+    /// Notice shown when custom WebUI TLS files could not be loaded and the
+    /// server fell back to its managed self-signed certificate.
+    pub webui_cert_alert: Arc<StdMutex<Option<String>>>,
+    /// Serializes read-modify-write saves to `nfs-klldap.conf` across handlers.
+    pub config_write_lock: Arc<Mutex<()>>,
     /// Asks for a KLLDAP check-in and holds its status line.
     pub check_in: crate::check_in::CheckIn,
 }
@@ -208,6 +213,15 @@ impl AppState {
         };
         let changed = {
             let mut live = self.config.write().unwrap_or_else(|p| p.into_inner());
+            // Only hot-apply when the directory address and service account on
+            // disk match the running ones (prevents a raw-TOML save that swaps
+            // accounts or ldap_uri from sending the running password elsewhere).
+            let same_directory = live.ldap_uri.trim() == disk.ldap_uri.trim()
+                && crate::config::ldap_service_creds(&live)
+                    == crate::config::ldap_service_creds(&disk);
+            if !same_directory {
+                return false;
+            }
             let changed = live.klldap_web_url != disk.klldap_web_url;
             live.klldap_web_url = disk.klldap_web_url;
             changed
@@ -215,7 +229,7 @@ impl AppState {
         if changed {
             // The standing status complained about the address that just
             // changed; drop it so the panel stops nagging about an address the
-            // admin has fixed. The loop re-evaluates within one tick.
+            // admin has fixed. The loop re-evaluates right away.
             self.check_in.clear_status();
         }
         changed

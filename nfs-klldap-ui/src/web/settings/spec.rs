@@ -7,13 +7,6 @@ use nfs_klldap_config::NfsKlldapConfig;
 
 use super::StructuredSettingsForm;
 
-/// Typed value moved between form and config.
-pub(crate) enum FieldValue {
-    Str(Option<String>),
-    Bool(Option<bool>),
-    U16(Option<u16>),
-}
-
 /// Persistence/behavior class of a field. Each variant mirrors one of the
 /// historical hand-written per-field block shapes exactly.
 pub(crate) enum FieldKind {
@@ -53,7 +46,6 @@ pub(crate) struct FieldSpec {
     /// TOML key inside the section.
     pub key: &'static str,
     pub kind: FieldKind,
-    pub set: fn(&mut NfsKlldapConfig, FieldValue),
 }
 
 pub(crate) const FIELDS: &[FieldSpec] = &[
@@ -62,44 +54,24 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
         section: "",
         key: "ldap_uri",
         kind: FieldKind::Text,
-        set: |c, v| {
-            if let FieldValue::Str(Some(s)) = v {
-                c.ldap_uri = s;
-            }
-        },
     },
     FieldSpec {
         name: "standalone",
         section: "",
         key: "standalone",
         kind: FieldKind::BoolIfSent,
-        set: |c, v| {
-            if let FieldValue::Bool(Some(b)) = v {
-                c.standalone = b;
-            }
-        },
     },
     FieldSpec {
         name: "klldap_web_url",
         section: "",
         key: "klldap_web_url",
         kind: FieldKind::TextOrClear,
-        set: |c, v| {
-            if let FieldValue::Str(s) = v {
-                c.klldap_web_url = s;
-            }
-        },
     },
     FieldSpec {
         name: "storage_container_root",
         section: "storage",
         key: "container_root",
         kind: FieldKind::Text,
-        set: |c, v| {
-            if let FieldValue::Str(Some(s)) = v {
-                c.storage.container_root = s;
-            }
-        },
     },
     FieldSpec {
         name: "server_hostname",
@@ -108,44 +80,24 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
         kind: FieldKind::OverrideText {
             remove_when_blank: false,
         },
-        set: |c, v| {
-            if let FieldValue::Str(s) = v {
-                c.server.hostname = s;
-            }
-        },
     },
     FieldSpec {
         name: "sssd_bind_dn",
         section: "sssd",
         key: "ldap_default_bind_dn",
         kind: FieldKind::Text,
-        set: |c, v| {
-            if let FieldValue::Str(Some(s)) = v {
-                c.sssd.ldap_default_bind_dn = s;
-            }
-        },
     },
     FieldSpec {
         name: "sssd_bind_pw",
         section: "sssd",
         key: "ldap_default_authtok",
         kind: FieldKind::Password,
-        set: |c, v| {
-            if let FieldValue::Str(Some(s)) = v {
-                c.sssd.ldap_default_authtok = s;
-            }
-        },
     },
     FieldSpec {
         name: "sssd_port",
         section: "sssd",
         key: "port",
         kind: FieldKind::Port,
-        set: |c, v| {
-            if let FieldValue::U16(p @ Some(_)) = v {
-                c.sssd.port = p;
-            }
-        },
     },
     FieldSpec {
         name: "sssd_search_base",
@@ -153,11 +105,6 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
         key: "ldap_search_base",
         kind: FieldKind::OverrideText {
             remove_when_blank: true,
-        },
-        set: |c, v| {
-            if let FieldValue::Str(s) = v {
-                c.sssd.ldap_search_base = s;
-            }
         },
     },
     FieldSpec {
@@ -167,11 +114,6 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
         kind: FieldKind::OverrideText {
             remove_when_blank: false,
         },
-        set: |c, v| {
-            if let FieldValue::Str(s) = v {
-                c.sssd.ldap_user_search_base = s;
-            }
-        },
     },
     FieldSpec {
         name: "sssd_group_base",
@@ -179,11 +121,6 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
         key: "ldap_group_search_base",
         kind: FieldKind::OverrideText {
             remove_when_blank: false,
-        },
-        set: |c, v| {
-            if let FieldValue::Str(s) = v {
-                c.sssd.ldap_group_search_base = s;
-            }
         },
     },
     FieldSpec {
@@ -193,11 +130,6 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
         kind: FieldKind::OverrideText {
             remove_when_blank: true,
         },
-        set: |c, v| {
-            if let FieldValue::Str(s) = v {
-                c.sssd.ldap_tls_reqcert = s;
-            }
-        },
     },
     FieldSpec {
         name: "sssd_ldap_tls_cacert",
@@ -206,55 +138,30 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
         kind: FieldKind::OverrideText {
             remove_when_blank: true,
         },
-        set: |c, v| {
-            if let FieldValue::Str(s) = v {
-                c.sssd.ldap_tls_cacert = s;
-            }
-        },
     },
     FieldSpec {
         name: "sssd_ldap_id_use_start_tls",
         section: "sssd",
         key: "ldap_id_use_start_tls",
         kind: FieldKind::OverrideBool,
-        set: |c, v| {
-            if let FieldValue::Bool(b) = v {
-                c.sssd.ldap_id_use_start_tls = b;
-            }
-        },
     },
     FieldSpec {
         name: "sssd_enumerate",
         section: "sssd",
         key: "enumerate",
         kind: FieldKind::OverrideBool,
-        set: |c, v| {
-            if let FieldValue::Bool(b) = v {
-                c.sssd.enumerate = b;
-            }
-        },
     },
     FieldSpec {
         name: "kllldap_ignored_attributes",
         section: "sssd",
         key: "kllldap_ignored_attributes",
         kind: FieldKind::BoolAlways,
-        set: |c, v| {
-            if let FieldValue::Bool(b) = v {
-                c.sssd.kllldap_ignored_attributes = Some(b.unwrap_or(false));
-            }
-        },
     },
     FieldSpec {
         name: "navahi_discovery",
         section: "",
         key: "navahi_discovery",
         kind: FieldKind::BoolAlways,
-        set: |c, v| {
-            if let FieldValue::Bool(b) = v {
-                c.navahi_discovery = b.unwrap_or(false);
-            }
-        },
     },
     FieldSpec {
         name: "kerberos_realm",
@@ -263,33 +170,18 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
         kind: FieldKind::OverrideText {
             remove_when_blank: false,
         },
-        set: |c, v| {
-            if let FieldValue::Str(s) = v {
-                c.kerberos.realm = s;
-            }
-        },
     },
     FieldSpec {
         name: "ganesha_default_security",
         section: "ganesha",
         key: "default_security",
         kind: FieldKind::OverrideSelect { default: "krb5p" },
-        set: |c, v| {
-            if let FieldValue::Str(Some(s)) = v {
-                c.ganesha.default_security = s;
-            }
-        },
     },
     FieldSpec {
         name: "webui_session_timeout_minutes",
         section: "webui",
         key: "session_timeout_minutes",
         kind: FieldKind::U16OrClear,
-        set: |c, v| {
-            if let FieldValue::U16(p) = v {
-                c.webui.session_timeout_minutes = p;
-            }
-        },
     },
 ];
 
@@ -451,93 +343,29 @@ pub(crate) fn changes_ldap_uri_without_password(
     !retyped && !current.iter().any(|c| c.trim() == uri)
 }
 
-/// Apply the submitted form to the validated config side.
-pub(crate) fn apply_structured_form_to_config(
+/// True when the form sets a new non-empty klldap_web_url without re-entering
+/// the bind password, which would send the stored password to a new web host.
+/// Clearing the field back to blank (auto-discovery) does not require retyping.
+pub(crate) fn changes_klldap_web_url_without_password(
     form: &StructuredSettingsForm,
-    cfg: &mut NfsKlldapConfig,
-) {
-    for spec in FIELDS {
-        match &spec.kind {
-            FieldKind::Text => {
-                if let Some(v) = form_str(form, spec.name) {
-                    (spec.set)(cfg, FieldValue::Str(Some(v.to_string())));
-                }
-            }
-            FieldKind::TextOrClear => {
-                if let Some(v) = form_str(form, spec.name) {
-                    let v = v.trim();
-                    let val = (!v.is_empty()).then(|| v.to_string());
-                    (spec.set)(cfg, FieldValue::Str(val));
-                }
-            }
-            FieldKind::Password => {
-                if let Some(v) = form_str(form, spec.name) {
-                    if !v.trim().is_empty() {
-                        (spec.set)(cfg, FieldValue::Str(Some(v.to_string())));
-                    }
-                }
-            }
-            FieldKind::Port => {
-                if let Some(p) =
-                    form_str(form, spec.name).and_then(|v| v.trim().parse::<u16>().ok())
-                {
-                    (spec.set)(cfg, FieldValue::U16(Some(p)));
-                }
-            }
-            FieldKind::U16OrClear => {
-                if let Some(v) = form_str(form, spec.name) {
-                    if v.trim().is_empty() {
-                        (spec.set)(cfg, FieldValue::U16(None));
-                    } else if let Ok(p) = v.trim().parse::<u16>() {
-                        (spec.set)(cfg, FieldValue::U16(Some(p)));
-                    }
-                }
-            }
-            FieldKind::OverrideText { .. } => {
-                if form_flag(form, &format!("override_{}", spec.name)) {
-                    if let Some(v) = form_str(form, spec.name) {
-                        let val = if v.trim().is_empty() {
-                            None
-                        } else {
-                            Some(v.to_string())
-                        };
-                        (spec.set)(cfg, FieldValue::Str(val));
-                    }
-                }
-            }
-            FieldKind::OverrideBool => {
-                if form_flag(form, &format!("override_{}", spec.name)) {
-                    (spec.set)(cfg, FieldValue::Bool(form_bool(form, spec.name)));
-                }
-            }
-            FieldKind::BoolIfSent => {
-                if let Some(v) = form_bool(form, spec.name) {
-                    (spec.set)(cfg, FieldValue::Bool(Some(v)));
-                }
-            }
-            FieldKind::BoolAlways => {
-                (spec.set)(cfg, FieldValue::Bool(Some(form_flag(form, spec.name))));
-            }
-            FieldKind::OverrideSelect { default } => {
-                if form_flag(form, &format!("override_{}", spec.name)) {
-                    if let Some(v) = form_str(form, spec.name) {
-                        let val = if v.trim().is_empty() {
-                            (*default).to_string()
-                        } else {
-                            v.to_string()
-                        };
-                        (spec.set)(cfg, FieldValue::Str(Some(val)));
-                    }
-                } else {
-                    (spec.set)(cfg, FieldValue::Str(Some((*default).to_string())));
-                }
-            }
-        }
+    current: &[&str],
+) -> bool {
+    let Some(url) = form_str(form, "klldap_web_url").map(str::trim) else {
+        return false;
+    };
+    if url.is_empty() {
+        return false;
     }
-    apply_probe_form_to_config(form, cfg);
+    let retyped = form_str(form, "sssd_bind_pw").is_some_and(|pw| !pw.trim().is_empty());
+    fn norm(s: &str) -> &str {
+        s.trim().trim_end_matches('/')
+    }
+    !retyped && !current.iter().any(|c| !norm(c).is_empty() && norm(c).eq_ignore_ascii_case(norm(url)))
 }
 
 /// Apply the submitted form to the comment-preserving on-disk TOML.
+/// Callers validate by parsing the resulting TOML, so config validation and
+/// persistence can never drift apart.
 pub(crate) fn apply_structured_form_to_toml_doc(
     form: &StructuredSettingsForm,
     doc: &mut toml_edit::DocumentMut,
@@ -622,35 +450,13 @@ pub(crate) fn apply_structured_form_to_toml_doc(
                         _ => (*default).to_string(),
                     };
                     set_key(doc, spec.section, spec.key, val);
-                } else {
+                } else if form.fields.contains_key(spec.name) {
                     set_key(doc, spec.section, spec.key, *default);
                 }
             }
         }
     }
     apply_probe_form_to_toml_doc(form, doc);
-}
-
-fn apply_probe_form_to_config(form: &StructuredSettingsForm, cfg: &mut NfsKlldapConfig) {
-    if form_flag(form, "auto_probe_ldap") {
-        cfg.probe.user_principal = None;
-        cfg.probe.client_host = None;
-    } else {
-        if let Some(v) = form_str(form, "probe_user_principal") {
-            cfg.probe.user_principal = if v.trim().is_empty() {
-                None
-            } else {
-                Some(v.to_string())
-            };
-        }
-        if let Some(v) = form_str(form, "probe_client_host") {
-            cfg.probe.client_host = if v.trim().is_empty() {
-                None
-            } else {
-                Some(v.to_string())
-            };
-        }
-    }
 }
 
 /// Auto probe checked removes [probe]; unchecked persists non-empty fields.
@@ -763,28 +569,28 @@ mod spec_tests {
     #[test]
     fn u16_or_clear_roundtrips_clears_and_ignores_garbage() {
         let mut d = doc("ldap_uri = \"x\"\n");
-        let mut cfg = NfsKlldapConfig::default();
+        let parse = |d: &toml_edit::DocumentMut| {
+            NfsKlldapConfig::parse_str("test", &d.to_string()).unwrap()
+        };
 
         let form = form_of(&[("webui_session_timeout_minutes", "45")]);
-        apply_structured_form_to_config(&form, &mut cfg);
         apply_structured_form_to_toml_doc(&form, &mut d);
-        assert_eq!(cfg.webui.session_timeout_minutes, Some(45));
+        assert_eq!(parse(&d).webui.session_timeout_minutes, Some(45));
         assert!(d.to_string().contains("session_timeout_minutes = 45"), "{d}");
 
-        // Blank clears both sides (back to the built-in default).
+        // Blank clears the key (back to the built-in default).
         let blank = form_of(&[("webui_session_timeout_minutes", "")]);
-        apply_structured_form_to_config(&blank, &mut cfg);
         apply_structured_form_to_toml_doc(&blank, &mut d);
-        assert_eq!(cfg.webui.session_timeout_minutes, None);
+        assert_eq!(parse(&d).webui.session_timeout_minutes, None);
         assert!(!d.to_string().contains("session_timeout_minutes"), "{d}");
 
         // Absent and unparsable both leave prior state alone.
-        cfg.webui.session_timeout_minutes = Some(45);
-        apply_structured_form_to_config(&form_of(&[]), &mut cfg);
-        assert_eq!(cfg.webui.session_timeout_minutes, Some(45));
+        apply_structured_form_to_toml_doc(&form, &mut d);
+        apply_structured_form_to_toml_doc(&form_of(&[]), &mut d);
+        assert_eq!(parse(&d).webui.session_timeout_minutes, Some(45));
         let garbage = form_of(&[("webui_session_timeout_minutes", "abc")]);
-        apply_structured_form_to_config(&garbage, &mut cfg);
-        assert_eq!(cfg.webui.session_timeout_minutes, Some(45));
+        apply_structured_form_to_toml_doc(&garbage, &mut d);
+        assert_eq!(parse(&d).webui.session_timeout_minutes, Some(45));
     }
 
     #[test]
@@ -824,8 +630,7 @@ mod spec_tests {
         assert!(out.contains("navahi_discovery = true"));
         assert!(out.contains("default_security = \"nfs\""));
 
-        let mut cfg = NfsKlldapConfig::default();
-        apply_structured_form_to_config(&form, &mut cfg);
+        let cfg = NfsKlldapConfig::parse_str("test", &out).unwrap();
         assert_eq!(cfg.ldap_uri, "ldaps://k.test:6360");
         assert_eq!(cfg.sssd.port, Some(6360));
         assert_eq!(cfg.server.hostname.as_deref(), Some("nas"));
@@ -835,15 +640,27 @@ mod spec_tests {
         assert!(cfg.navahi_discovery);
         assert_eq!(cfg.ganesha.default_security, "nfs");
 
-        // Override off snaps default_security back to krb5p on both sides
-        // and removes the override-gated keys.
+        // Override off snaps default_security back to krb5p and removes override-gated keys.
         let off = form_of(&[("ganesha_default_security", "nfs")]);
-        apply_structured_form_to_config(&off, &mut cfg);
-        assert_eq!(cfg.ganesha.default_security, "krb5p");
         apply_structured_form_to_toml_doc(&off, &mut d);
         let out2 = d.to_string();
         assert!(out2.contains("default_security = \"krb5p\""));
         assert!(!out2.contains("hostname = \"nas\""), "{out2}");
+    }
+
+    #[test]
+    fn a_new_klldap_web_url_needs_the_bind_password_typed_again() {
+        let current = ["https://klldap.example.test"];
+        let ask = |pairs: &[(&str, &str)]| {
+            changes_klldap_web_url_without_password(&form_of(pairs), &current)
+        };
+        assert!(ask(&[("klldap_web_url", "https://other.example.test")]));
+        assert!(!ask(&[
+            ("klldap_web_url", "https://other.example.test"),
+            ("sssd_bind_pw", "typed")
+        ]));
+        assert!(!ask(&[("klldap_web_url", "https://klldap.example.test/")]));
+        assert!(!ask(&[("klldap_web_url", "")]), "clearing back to blank is allowed");
     }
 
     #[test]

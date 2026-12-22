@@ -20,8 +20,8 @@ use crate::ldap::fake::FakeDirectory;
 use crate::ldap::filter::escape_ldap_filter;
 use crate::ldap::held::{HeldGroup, HeldSet, HeldUser};
 use crate::ldap::posix::{
-    effective_ldap_search_base, effective_ldap_search_bases, resolve_posix_attribute_mapping,
-    LdapSearchBasesInput, PosixAttributeMapping, PosixMappingInput,
+    effective_ldap_search_bases, resolve_posix_attribute_mapping, LdapSearchBasesInput,
+    PosixAttributeMapping, PosixMappingInput,
 };
 use crate::ldap::revision::{HeldRevision, DIRECTORY_REVISION_ATTR};
 
@@ -323,7 +323,13 @@ impl IdLdapResolver {
 
     /// TLS decisions delegate to the shared ldap_tls_policy (cacert-aware).
     pub fn from_inputs(inputs: &LdapResolverInputs) -> Self {
-        let search_base = effective_ldap_search_base(&inputs.search_bases, &inputs.realm);
+        let explicit_search_base = inputs
+            .search_bases
+            .ldap_search_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let (user_base, group_base) =
             effective_ldap_search_bases(&inputs.search_bases, &inputs.realm);
         let attrs = resolve_posix_attribute_mapping(&inputs.posix_mapping);
@@ -344,7 +350,7 @@ impl IdLdapResolver {
             start_tls,
             inputs.ldap_tls_cacert.clone(),
         );
-        resolver.search_base = Some(search_base);
+        resolver.search_base = explicit_search_base;
         resolver
     }
 
@@ -2484,6 +2490,33 @@ mod tests {
             ..Default::default()
         });
         assert!(r.user_base().contains("people"));
+    }
+
+    #[test]
+    fn differing_realm_uses_user_base_dc_not_realm_for_directory_root() {
+        let r = IdLdapResolver::from_inputs(&LdapResolverInputs {
+            ldap_uri: "ldaps://ldap.example.com:6360".into(),
+            realm: "KRB.EXAMPLE.COM".into(),
+            search_bases: LdapSearchBasesInput {
+                ldap_search_base: None,
+                ldap_user_search_base: Some("ou=people,dc=example,dc=com".into()),
+                ldap_group_search_base: Some("ou=groups,dc=example,dc=com".into()),
+            },
+            ..Default::default()
+        });
+        assert_eq!(r.directory_root(r.user_base()), "dc=example,dc=com");
+
+        let explicit = IdLdapResolver::from_inputs(&LdapResolverInputs {
+            ldap_uri: "ldaps://ldap.example.com:6360".into(),
+            realm: "KRB.EXAMPLE.COM".into(),
+            search_bases: LdapSearchBasesInput {
+                ldap_search_base: Some("o=acme".into()),
+                ldap_user_search_base: Some("ou=people,o=acme".into()),
+                ldap_group_search_base: Some("ou=groups,o=acme".into()),
+            },
+            ..Default::default()
+        });
+        assert_eq!(explicit.directory_root(explicit.user_base()), "o=acme");
     }
 
     #[test]

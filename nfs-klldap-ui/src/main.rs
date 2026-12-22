@@ -315,6 +315,8 @@ async fn main() {
         fs_probe_mountinfo_path: None,
         acl_caps: Arc::new(crate::web::acl_capability::AclCapabilityCache::new_from_env()),
         acl_alert: Arc::new(std::sync::Mutex::new(None)),
+        webui_cert_alert: Arc::new(std::sync::Mutex::new(None)),
+        config_write_lock: Arc::new(Mutex::new(())),
         check_in: crate::check_in::CheckIn::default(),
     };
 
@@ -333,6 +335,7 @@ async fn main() {
     // Supervisor-driven in-process config reload (graceful shares apply).
     spawn_sighup_reload_listener(state.clone());
 
+    let webui_cert_alert_slot = state.webui_cert_alert.clone();
     let app = crate::web::router(state);
 
     // Last thing before serving, so that the link ends the startup output.
@@ -365,23 +368,43 @@ async fn main() {
         let cert_display = keytab_display_host.clone();
 
         // Uses stable absolute cert paths in the container when env is unset.
-        let default_cert = "/var/lib/nfs-klldap/webui-certs/webui.crt".to_string();
-        let default_key = "/var/lib/nfs-klldap/webui-certs/webui.key".to_string();
+        let default_cert = crate::certs::DEFAULT_CERT_PATH.to_string();
+        let default_key = crate::certs::DEFAULT_KEY_PATH.to_string();
         let cert_path = std::env::var("NFS_KLLDAP_WEBUI_TLS_CERT")
             .ok()
+            .filter(|v| !v.trim().is_empty())
             .or_else(|| loaded_config.webui.tls_cert.clone())
             .unwrap_or(default_cert);
         let key_path = std::env::var("NFS_KLLDAP_WEBUI_TLS_KEY")
             .ok()
+            .filter(|v| !v.trim().is_empty())
             .or_else(|| loaded_config.webui.tls_key.clone())
             .unwrap_or(default_key);
-        let mut tls_paths = crate::certs::ensure_webui_tls_certs(
+
+        let fallback_to_self_signed = |reason: &str| {
+            let notice = format!(
+                "Custom WebUI TLS certificate/key ({cert_path} / {key_path}) could not be loaded \
+                 ({reason}). Your files were left untouched, and a temporary self-signed \
+                 certificate is being served so you can still open the WebUI and fix the paths."
+            );
+            eprintln!("WARNING: {notice}");
+            *webui_cert_alert_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(notice);
+            crate::certs::ensure_managed_self_signed_certs(&cert_hostname, &cert_realm)
+                .expect("failed to ensure fallback self-signed WebUI TLS certificates")
+        };
+
+        let mut tls_paths = match crate::certs::ensure_webui_tls_certs(
             &cert_path,
             &key_path,
             &cert_hostname,
             &cert_realm,
-        )
-        .expect("failed to ensure WebUI TLS certificates");
+        ) {
+            Ok(paths) => paths,
+            Err(crate::certs::CertError::InvalidExternal { .. }) => {
+                fallback_to_self_signed("missing, mismatched, or invalid PEM")
+            }
+            Err(e) => panic!("failed to ensure WebUI TLS certificates: {e}"),
+        };
 
         println!("\nTLS: enabled (self-signed or custom)");
         println!("Certificate: {}", tls_paths.cert.display());
@@ -396,22 +419,20 @@ async fn main() {
                 Ok(c) => c,
                 Err(first_err) => {
                     if !crate::certs::is_managed_self_signed_path(&tls_paths.cert, &tls_paths.key) {
-                        eprintln!("FATAL: Custom WebUI TLS material failed to load ({first_err}); refusing to overwrite operator files.");
-                        eprintln!("  cert: {}", tls_paths.cert.display());
-                        eprintln!("  key : {}", tls_paths.key.display());
-                        std::process::exit(1);
+                        tls_paths = fallback_to_self_signed(&first_err.to_string());
+                    } else {
+                        eprintln!(
+                            "WARNING: TLS material at {} failed to load ({first_err}); regenerating self-signed cert",
+                            tls_paths.cert.display()
+                        );
+                        tls_paths = crate::certs::regenerate_webui_tls_certs(
+                            &cert_path,
+                            &key_path,
+                            &cert_hostname,
+                            &cert_realm,
+                        )
+                        .expect("failed to regenerate WebUI TLS certificates after load failure");
                     }
-                    eprintln!(
-                        "WARNING: TLS material at {} failed to load ({first_err}); regenerating self-signed cert",
-                        tls_paths.cert.display()
-                    );
-                    tls_paths = crate::certs::regenerate_webui_tls_certs(
-                        &cert_path,
-                        &key_path,
-                        &cert_hostname,
-                        &cert_realm,
-                    )
-                    .expect("failed to regenerate WebUI TLS certificates after load failure");
                     match axum_server::tls_rustls::RustlsConfig::from_pem_file(
                         &tls_paths.cert,
                         &tls_paths.key,

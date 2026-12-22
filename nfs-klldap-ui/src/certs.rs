@@ -9,8 +9,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls_pemfile::Item;
 use thiserror::Error;
 
-const DEFAULT_CERT_PATH: &str = "/var/lib/nfs-klldap/webui-certs/webui.crt";
-const DEFAULT_KEY_PATH: &str = "/var/lib/nfs-klldap/webui-certs/webui.key";
+pub(crate) const DEFAULT_CERT_PATH: &str = "/var/lib/nfs-klldap/webui-certs/webui.crt";
+pub(crate) const DEFAULT_KEY_PATH: &str = "/var/lib/nfs-klldap/webui-certs/webui.key";
 const MAX_SANS: usize = 10;
 
 /// Errors that can occur while ensuring or loading WebUI TLS material.
@@ -83,6 +83,28 @@ pub fn ensure_webui_tls_certs(
         });
     }
 
+    write_self_signed_material(&cert_path, &key_path, hostname, realm)
+}
+
+/// Ensures the managed self-signed certificate pair at the default path
+/// (ignoring any external env override), used as a safe fallback when custom
+/// operator cert/key files fail to load so the WebUI stays reachable without
+/// ever touching operator files.
+pub fn ensure_managed_self_signed_certs(
+    hostname: &str,
+    realm: &str,
+) -> Result<TlsPaths, CertError> {
+    let cert_path = PathBuf::from(DEFAULT_CERT_PATH);
+    let key_path = PathBuf::from(DEFAULT_KEY_PATH);
+    if cert_path.exists()
+        && key_path.exists()
+        && existing_material_usable(&cert_path, &key_path, hostname, realm, true)
+    {
+        return Ok(TlsPaths {
+            cert: cert_path,
+            key: key_path,
+        });
+    }
     write_self_signed_material(&cert_path, &key_path, hostname, realm)
 }
 

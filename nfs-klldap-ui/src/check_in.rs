@@ -602,6 +602,9 @@ impl Checker {
             self.delay = self.timings.retry_first;
         }
         if self.stopped {
+            if self.handle.status_line().is_none() {
+                self.handle.set_status(self.logged.clone());
+            }
             return;
         }
 
@@ -1179,6 +1182,19 @@ mod tests {
     async fn unexpected_404_during_startup_retries_later_instead_of_stopping() {
         let (c, line, _) = once(vec![plain(404, "starting")]).await;
         assert!(line.contains("HTTP 404") && !c.stopped && c.retry_at.is_some(), "{line}");
+    }
+
+    #[tokio::test]
+    async fn clear_status_while_stopped_restores_message_without_retrying_login() {
+        let (mut c, line, seen) = once(vec![plain(401, "")]).await;
+        assert!(c.stopped && line.contains("refused the sign-in"), "{line}");
+        assert_eq!(count(&seen), 1);
+        c.handle.clear_status();
+        assert_eq!(c.handle.status_line(), None);
+        // Same address/account: status is restored without repeating a refused login.
+        c.step(Some("8".into()), true).await;
+        assert_eq!(count(&seen), 1);
+        assert_eq!(c.handle.status_line().as_deref(), Some(line.as_str()));
     }
 
     #[tokio::test]

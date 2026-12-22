@@ -12,10 +12,14 @@ use crate::auth::token_hash;
 
 /// Tries without a wait, for somebody who mistypes.
 const FREE_TRIES: u32 = 5;
+/// Per-IP aggregate tries across distinct usernames before slowing down.
+const FREE_IP_TRIES: u32 = FREE_TRIES * 4;
 const MAX_WAIT: Duration = Duration::from_secs(30);
 const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
 /// Upper bound for memory: about 150 bytes for each entry.
 const MAX_ENTRIES: usize = 4096;
+/// Sentinel bucket for per-IP aggregate throttling across all usernames.
+const IP_AGGREGATE_ACCOUNT: &str = "\0ip-aggregate";
 
 /// The account is kept as a hash, so a long name takes no more room.
 type Key = (Option<IpAddr>, String);
@@ -44,33 +48,62 @@ impl Throttle {
         account: &str,
     ) -> Result<(), Duration> {
         let mut tries = self.tries.lock().unwrap_or_else(|p| p.into_inner());
-        let key = key(client, account);
-        if let Some(entry) = tries.get_mut(&key) {
-            let since = now.duration_since(entry.last);
-            if since < FORGET_AFTER {
-                let wait = wait_after(entry.count);
-                if since < wait {
-                    return Err(wait - since);
-                }
-                entry.count = entry.count.saturating_add(1);
-                entry.last = now;
-                return Ok(());
+        let acct_key = key(client, account);
+        let ip_key = client.map(|ip| key(Some(ip), IP_AGGREGATE_ACCOUNT));
+
+        // Check both per-(IP, account) and per-IP aggregate limits before mutating.
+        if let Some(wait) = remaining_wait(&tries, &acct_key, now, FREE_TRIES) {
+            return Err(wait);
+        }
+        if let Some(ref ik) = ip_key {
+            if let Some(wait) = remaining_wait(&tries, ik, now, FREE_IP_TRIES) {
+                return Err(wait);
             }
         }
-        if tries.len() >= MAX_ENTRIES {
-            make_room(&mut tries, now);
+        record_try(&mut tries, acct_key, now);
+        if let Some(ik) = ip_key {
+            record_try(&mut tries, ik, now);
         }
-        tries.insert(key, Tries { count: 1, last: now });
         Ok(())
     }
 
     /// The try was no wrong guess: the next one starts without a wait.
     pub fn clear(&self, client: Option<IpAddr>, account: &str) {
-        self.tries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&key(client, account));
+        let mut tries = self.tries.lock().unwrap_or_else(|p| p.into_inner());
+        tries.remove(&key(client, account));
+        if let Some(ip) = client {
+            tries.remove(&key(Some(ip), IP_AGGREGATE_ACCOUNT));
+        }
     }
+}
+
+fn remaining_wait(
+    tries: &HashMap<Key, Tries>,
+    key: &Key,
+    now: Instant,
+    free_tries: u32,
+) -> Option<Duration> {
+    let entry = tries.get(key)?;
+    let since = now.duration_since(entry.last);
+    if since >= FORGET_AFTER {
+        return None;
+    }
+    let wait = wait_after(entry.count, free_tries);
+    (since < wait).then(|| wait - since)
+}
+
+fn record_try(tries: &mut HashMap<Key, Tries>, key: Key, now: Instant) {
+    if let Some(entry) = tries.get_mut(&key) {
+        if now.duration_since(entry.last) < FORGET_AFTER {
+            entry.count = entry.count.saturating_add(1);
+            entry.last = now;
+            return;
+        }
+    }
+    if tries.len() >= MAX_ENTRIES {
+        make_room(tries, now);
+    }
+    tries.insert(key, Tries { count: 1, last: now });
 }
 
 fn key(client: Option<IpAddr>, account: &str) -> Key {
@@ -78,23 +111,27 @@ fn key(client: Option<IpAddr>, account: &str) -> Key {
 }
 
 /// 2, 4, 8, 16, then 30 seconds, once the free tries are used up.
-fn wait_after(count: u32) -> Duration {
-    if count < FREE_TRIES {
+fn wait_after(count: u32, free_tries: u32) -> Duration {
+    if count < free_tries {
         return Duration::ZERO;
     }
-    let doublings = (count - FREE_TRIES + 1).min(5);
+    let doublings = (count - free_tries + 1).min(5);
     Duration::from_secs(1 << doublings).min(MAX_WAIT)
 }
 
 fn make_room(tries: &mut HashMap<Key, Tries>, now: Instant) {
     tries.retain(|_, entry| now.duration_since(entry.last) < FORGET_AFTER);
     if tries.len() >= MAX_ENTRIES {
-        let oldest = tries
+        // Evict unthrottled entries first so dummy-username floods cannot evict
+        // an actively throttled account.
+        let victim = tries
             .iter()
-            .min_by_key(|(_, entry)| entry.last)
+            .filter(|(_, e)| e.count < FREE_TRIES)
+            .min_by_key(|(_, e)| e.last)
+            .or_else(|| tries.iter().min_by_key(|(_, e)| e.last))
             .map(|(key, _)| key.clone());
-        if let Some(oldest) = oldest {
-            tries.remove(&oldest);
+        if let Some(victim) = victim {
+            tries.remove(&victim);
         }
     }
 }
@@ -161,13 +198,34 @@ mod tests {
     fn memory_stays_bounded_and_the_oldest_entry_goes_first() {
         let throttle = Throttle::default();
         let now = Instant::now();
+        // Use distinct client IPs so the per-IP aggregate throttle does not fire.
         for i in 0..(MAX_ENTRIES + 10) {
             let at = now + Duration::from_millis(i as u64);
-            assert!(throttle.begin_at(at, ip(1), &format!("user{i}")).is_ok());
+            let addr = Some(IpAddr::from([10, 0, (i / 256) as u8, (i % 256) as u8]));
+            assert!(throttle.begin_at(at, addr, &format!("user{i}")).is_ok());
         }
         let tries = throttle.tries.lock().unwrap();
         assert_eq!(tries.len(), MAX_ENTRIES);
-        assert!(!tries.contains_key(&key(ip(1), "user0")));
-        assert!(tries.contains_key(&key(ip(1), "user10")));
+        assert!(!tries.contains_key(&key(Some(IpAddr::from([10, 0, 0, 0])), "user0")));
+    }
+
+    #[test]
+    fn dummy_username_flood_triggers_per_ip_throttle_and_keeps_throttled_target() {
+        let throttle = Throttle::default();
+        let now = Instant::now();
+        for _ in 0..FREE_TRIES {
+            assert!(throttle.begin_at(now, ip(1), ADMIN).is_ok());
+        }
+        assert!(throttle.begin_at(now, ip(1), ADMIN).is_err());
+        // Rotating usernames from the same IP hits the aggregate cap.
+        let mut throttled = false;
+        for i in 0..(FREE_IP_TRIES + 5) {
+            if throttle.begin_at(now, ip(1), &format!("spray{i}")).is_err() {
+                throttled = true;
+                break;
+            }
+        }
+        assert!(throttled, "per-IP aggregate throttle must stop username spraying");
+        assert!(throttle.begin_at(now, ip(2), ADMIN).is_ok(), "other IPs unaffected");
     }
 }

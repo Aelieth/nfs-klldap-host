@@ -39,6 +39,11 @@
     <strong>ACL capability changed:</strong> {{ acl_msg }}
 </div>
 {% endif %}
+{% if let Some(cert_msg) = webui_cert_alert %}
+<div class="acl-alert" role="alert" style="background: var(--warning-amber-bg); border:1px solid var(--warning-amber-border); padding:6px 12px; margin-bottom:0.75rem; border-radius:4px; font-size:0.9em; color: var(--warning-amber-text);">
+    <strong>WebUI TLS certificate fallback:</strong> {{ cert_msg }}
+</div>
+{% endif %}
 <style>
   /* ---- shell / rail / panes ---- */
   #settings-app{color:var(--text);font-size:13px;line-height:1.45}

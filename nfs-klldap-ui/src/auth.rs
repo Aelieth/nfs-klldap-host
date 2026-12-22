@@ -13,6 +13,10 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime};
 use subtle::ConstantTimeEq;
 
+/// Upper bound on in-memory sessions so stale logins cannot grow unbounded.
+const MAX_SESSIONS: usize = 512;
+const PBKDF2_PREFIX: &str = "pbkdf2-sha256";
+const PBKDF2_ITERATIONS: u32 = 100_000;
 // Twelve hours when no session_timeout_minutes is configured.
 const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 const SIMPLE_PW_FILENAME: &str = "webui-password";
@@ -172,7 +176,8 @@ impl AuthManager {
         self.simple_pw_path.exists()
     }
 
-    /// Set or overwrite the localhost simple password file with mode 0600.
+    /// Set or overwrite the localhost simple password file with mode 0600,
+    /// using PBKDF2-HMAC-SHA256.
     pub fn set_simple_password(&self, password: &str) -> Result<(), String> {
         if let Some(problem) = password_problem(password) {
             return Err(problem.to_string());
@@ -182,9 +187,12 @@ impl AuthManager {
         let mut salt = [0u8; 16];
         rand::thread_rng().fill(&mut salt);
 
-        let hash = hash_password(&salt, password.as_bytes());
-
-        let line = format!("{}:{}\n", hex_encode(&salt), hex_encode(&hash));
+        let hash = pbkdf2_hmac_sha256(password.as_bytes(), &salt, PBKDF2_ITERATIONS);
+        let line = format!(
+            "{PBKDF2_PREFIX}:{PBKDF2_ITERATIONS}:{}:{}\n",
+            hex_encode(&salt),
+            hex_encode(&hash)
+        );
 
         // Ensure the parent directory exists (usually /config) before writing.
         if let Some(parent) = self.simple_pw_path.parent() {
@@ -208,9 +216,10 @@ impl AuthManager {
     }
 
     /// Validate the special "localhost" user against the lightweight sidecar.
-    /// All other usernames must go through the LLDAP path.
+    /// Accepts both PBKDF2-HMAC-SHA256 and legacy iterated SHA-256 (transparently
+    /// migrating legacy files on successful login).
     pub fn validate_simple_password(&self, username: &str, password: &str) -> Result<(), String> {
-        if username != "localhost" {
+        if !username.eq_ignore_ascii_case("localhost") {
             return Err(
                 "Only the special 'localhost' user can use the simple password path".to_string(),
             );
@@ -228,6 +237,30 @@ impl AuthManager {
             .trim()
             .to_string();
 
+        if let Some(rest) = stored.strip_prefix(&format!("{PBKDF2_PREFIX}:")) {
+            let mut parts = rest.splitn(3, ':');
+            let iterations: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .filter(|&n| n >= 10_000)
+                .ok_or_else(|| "corrupt simple password file (bad iterations)".to_string())?;
+            let salt = parts
+                .next()
+                .and_then(hex_decode)
+                .ok_or_else(|| "corrupt simple password file (bad salt)".to_string())?;
+            let expected_hash = parts
+                .next()
+                .and_then(hex_decode)
+                .ok_or_else(|| "corrupt simple password file (bad hash)".to_string())?;
+            let computed = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations);
+            return if computed.ct_eq(&expected_hash).into() {
+                Ok(())
+            } else {
+                Err("Invalid password for 'localhost'".to_string())
+            };
+        }
+
+        // Legacy iterated SHA-256 format (`<salt_hex>:<hash_hex>`).
         let (salt_hex, hash_hex) = stored
             .split_once(':')
             .ok_or_else(|| "corrupt simple password file (bad format)".to_string())?;
@@ -237,10 +270,12 @@ impl AuthManager {
         let expected_hash = hex_decode(hash_hex)
             .ok_or_else(|| "corrupt simple password file (bad hash)".to_string())?;
 
-        let computed = hash_password(&salt, password.as_bytes());
+        let computed = legacy_hash_password(&salt, password.as_bytes());
 
         // Constant-time comparison to avoid leaking timing information.
         if computed.ct_eq(&expected_hash).into() {
+            // Transparently upgrade the sidecar to PBKDF2-HMAC-SHA256.
+            let _ = self.set_simple_password(password);
             Ok(())
         } else {
             Err("Invalid password for 'localhost'".to_string())
@@ -266,53 +301,76 @@ impl AuthManager {
             recheck_at: Some(Instant::now() + MEMBERSHIP_TRUST),
         };
 
-        let mut map = self.sessions.write().unwrap();
-        map.insert(token_hash(&token), session);
-
-        // Drops expired sessions opportunistically while holding the lock.
+        let mut map = self.sessions.write().unwrap_or_else(|p| p.into_inner());
         let now = SystemTime::now();
         map.retain(|_, s| s.expires_at > now);
+        while map.len() >= MAX_SESSIONS {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, s)| s.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        map.insert(token_hash(&token), session);
         self.persist_sessions(&map);
 
         token
     }
 
     /// Validate token → username (for require_auth compatibility).
+    /// Fast path takes a shared read lock; only expired tokens upgrade to write.
     pub fn validate(&self, token: &str) -> Option<String> {
         let key = token_hash(token);
-        let mut map = self.sessions.write().unwrap();
-        match map.get(&key) {
-            Some(session) if session.expires_at > SystemTime::now() => {
-                Some(session.username.clone())
+        let now = SystemTime::now();
+        {
+            let map = self.sessions.read().unwrap_or_else(|p| p.into_inner());
+            match map.get(&key) {
+                Some(session) if session.expires_at > now => {
+                    return Some(session.username.clone());
+                }
+                None => return None,
+                Some(_) => {}
             }
-            Some(_) => {
-                map.remove(&key);
-                self.persist_sessions(&map);
-                None
-            }
-            None => None,
+        }
+        let mut map = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        if map.get(&key).is_some_and(|s| s.expires_at <= SystemTime::now()) {
+            map.remove(&key);
+            self.persist_sessions(&map);
+            None
+        } else {
+            map.get(&key).map(|s| s.username.clone())
         }
     }
 
     /// The user of this session, when the admin membership must be looked up
     /// before the session may change anything.
     pub fn membership_due(&self, token: &str) -> Option<String> {
-        let map = self.sessions.read().unwrap();
+        let map = self.sessions.read().unwrap_or_else(|p| p.into_inner());
         let session = map.get(&token_hash(token))?;
         let due = session.recheck_at.is_none_or(|at| at <= Instant::now());
-        (due && session.username != "localhost").then(|| session.username.clone())
+        (due && !session.username.eq_ignore_ascii_case("localhost"))
+            .then(|| session.username.clone())
     }
 
     /// Records a lookup: `answered` is false when the directory gave none.
     pub fn membership_checked(&self, token: &str, answered: bool) {
         let wait = if answered { MEMBERSHIP_TRUST } else { MEMBERSHIP_RETRY };
-        if let Some(session) = self.sessions.write().unwrap().get_mut(&token_hash(token)) {
+        if let Some(session) = self
+            .sessions
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&token_hash(token))
+        {
             session.recheck_at = Some(Instant::now() + wait);
         }
     }
 
     pub fn logout(&self, token: &str) {
-        let mut map = self.sessions.write().unwrap();
+        let mut map = self.sessions.write().unwrap_or_else(|p| p.into_inner());
         if map.remove(&token_hash(token)).is_some() {
             self.persist_sessions(&map);
         }
@@ -323,7 +381,7 @@ impl AuthManager {
     /// Returns the number of sessions dropped.
     pub fn invalidate_sessions_for_user_except(&self, username: &str, keep_token: &str) -> usize {
         let keep_key = token_hash(keep_token);
-        let mut map = self.sessions.write().unwrap();
+        let mut map = self.sessions.write().unwrap_or_else(|p| p.into_inner());
         let before = map.len();
         map.retain(|key, s| s.username != username || *key == keep_key);
         let dropped = before - map.len();
@@ -334,12 +392,10 @@ impl AuthManager {
     }
 }
 
-// Iterated SHA-256 for local sidecar pw (protection is 0600 + root container).
-
+// Legacy iterated SHA-256 kept only for transparent migration on next login.
 const PW_HASH_ITERATIONS: u32 = 100_000;
 
-/// Compute salt || pw iterated with SHA-256.
-fn hash_password(salt: &[u8], pw: &[u8]) -> [u8; 32] {
+fn legacy_hash_password(salt: &[u8], pw: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(salt);
     hasher.update(pw);
@@ -353,6 +409,48 @@ fn hash_password(salt: &[u8], pw: &[u8]) -> [u8; 32] {
     }
 
     current.into()
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut k_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+/// PBKDF2-HMAC-SHA256 (RFC 2898, dkLen = 32 bytes) using `sha2` with zero new crates.
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut first_input = Vec::with_capacity(salt.len() + 4);
+    first_input.extend_from_slice(salt);
+    first_input.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &first_input);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= *b;
+        }
+    }
+    out
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
@@ -497,5 +595,24 @@ mod tests {
 
         let mgr = AuthManager::new(&conf, None, None);
         assert_eq!(mgr.session_ttl(), DEFAULT_SESSION_TTL);
+    }
+
+    #[test]
+    fn legacy_sha256_password_validates_and_migrates_to_pbkdf2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conf = tmp.path().join("nfs-klldap.conf");
+        let pw_file = tmp.path().join(SIMPLE_PW_FILENAME);
+        let salt = [0x42u8; 16];
+        let legacy = legacy_hash_password(&salt, b"legacysecret");
+        fs::write(&pw_file, format!("{}:{}\n", hex_encode(&salt), hex_encode(&legacy))).unwrap();
+
+        let mgr = AuthManager::new(&conf, None, None);
+        assert!(mgr.validate_simple_password("localhost", "wrongsecret").is_err());
+        assert!(mgr.validate_simple_password("localhost", "legacysecret").is_ok());
+
+        let upgraded = fs::read_to_string(&pw_file).unwrap();
+        assert!(upgraded.starts_with("pbkdf2-sha256:100000:"), "{upgraded}");
+        assert!(mgr.validate_simple_password("localhost", "legacysecret").is_ok());
+        assert!(mgr.validate_simple_password("localhost", "wrongsecret").is_err());
     }
 }

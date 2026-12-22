@@ -193,6 +193,23 @@ struct LoadedDirectory {
     counts: IdentityCounts,
     binds: u64,
     allow_empty_groups: bool,
+    bind_uid: Option<String>,
+}
+
+fn bind_dn_uid(bind_dn: &str) -> Option<String> {
+    let trimmed = bind_dn.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first = trimmed.split(',').next().unwrap_or(trimmed).trim();
+    if let Some((attr, val)) = first.split_once('=') {
+        if attr.trim().eq_ignore_ascii_case("uid") || attr.trim().eq_ignore_ascii_case("cn") {
+            let v = val.trim();
+            return (!v.is_empty()).then(|| v.to_string());
+        }
+        return None;
+    }
+    Some(first.to_string())
 }
 
 /// Loads every user and group. None means the held set stays as it was.
@@ -202,10 +219,11 @@ fn load_directory() -> Option<LoadedDirectory> {
     // Bind delta makes KLLDAP login pressure visible per rebulk cycle.
     let binds_before = resolver.bind_stats();
     let allow_empty_groups = resolver.revision_moved_for_empty_groups();
+    let bind_uid = bind_dn_uid(dn);
     match resolver.reload_identities(dn, pw) {
         Ok(counts) => {
             let binds = resolver.bind_stats().saturating_sub(binds_before);
-            Some(LoadedDirectory { resolver, counts, binds, allow_empty_groups })
+            Some(LoadedDirectory { resolver, counts, binds, allow_empty_groups, bind_uid })
         }
         Err(e) => {
             eprintln!("[idhelper] WARN: rebulk aborted — LDAP bulk load failed ({e}); keeping existing NSS stores");
@@ -233,6 +251,25 @@ fn apply_directory(
         eprintln!("[idhelper] WARN: rebulk aborted — LDAP bulk load returned 0 users; keeping existing NSS stores");
         return None;
     }
+    let snap = loaded.resolver.snapshot();
+    // On a cold start after helper restart, the resolver holds nothing yet, so
+    // its only-self guard cannot fire. If a service account lost its reader
+    // group and has a uidNumber, it sees only itself; refuse while the cache
+    // still holds other LDAP users.
+    if users == 1 {
+        if let Some(ref svc) = loaded.bind_uid {
+            let only_svc = snap.users.len() == 1
+                && snap.users.keys().all(|k| k.eq_ignore_ascii_case(svc));
+            let cache_has_other_users = cache
+                .entries
+                .values()
+                .any(|r| r.kind == PrincipalKind::User && !r.name.eq_ignore_ascii_case(svc));
+            if only_svc && cache_has_other_users {
+                eprintln!("[idhelper] WARN: rebulk aborted — service account sees only itself while cache holds other users; keeping existing NSS stores");
+                return None;
+            }
+        }
+    }
     let has_supplemental =
         |r: &crate::common::Resolved| r.kind == PrincipalKind::User && !r.supplemental_gids.is_empty();
     if groups == 0 && !loaded.allow_empty_groups && cache.entries.values().any(has_supplemental) {
@@ -240,7 +277,6 @@ fn apply_directory(
         return None;
     }
     let live = live_group_edges(loaded.resolver);
-    let snap = loaded.resolver.snapshot();
     let fp_before = cache.content_fingerprint();
     match rebulk_apply_sync(cache, realm, &snap, &live, paths) {
         Ok(o) => {
@@ -1441,6 +1477,65 @@ mod directory_watch_tests {
             let cache = cache.lock().unwrap();
             assert_eq!(cache.get("alice@EX.COM").unwrap().supplemental_gids, [3005]);
             assert!(!paths.nss.nss_group.exists());
+            reset_id_resolver_for_test();
+        });
+    }
+
+    #[test]
+    fn cold_start_with_revision_applies_several_users_without_groups_and_refuses_only_self() {
+        // Case 1: cold start, cached users with groups, revision offered,
+        // several users and 0 groups -> applied (last group deleted).
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = rebulk_paths_in(tmp.path());
+        with_test_rebulk_override(TestRebulkOverride { paths }, || {
+            let dir = Arc::new(FakeDirectory::new("dc=t"));
+            dir.set_revision(Some("44"));
+            dir.put_user("alice", 3001, 3000, &[]);
+            dir.put_user("bob", 3002, 3000, &[]);
+            use_id_resolver_for_test(IdLdapResolver::over_fake(dir));
+            let mut before = IdCache::default();
+            before.insert(Resolved {
+                principal: "alice@EX.COM".into(),
+                name: "alice".into(),
+                uid: 3001,
+                gid: 3000,
+                kind: PrincipalKind::User,
+                source: "bulk".into(),
+                supplemental_gids: vec![3005],
+            });
+            let cache = Mutex::new(before);
+            let _watch = DirectoryWatch::start(&cache, "EX.COM", POLL, TIMED);
+            let cache = cache.lock().unwrap();
+            assert!(cache.get("alice@EX.COM").unwrap().supplemental_gids.is_empty());
+            assert!(cache.get("bob@EX.COM").is_some());
+            reset_id_resolver_for_test();
+        });
+
+        // Case 2: cold start, cached users with groups, revision offered,
+        // only the service account ("svc") and 0 groups -> refused.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let paths2 = rebulk_paths_in(tmp2.path());
+        with_test_rebulk_override(TestRebulkOverride { paths: paths2 }, || {
+            let dir = Arc::new(FakeDirectory::new("dc=t"));
+            dir.set_revision(Some("44"));
+            dir.put_user("svc", 3099, 3000, &[]);
+            use_id_resolver_for_test(IdLdapResolver::over_fake(dir));
+            let mut before = IdCache::default();
+            before.insert(Resolved {
+                principal: "alice@EX.COM".into(),
+                name: "alice".into(),
+                uid: 3001,
+                gid: 3000,
+                kind: PrincipalKind::User,
+                source: "bulk".into(),
+                supplemental_gids: vec![3005],
+            });
+            let cache = Mutex::new(before);
+            let watch = DirectoryWatch::start(&cache, "EX.COM", POLL, TIMED);
+            assert_eq!(watch.flush_tries, 0);
+            let cache = cache.lock().unwrap();
+            assert_eq!(cache.get("alice@EX.COM").unwrap().supplemental_gids, [3005]);
+            assert!(!paths2.nss.nss_group.exists());
             reset_id_resolver_for_test();
         });
     }

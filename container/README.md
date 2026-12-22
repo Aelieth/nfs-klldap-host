@@ -11,8 +11,8 @@ entrypoint.sh
     └─ nfs-klldap-startup supervise  (pid 1)
            ├─ dbus-daemon (before Ganesha)
            ├─ rpcbind (best-effort)
-           ├─ sssd
-           ├─ nfs-klldap-idhelper
+           ├─ sssd                     (not with standalone = true)
+           ├─ nfs-klldap-idhelper      (not with standalone = true)
            ├─ ganesha.nfsd -F          (unless HOST_NFS)
            ├─ avahi-daemon             (when navahi_discovery = true)
            ├─ nfs-klldap-conf-watcher  → SIGHUP pid 1 on conf change (graceful apply)

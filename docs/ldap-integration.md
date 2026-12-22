@@ -1,91 +1,86 @@
-# LLDAP POSIX + SSSD for Ganesha NFSv4 ID Mapping
+# Users, certificate and Kerberos
 
-**Purpose:** LDAP/SSSD generation, TLS, and idhelper identity mapping.
+For servers that use KLLDAP. A server with `standalone = true` uses none of this.
 
-SSSD (LDAP provider) supplies `uidNumber`/`gidNumber` from LLDAP/KLLDAP to Ganesha. Shared resolution lives in **`nfs-klldap-identity`** (used by config, idhelper, WebUI).
+SSSD reads `uidNumber` and `gidNumber` from KLLDAP and gives them to the NFS server.
 
-**KLLDAP load:** one pooled bound connection; positive cache 10 min; negative/errors 60 s. Rebulk logs `ldap_binds=+N`.
+## What KLLDAP needs
 
-## LLDAP requirements
-
-| Entity | ObjectClass | Required attributes |
-|--------|-------------|---------------------|
+| Entry | ObjectClass | Attributes |
+|-------|-------------|------------|
 | Users (`ou=people`) | `posixAccount` | `uid`, `uidNumber`, `gidNumber`, `homeDirectory`, `loginShell` |
 | Groups (`ou=groups`) | `posixGroup` | `cn`, `gidNumber` |
 
-Numeric IDs in LDAP must match ownership on host data.
+The numbers must match the owners of the files on disk. If this server's account may not search or check in, add it to the group `lldap_strict_readonly`.
 
-## nfs-klldap.conf → sssd.conf
+## Certificate
 
-| TOML field | Default | Generated |
-|------------|---------|-----------|
-| bind DN / authtok | required | yes |
-| `kllldap_ignored_attributes` | `true` | ignore block + `ldap_group_member=member` |
-| `ldap_schema` | `rfc2307bis` | yes |
-| `ldap_id_mapping` | `false` | yes |
-| `enumerate` | `false` | yes (avoid `true` on KLLDAP) |
-| `auth_provider` | `ldap` | yes |
-| `access_provider` | `permit` | yes |
-| `entry_cache_timeout` | `180` | yes |
-| `entry_negative_timeout` | `60` | yes |
-| Search bases | `dc=<realm>` Subtree | derived or explicit |
-| Kerberos KDC | from ldap_uri + realm | always |
-| `ldap_tls_reqcert` | unset for ldaps | only if set |
-| `ldap_auth_disable_tls_never_use_in_production` | `true` for `ldap://` | conditional |
+KLLDAP's certificate is checked once you confirm it. The WebUI shows what to do on its front and overview pages.
 
-### TLS
+| The WebUI shows | What to do |
+|-----------------|------------|
+| A fingerprint | Compare it, then **Trust this certificate** |
+| "not being checked", with a certificate that is already good | **Turn on the check** |
+| An unknown authority and a text box | Paste that authority's certificate, then **Trust this certificate** |
 
-- **`ldaps://` without `ldap_tls_reqcert`:** system/OpenLDAP defaults (not auto-`never`). Lab: `ldap_tls_reqcert = "never"`.
-- **`ldap://`:** generator emits the disable-TLS production flag by default (lab only).
-- **WebUI LDAP client:** no-verify for `ldaps://` without CA (startup WARNING). Set `ldap_tls_cacert` to verify. `ldap_tls_reqcert = "never"` forces no-verify.
+To compare the fingerprint, run this on the KLLDAP server, on the file the page names:
 
-```toml
-ldap_uri = "ldaps://klldap.example.com:6360"
-
-[sssd]
-ldap_default_bind_dn = "uid=admin,ou=people,dc=example,dc=com"
-ldap_default_authtok = "..."
-ldap_tls_reqcert = "never"
+```bash
+openssl x509 -in cert.pem -noout -fingerprint -sha256
 ```
 
-## Identity path
+What gets written in `[sssd]`:
 
-```mermaid
-flowchart TD
-  princ["Kerberos principal"] --> classify["classify_principal"]
-  classify -->|machine| root["uid/gid 0"]
-  classify -->|user| ldap["IdLdapResolver + SSSD NSS"]
-  root --> mat["nss_wrapper + extrausers"]
-  ldap --> mat
-  mat --> ganesha["ganesha UseGetpwnam / getgrouplist"]
-  log["ganesha.log observer"] -->|on-demand| mat
-  timer["rebulk 180s"] --> mat
-```
+- `ldap_tls_certificate`: the certificate you trusted. SSSD gets a file made from it.
+- `ldap_tls_cacert`: for a public certificate, the image's own list. You can also point it at your own CA file; it wins over the line above.
+- `ldap_tls_reqcert = "never"` turns the check off. Not recommended. Trusting a certificate removes this line.
 
-| Principal | Mapping |
+`ldap://` without StartTLS is not encrypted and has no certificate. Use `ldaps://`.
+
+## What is made from the setup file
+
+`sssd.conf` comes from `[sssd]` and `ldap_uri`. You do not edit it. Defaults worth knowing:
+
+| Setting | Default |
+|---------|---------|
+| `kllldap_ignored_attributes` | `true` |
+| `ldap_schema` | `rfc2307bis` |
+| `enumerate` | `false` (keep it off with KLLDAP) |
+| `entry_cache_timeout` | `180` |
+| `entry_negative_timeout` | `60` |
+| Search bases | made from the realm, unless set |
+
+## Changes in KLLDAP
+
+| KLLDAP version | A change arrives in |
+|----------------|---------------------|
+| 0.8.6 or later | about half a minute (`directoryRevision`) |
+| older | about 3 minutes |
+
+To apply it now: `ganesha-ctl refresh-identity [user]`. It fails if any cache could not be cleared.
+
+## Who is who
+
+| Principal | Becomes |
 |-----------|---------|
-| `host/…`, `nfs/…`, `root/…` @REALM | machine → 0 + full supp materialization |
-| `alice@REALM` | user via LDAP POSIX + nss |
+| `alice@REALM` | the KLLDAP user `alice`, with all her groups |
+| `host/…`, `nfs/…`, `root/…` `@REALM` | a machine, uid/gid 0 |
 
-Static Ganesha: `Root_Kerberos_Principal = nfs, root` (excludes `host`). Live mapping is nss_wrapper + idhelper. Also: `/etc/idmapd.conf` + DIRECTORY_SERVICES (`UseGetpwnam`, Only/Allow_Numeric).
-
-Client display of owners needs `scripts/nfsidmap-client-helper` ([client-fedora-immutable.md](client-fedora-immutable.md)) — wire uses +524287 offset with `Only_Numeric_Owners`.
+A machine is not root on your shares: `root_squash` is the default, and `host/` is not in `Root_Kerberos_Principal = nfs, root`.
 
 ```bash
 getent passwd alice && id alice
-nfs-klldap-idhelper resolve 'host/myclient.example.com@MY.REALM'
 ganesha-ctl id-resolve 'alice@MY.REALM'
-ganesha-ctl refresh-identity
+nfs-klldap-idhelper resolve 'host/myclient.example.com@MY.REALM'
+ganesha-ctl id-check
 ```
 
-Rebulk: `NFS_KLLDAP_IDHELPER_REBULK_INTERVAL_SECS` (default **180**, `0` = off).
+Clients need `scripts/nfsidmap-client-helper` to show owner names ([client guide](client-fedora-immutable.md)).
 
-## Common issues
+## Problems
 
-| Symptom | Likely cause |
-|---------|----------------|
-| `nobody` / 65534 | missing POSIX attrs, or host UID mismatch |
-| Permission denied with correct IDs | ownership ≠ LDAP IDs, or SELinux |
-| LDAP/TLS noise | enable KLLDAP ignores; avoid `enumerate=true` |
-| Large numeric owners on client | missing id_resolver helper |
-| Hybrid Kerberos teardown | incomplete machine materialization — `ganesha-ctl id-check` |
+| You see | Likely cause |
+|---------|--------------|
+| `nobody` / 65534 | Missing POSIX numbers, or other numbers on disk |
+| Permission denied with right numbers | Wrong file owner, or SELinux |
+| Very large owner numbers on a client | Client is missing the helper above |

@@ -4,6 +4,8 @@
 
 ## Prerequisites
 
+For a server with KLLDAP. With `standalone = true`, skip to mounting with `sec=sys`; no keytab or `kinit` is needed.
+
 - Server keytab: `nfs/<server-fqdn>@REALM` (+ short name) — see main README
 - Client machine keytab: `host/<client-fqdn>@REALM`
 - Users in KLLDAP with POSIX attributes
@@ -85,6 +87,12 @@ No ACL mount option on NFSv4.2 — class is server-declared (`GET /client-manife
 **Suspend/resume:** prefer a sleep unit that unmounts krb5 shares and re-primes the machine ticket (`/tmp/krb5cc_0`). Leaving idle-timeout on causes remount “not authorized” when the root machine cred lapsed.
 
 **Credential persistence (kit v5.14):** the live ccache must stay `FILE:/tmp/krb5cc_<uid>` — rpc.gssd/gssproxy `%U` templates cannot search home paths. The kit hardens it in place instead: a tmpfiles drop-in exempts `/tmp/krb5cc_*` from the stock 10-day aging (which reaped idle caches on long uptimes), SSSD auto-renews TGTs (`krb5_renew_interval`, renewable 7d), and the prime timer/resume hook syncs valid user caches into `/var/lib/gssproxy/clients/` — the persistent fallback slot already second in gssproxy's cred chain — restoring them into `/tmp` when lost. Per-user login state (log, staged site script, TGT backup) lives in `~/.ldap-login`.
+
+## Group shares (collaboration)
+
+A share made from a KLLDAP group (WebUI: **+ Share for a group**) is created `2770` with the setgid bit. What this guarantees, on any client: members of the group can open the share and add files, new files belong to the group, and no one outside the group can get in.
+
+Whether another member can *read* or *change* a file someone else created is not something the server sets — it depends on the permissions the creating client gave the file, i.e. that user's `umask`. With `umask 002` a new file is group read/write (members can read and change it); with the usual `umask 022` it is group read-only (members can read, not change); with `umask 077` only its creator can touch it. The server only sets the folder's `2770`+setgid; it never changes how clients create files.
 
 ## Navahi (mDNS click-mount)
 

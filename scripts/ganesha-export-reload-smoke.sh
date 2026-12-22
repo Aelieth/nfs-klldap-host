@@ -1,6 +1,6 @@
 #!/bin/bash
 # ganesha-export-reload-smoke.sh — refactor-plan 1.4 live export management gate.
-# Proves the custom +klldap1 ganesha.nfsd handles the supervisor's fast path
+# Proves the custom +klldap4 ganesha.nfsd handles the supervisor's fast path
 # (SIGHUP → reread_exports) for all three operations WITHOUT a restart:
 #   add    — new fragment + %include appears in the live export set
 #   update — same Export_Id/Path with a changed Pseudo is remounted in place

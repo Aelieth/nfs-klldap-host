@@ -1,86 +1,129 @@
-# Running & Deployment
+# Running and deployment
 
-**Purpose:** compose/run flags, env vars, setup wizard, TLS/proxy, HOST_NFS, keytab, container ops.
-
-All services run as **root in the container**. Recommended: `--uts=host`, matching NFS keytab principals, bind mounts for config + data. Quick start: root [README.md](../../README.md).
+Start with the [quick start](../../README.md#quick-start). The services run as **root in the container**.
 
 ## docker-compose
 
-See [examples/docker-compose.yml](../../examples/docker-compose.yml): `uts: host`, `network_mode: host`, volumes for data/config/keytab + `ganesha-recovery`, `cap_add: [SYS_ADMIN, DAC_READ_SEARCH]`.
+See [examples/docker-compose.yml](../../examples/docker-compose.yml).
 
-## Realm & ldap_uri
+| Setting | Why |
+|---------|-----|
+| `network_mode: host` | Needed for NFS and Kerberos |
+| `uts: host` | The host name must match the keytab |
+| `/config` volume | Keeps your setup |
+| `/export` volume | Your data |
+| `ganesha-recovery` volume | Clients keep their open files when the container is recreated |
+| `SYS_ADMIN` | Serving your folders |
+| `DAC_READ_SEARCH` | Walking folders with strict permissions |
 
-- `kerberos.realm` required after first init (or `NFS_KLLDAP_KERBEROS_REALM`). No silent EXAMPLE.COM.
-- `ldap_uri` host must be DNS (literal IPs rejected). Port belongs in the URI.
-- Forward + reverse DNS required for Kerberos NFS.
+Do not set `user:`. Do not use user namespace remapping: the numbers on disk must be the same inside and outside. Add `:Z` to volumes on SELinux.
 
-## First-run setup (WebUI wizard)
+## First run
 
-Supervisor starts the WebUI immediately and polls until setup completes.
+1. Run `docker logs <name>`. Find `Finish setup here: https://<ip>:9630/setup?token=...`.
+2. Open the link. Accept the browser warning about the WebUI's own certificate.
+3. Say whether you use KLLDAP.
+4. With KLLDAP: enter its address, press **Check** and confirm the certificate shown.
+5. Enter the name and password of this server's account in KLLDAP. The keytab is found, or you choose the file. You can also do that later in Settings.
+6. Choose a password for `localhost`, then press **Finish setup**.
 
-1. **https://\<host\>:9630/setup/1** — persistent `/config` bind mount  
-2. **/setup/2** — `ldap_uri` (DNS); **Test Settings** → **Save and Continue**  
-3. **/setup/3** — `[sssd]` bind DN/password; **Test Settings** → **Save and Continue**  
-4. **Restarting** — SIGUSR1 full recycle (same as **Restart and apply**); polls `/restart-status` → **/login** for localhost admin password  
+Everything is checked first. If something is wrong, the page says what, and nothing is saved.
 
-**Pre-configured:** mount valid `nfs-klldap.conf` + `/etc/krb5.keytab` → skip steps 1–3.
+Lost the link? It works until setup is finished. Look in the log again.
 
-### Wizard troubleshooting
+**From a script:** see [the setup fields](../../nfs-klldap-ui/docs/ui-design.md#first-run-setup).
 
-| Symptom | Check |
-|---------|--------|
-| DNS failure (step 2) | Host DNS; `getent hosts <host>`; `--network=host` / `--dns` |
-| Port unreachable | Port in `ldap_uri`; firewall; `nc -zv <host> <port>` |
-| Bind failed / 49 (step 3) | DN + password match LLDAP exactly |
-| TLS errors (step 3) | Self-signed: `[sssd] ldap_tls_reqcert = "never"` |
+**Ready-made setup file:** if `/config/nfs-klldap.conf` is already complete, the services start with it, even while KLLDAP is down.
 
-## WebUI (9630)
+## Keytab
 
-HTTPS by default (self-signed or custom cert/key). Login: `localhost` (`webui-password`) or LLDAP `webui_admin_group` (default `lldap_admin`).
+Needed with KLLDAP. It must hold `nfs/<short name>@REALM` and `nfs/<full name>@REALM`. If the host name is short, the full name is `{short}.{realm in lower case}`.
 
-### TLS / reverse proxy
+```bash
+# host "aurora", realm EXAMPLE.COM
+addprinc -randkey nfs/aurora@EXAMPLE.COM
+addprinc -randkey nfs/aurora.example.com@EXAMPLE.COM
+ktadd -k /tmp/keytab nfs/aurora@EXAMPLE.COM nfs/aurora.example.com@EXAMPLE.COM
+```
 
-| Mode | Setting | Behavior |
-|------|---------|----------|
-| Default TLS | (on) | Internal rustls; `Secure` cookies |
-| Reverse proxy | `NFS_KLLDAP_WEBUI_TLS=off` or `[webui] tls = false` | Plain HTTP; proxy must set `X-Forwarded-Proto: https` for Secure cookies |
+Mount it at `/etc/krb5.keytab:ro` (mode 0600, owner root). A mounted keytab wins over an uploaded one. An uploaded one is kept as `/config/krb5.keytab`.
 
-`NFS_KLLDAP_WEBUI_BIND` (default `0.0.0.0:9630`) is runtime-only (not TOML-validated). `NFS_KLLDAP_WEBUI_COOKIE_SECURE=false` forces non-Secure cookies.
+The realm is used as the keytab spells it, upper or lower case. Normally you set nothing.
+
+## Check-in with KLLDAP
+
+With KLLDAP 0.8.6 or later, the server tells KLLDAP its name and shares. KLLDAP's web address is found by itself over https. If it is not, set `klldap_web_url` in **System Settings → Core**. If KLLDAP says the account may not check in, add it to the group `lldap_strict_readonly`. The **Overview** page shows the last check-in.
+
+## WebUI (port 9630)
+
+HTTPS by default. Sign in as `localhost`, or as a KLLDAP user in the admin group (`lldap_admin` unless you change `webui_admin_group`). The user and the group need POSIX numbers.
+
+| Page | What it does |
+|------|--------------|
+| `/` | Folders, owners, permissions, ACLs |
+| `/settings` | Overview, settings, shares, raw setup file, Admin (restart, password, session length) |
+| `/client-manifest.json` | Which shares use ACLs. No sign-in |
+
+### Behind a reverse proxy
+
+Set `[webui] tls = false` or `NFS_KLLDAP_WEBUI_TLS=off`.
 
 ```nginx
-# Nginx example
 location / {
     proxy_pass http://127.0.0.1:9630;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 }
 ```
 
-```toml
-[webui]
-tls = false
-# session_timeout_minutes = 720   # default 12h, min 5; after Restart & apply
+## Applying changes
+
+| You changed | What to do |
+|-------------|------------|
+| Shares | **Save changes**. Applied at once, nobody is disconnected |
+| Anything else | **System Settings → Admin → Restart and apply** |
+
+From the command line:
+
+```bash
+docker kill -s HUP <name>    # shares only
+docker kill -s USR1 <name>   # restart all services
 ```
 
-## Environment overrides
+## Cache profiles
 
-Env always wins over file. Core options:
+Chosen per share under **System Settings → Shares**.
+
+| Profile | Read | Write | For |
+|---------|------|-------|-----|
+| Default | 1 MiB | 1 MiB | General use |
+| Read - Basic | 4 MiB | 4 MiB | Light to medium reading |
+| Read - Heavy | 16 MiB | 8 MiB | Media |
+| Mixed Use | 4 MiB | 4 MiB | Everyday read and write |
+| Write - Heavy | 2 MiB | 16 MiB | Backups and uploads |
+
+## Environment variables
+
+You normally need none of these. A variable wins over the setup file.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `NFS_CONFIG` | `/config/nfs-klldap.conf` | TOML path |
-| `NFS_KLLDAP_LDAP_URI` | required | LDAP(S) URI (DNS + port) |
-| `NFS_KLLDAP_SSSD_LDAP_DEFAULT_BIND_DN` | required | Bind DN |
-| `NFS_KLLDAP_SSSD_LDAP_DEFAULT_AUTHTOK` | required | Bind password |
+| `NFS_KLLDAP_LDAP_URI` | from file | LDAP(S) URI (DNS + port) |
+| `NFS_KLLDAP_SSSD_LDAP_DEFAULT_BIND_DN` | from file | Bind DN |
+| `NFS_KLLDAP_SSSD_LDAP_DEFAULT_AUTHTOK` | from file | Bind password |
 | `NFS_KLLDAP_LLDAP_USER` / `_PW` | — | Compat aliases for bind DN/password |
-| `NFS_KLLDAP_KERBEROS_REALM` | from ldap_uri host | Realm override |
+| `NFS_KLLDAP_KERBEROS_REALM` | from keytab, else ldap_uri | Realm override |
+| `NFS_KLLDAP_KLLDAP_WEB_URL` | found by itself | KLLDAP web address for check-in |
+| `NFS_KLLDAP_KEYTAB_PATH` | `/etc/krb5.keytab` | Keytab location |
 | `NFS_KLLDAP_SERVER_HOSTNAME` | container hostname | Keytab match; prefer `--uts=host` |
 | `NFS_KLLDAP_STORAGE_CONTAINER_ROOT` | `/export` | Data mount inside container |
 | `NFS_KLLDAP_GANESHA_DEFAULT_SECURITY` | `krb5p` | krb5p / krb5i / krb5 |
 | `NFS_KLLDAP_MANAGEMENT_WEBUI_ADMIN_GROUP` | `lldap_admin` | WebUI admin group |
 | `NFS_KLLDAP_SSSD_KLLLDAP_IGNORED_ATTRIBUTES` | `true` | Emit KLLDAP ignore blocks |
-| `NFS_KLLDAP_SSSD_LDAP_TLS_REQCERT` | — | e.g. `never` |
+| `NFS_KLLDAP_SSSD_LDAP_TLS_REQCERT` | — | `never` turns the certificate check off (not recommended) |
 | `NFS_KLLDAP_SSSD_LDAP_TLS_CACERT` | — | CA PEM path |
 | `NFS_KLLDAP_SSSD_LDAP_ID_USE_START_TLS` | `false` | `ldap://` only |
 | `NFS_KLLDAP_WEBUI_TLS` | on | `off` = plain HTTP for proxy |
@@ -96,16 +139,16 @@ Operational:
 | `GANESHA_DEBUG` | — | Emit DEBUG LOG block (troubleshooting) |
 | `WATCHER_DEBOUNCE_SECONDS` | `2` | Conf-watcher debounce before SIGHUP |
 | `HOST_NFS` / `NFS_KLLDAP_HOST_NFS` | `false` | Management sidecar (no ganesha.nfsd) |
-| `NFS_KLLDAP_IDHELPER_REBULK_INTERVAL_SECS` | `180` | `0` = off |
+| `NFS_KLLDAP_IDHELPER_REBULK_INTERVAL_SECS` | `180` | Timed reload of users and groups. `0` = no reloads and no change check |
 | `NFS_KLLDAP_WEBUI_COOKIE_SECURE` | derived | Force non-Secure cookies |
 
-### HOST_NFS mode
+## HOST_NFS mode
 
-Management sidecar: WebUI, SSSD, generate, permission trees — **not** container `ganesha.nfsd`.
+Use this if the Docker host runs NFS itself. The container gives you the WebUI and writes the export files, but starts no NFS server. Set `HOST_NFS=true`, or `[host] host_nfs = true` in the setup file.
 
 ```yaml
 volumes:
-  - /etc/ganesha:/etc/ganesha:rw   # host daemon reads fragments
+  - /etc/ganesha:/etc/ganesha:rw   # the host's server reads these files
   - /media/SSD-01:/export:rw
   - ./config:/config:rw
   - ./secrets/krb5.keytab:/etc/krb5.keytab:ro
@@ -113,58 +156,32 @@ environment:
   - HOST_NFS=true
 ```
 
-Or persistently: `[host] host_nfs = true` (env still wins). Healthcheck asserts SSSD + WebUI only (no 2049). Host Ganesha needs the same `nfs/` keytab principals.
-
-## Keytab
-
-Mount 0600 root-owned keytab at `/etc/krb5.keytab:ro` (`:Z` on SELinux). With `--uts=host`, create principals for short + FQDN when they differ. If the host UTS name is short, the FQDN is synthesized as `{short}.{realm_lower}` from the Kerberos realm (same domain as generated `[domain_realm]`):
-
-```bash
-# host "aurora", realm EXAMPLE.COM → nfs/aurora + nfs/aurora.example.com
-addprinc -randkey nfs/aurora@EXAMPLE.COM
-addprinc -randkey nfs/aurora.example.com@EXAMPLE.COM
-ktadd -k /tmp/keytab nfs/aurora@EXAMPLE.COM nfs/aurora.example.com@EXAMPLE.COM
-```
+The host's Ganesha needs the same `nfs/` keytab entries.
 
 ## Navahi network discovery
 
-Optional, **off by default**. Core toggle `navahi_discovery` (Restart & apply) + per-share `navahi_insecure` advertises shares over mDNS for GNOME/KDE **NFSv3/AUTH_SYS** click-mount. Kerberized v4.2 path unchanged. Client story: [client-fedora-immutable.md](../client-fedora-immutable.md).
+Shows shares in the file manager of Linux desktops on your network. **Off by default.** It uses NFSv3 with `sys` security, so use it only for shares that everyone on your network may see. Kerberos mounts are not affected. Client side: [client guide](../client-fedora-immutable.md).
 
-- Host network + firewall: mdns (5353/udp), 111, 20048/tcp (MOUNT), 2049/tcp.
-- Global toggle is full-recycle gated; per-share flags apply on graceful shares save (export + advert XML).
-- Adverts prefer the Kerberos-qualified FQDN (`[server] hostname` or `{short}.{realm}`) as the SRV target (not avahi `.local`).
-- Healthcheck **WARN** only if toggle on but avahi/adverts missing.
+1. Turn on `navahi_discovery` in **System Settings**, then **Restart and apply**.
+2. Turn on `navahi_insecure` for each share to show. **Save changes** applies it.
+3. Open the firewall: 5353/udp, 111, 20048/tcp, 2049/tcp.
 
-## Troubleshooting at start
+## Problems
+
+| You see | Check |
+|---------|-------|
+| DNS failure | `getent hosts <klldap name>` on the Docker host |
+| Port not reachable | Port in `ldap_uri`, firewall, `nc -zv <host> <port>` |
+| Account refused | Name and password; whether KLLDAP locked or limited the account |
+| Certificate not trusted | Trust it on the WebUI's overview page |
+| Certificate made out to another name | Use that name in `ldap_uri` |
 
 ```bash
 docker logs <name>
-docker kill -s HUP <name>    # graceful apply (exports + WebUI reload; identity staged)
-docker kill -s USR1 <name>   # full recycle (= Restart and apply)
+docker exec <name> /container/healthcheck.sh
+docker exec <name> verify-ganesha.sh
+docker exec <name> ganesha-ctl id-check
+docker exec <name> ganesha-ctl fs-warnings
 ```
 
-Do not set compose `user:` — pid 1 must be root.
-
-## Docker ops (caps, dbus, bind mounts)
-
-| Flag | Why |
-|------|-----|
-| `network_mode: host` | Required for production NFS + Kerberos (bridge puts `172.17.x.x` in CLIENT records) |
-| `uts: host` | Hostname matches keytab principals |
-| `SYS_ADMIN` | Ganesha VFS on host binds |
-| `DAC_READ_SEARCH` | Walk restrictive intermediate dirs (WebUI + Ganesha) |
-
-`--privileged` works but is overkill. Numeric UID/GID must match host and container (no userns-remap).
-
-Entrypoint starts `dbus-daemon` (Ganesha bus) and best-effort `rpcbind`. Management is fragments + signals to pid 1 — not D-Bus export RPCs.
-
-Generator writes minimal `ganesha.conf` + `/etc/ganesha/exports.d/*`. Defaults: Protocols=4, DIRECTORY_SERVICES nsswitch, `Root_Kerberos_Principal = nfs, root`, Idmapped validity 180, Only/Allow_Numeric, UseGetpwnam. Hand-appended CLIENT blocks are lost on regenerate.
-
-```bash
-/container/healthcheck.sh
-verify-ganesha.sh
-ganesha-ctl show-fragments
-ganesha-ctl id-resolve 'user@REALM' --grps
-```
-
-SELinux: `:Z` on binds. Deep identity: [ldap-integration.md](../ldap-integration.md).
+More: [users, certificate and Kerberos](../ldap-integration.md).

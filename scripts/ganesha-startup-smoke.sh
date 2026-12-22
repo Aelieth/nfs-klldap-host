@@ -11,7 +11,7 @@
 #     -v "$PWD/scripts/ganesha-startup-smoke.sh:/smoke.sh:ro" \
 #     <image> /smoke.sh
 #
-# Proves: custom package identity (+klldap1), binary provenance (no MSPAC
+# Proves: custom package identity (+klldap4), binary provenance (no MSPAC
 # stub, no wbclient, POSIX-ACL backend present — one ACL-capable binary per
 # the 2026-07-10 realignment), daemon start on 2049, VFS FSAL mapped into the
 # process, GSS nfs/ principal acquired from a local keytab, and a clean
@@ -23,7 +23,7 @@
 set -uo pipefail
 
 # Expected custom package version; override when gating a different uplift.
-EXPECT_VERSION="${EXPECT_VERSION:-9.13-1+klldap3}"
+EXPECT_VERSION="${EXPECT_VERSION:-9.13-1+klldap4}"
 
 pass=0; fail=0
 ok()  { echo "PASS: $*"; pass=$((pass+1)); }

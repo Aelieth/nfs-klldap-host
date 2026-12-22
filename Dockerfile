@@ -2,7 +2,7 @@
 ARG FEDORA_VERSION=44
 FROM registry.fedoraproject.org/fedora-minimal:${FEDORA_VERSION} AS chef
 
-# Build deps for Rust (openldap-clients for ldapsearch is in runtime only; used by setup wizard probes)
+# Build deps for Rust
 # openssl-devel + krb5-devel removed (2026 audit): we only use rustls+ring (no openssl-sys linking).
 # perl + pkgconf also removed: ring ships pregenerated asm; no pkg-config crate in the tree.
 #
@@ -107,7 +107,7 @@ FROM debian:13-slim
 # getgrouplist return fix; see container/ganesha/README.md). Rollback: the
 # tagged 9.6+klldap1 image (Phase 1 anchor), or stock
 # nfs-ganesha=9.6-1~bpo13+1 from trixie-backports.
-ARG GANESHA_VERSION=9.13-1+klldap3
+ARG GANESHA_VERSION=9.13-1+klldap4
 
 # Version label rides in from make (branch-as-version; "dev" for a bare
 # docker build). The binaries stamp themselves from .git independently.
@@ -134,7 +134,7 @@ ENV NSS_EXTRAUSERS_GROUP=/var/lib/extrausers/group
 #         avahi-daemon (Navahi mDNS advertisement: static XMLs in /etc/avahi/services, enable-dbus=no,
 #         supervised by pid-1 only while navahi_discovery = true; /run/avahi-daemon is daemon-created),
 #         inotify-tools (conf-watcher), procps (pgrep/pkill in supervisor/health), iproute2 (ip/ss for bridge/net checks).
-#   Probes: ldap-utils (ldapsearch in startup wizard bind/DNS checks), netcat-openbsd (nc in ldap reachability).
+#   Probes: netcat-openbsd (nc in ldap reachability and for the idhelper socket in ganesha-ctl).
 #   Base debian:13-slim already provides: hostname, findutils, dpkg (for dpkg-architecture), coreutils (id/getent/timeout), etc.
 #   Removed as unused: openssl (no /usr/bin/openssl calls anywhere), hostname (redundant with base).
 COPY --from=ganesha-build /debs/ /tmp/ganesha-debs/
@@ -156,7 +156,6 @@ RUN set -eux; \
         krb5-user \
         dbus rpcbind avahi-daemon \
         inotify-tools procps iproute2 netcat-openbsd \
-        ldap-utils \
         libnss-wrapper libnss-extrausers \
         acl; \
     apt-get clean; \

@@ -48,7 +48,11 @@ else
     fi
 fi
 
-if [ ! -S /var/lib/sss/pipes/nss ]; then
+# A host without a directory runs no SSSD, and its generator writes no sssd.conf.
+DIRECTORY="SSSD + "
+if [ ! -e "${SSSD_CONF:-/etc/sssd/sssd.conf}" ]; then
+    DIRECTORY=""
+elif [ ! -S /var/lib/sss/pipes/nss ]; then
     fail "SSSD NSS pipe missing — identity mapping not available"
 fi
 
@@ -76,7 +80,7 @@ warn_idhelper_overrides
 warn_bridge_network
 
 if [ "$HOST_NFS_MODE" -eq 1 ]; then
-    ok "HOST_NFS mode — SSSD + WebUI (9630) are healthy (host provides Ganesha/NFS)"
+    ok "HOST_NFS mode — ${DIRECTORY}WebUI (9630) are healthy (host provides Ganesha/NFS)"
 else
-    ok "Ganesha (2049) + SSSD + WebUI (9630) are healthy"
+    ok "Ganesha (2049) + ${DIRECTORY}WebUI (9630) are healthy"
 fi

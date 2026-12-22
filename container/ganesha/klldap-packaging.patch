@@ -1,7 +1,16 @@
 diff -Naur a/debian/changelog b/debian/changelog
 --- a/debian/changelog	2026-06-25 11:47:11.000000000 -0500
-+++ b/debian/changelog	2026-07-14 19:44:21.980118116 -0500
-@@ -1,3 +1,56 @@
++++ b/debian/changelog	2026-12-21 16:22:21.124203890 -0600
+@@ -1,3 +1,65 @@
++nfs-ganesha (9.13-1+klldap4) unstable; urgency=high
++
++  * NFSv4.1 slot reply cache no longer keeps READ/READDIR data (klldap-nfs4-reply-cache.patch).
++  * Built with the NFSv3 ACL side protocol disabled (USE_NFSACL3=OFF).
++  * Backport upstream fixes for RESTOREFH credentials, CREATE owner
++    squashing and the NFSv4 attribute index bounds check.
++
++ -- Aelieth <shaiaelieth@gmail.com>  Mon, 21 Dec 2026 00:00:00 +0000
++
 +nfs-ganesha (9.13-1+klldap3) unstable; urgency=medium
 +
 +  * Add klldap-uid2grp-serialize-fetch.patch: single-flight the uid2grp
@@ -233,6 +242,177 @@ diff -Naur a/debian/control b/debian/control
  Package: nfs-ganesha-vfs
  Architecture: any
  Section: libs
+diff -Naur a/debian/patches/klldap-nfs4-attr-index-bound.patch b/debian/patches/klldap-nfs4-attr-index-bound.patch
+--- a/debian/patches/klldap-nfs4-attr-index-bound.patch	1969-12-31 18:00:00.000000000 -0600
++++ b/debian/patches/klldap-nfs4-attr-index-bound.patch	2026-12-21 16:22:21.123844270 -0600
+@@ -0,0 +1,19 @@
++Description: bounds check the attribute index in nfs4_Fattr_Supported
++Origin: upstream, https://github.com/nfs-ganesha/nfs-ganesha/commit/9f74a34831
++Author: Ofir Vainshtein <ofirvins@google.com>
++Last-Update: 2026-12-21
++--- a/src/Protocols/NFS/nfs_proto_tools.c
+++++ b/src/Protocols/NFS/nfs_proto_tools.c
++@@ -4396,6 +4396,12 @@ bool nfs4_Fattr_Supported(fattr4 *Fattr)
++ 	for (attribute = next_attr_from_bitmap(&Fattr->attrmask, -1);
++ 	     attribute != -1;
++ 	     attribute = next_attr_from_bitmap(&Fattr->attrmask, attribute)) {
+++		if (attribute > FATTR4_MAX_ATTR_INDEX) {
+++			LogWarn(COMPONENT_NFS_V4,
+++				"Attribute index %d is out of range",
+++				attribute);
+++			return false;
+++		}
++ 		bool supported = atrib_supported(attribute, fsal_supported);
++ 
++ 		LogFullDebug(COMPONENT_NFS_V4,
+diff -Naur a/debian/patches/klldap-nfs4-create-owner-squash.patch b/debian/patches/klldap-nfs4-create-owner-squash.patch
+--- a/debian/patches/klldap-nfs4-create-owner-squash.patch	1969-12-31 18:00:00.000000000 -0600
++++ b/debian/patches/klldap-nfs4-create-owner-squash.patch	2026-12-21 16:22:21.121668524 -0600
+@@ -0,0 +1,19 @@
++Description: squash an explicit owner or group in CREATE
++ OPEN and SETATTR already do this.
++Origin: upstream, https://github.com/nfs-ganesha/nfs-ganesha/commit/8120e5879d86
++Author: Shahar Hochma <shaharhoch@google.com>
++Last-Update: 2026-12-21
++--- a/src/Protocols/NFS/nfs4_op_create.c
+++++ b/src/Protocols/NFS/nfs4_op_create.c
++@@ -179,6 +179,11 @@ enum nfs_req_result nfs4_op_create(struc
++ 			res_CREATE4->status = convrc;
++ 			goto out;
++ 		}
+++
+++		/* If owner or owner_group are set, and the credential was
+++		 * squashed, then we must squash the set owner and owner_group.
+++		 */
+++		squash_setattr(&sattr);
++ 	}
++ 
++ 	/* Create either a symbolic link or a directory */
+diff -Naur a/debian/patches/klldap-nfs4-reply-cache.patch b/debian/patches/klldap-nfs4-reply-cache.patch
+--- a/debian/patches/klldap-nfs4-reply-cache.patch	1969-12-31 18:00:00.000000000 -0600
++++ b/debian/patches/klldap-nfs4-reply-cache.patch	2026-12-21 16:22:21.118767055 -0600
+@@ -0,0 +1,84 @@
++Description: keep READ and READDIR data out of the NFSv4.1 slot reply cache
++ Keep no READ/READDIR data in the NFSv4.1 slot reply cache.
++ .
++ Origin of each hunk:
++  nfs4_op_read.c (READ, READ_PLUS): upstream commit fedb178a2230
++  nfs4_op_readdir.c (READDIR): upstream commit ce19b4915e62
++  nfs4_op_sequence.c (slot dropped on a failed SEQUENCE): upstream commit
++   5ec52b772336
++ .
++ Differences from the upstream versions: 9.13 names the slot data->slot, not
++ data->cd_slot. The readdir buffer size change in ce19b4915e62 is left out
++ because 9.13 already allocates more than that change asks for.
++Origin: backport, https://github.com/nfs-ganesha/nfs-ganesha
++Author: Roy Babayov <roybabayov@google.com>
++Forwarded: not-needed
++Last-Update: 2026-12-21
++--- a/src/Protocols/NFS/nfs4_op_read.c
+++++ b/src/Protocols/NFS/nfs4_op_read.c
++@@ -1072,6 +1072,15 @@ enum nfs_req_result nfs4_op_read(struct
++ 	/* Say we are managing NFS4_OP_READ */
++ 	resp->resop = NFS4_OP_READ;
++ 
+++	/* Encoding the reply hands the read buffer to the transport, which
+++	 * frees it once the reply is sent. So the slot reply cache can't keep
+++	 * READ data.
+++	 */
+++	if (data->sa_cachethis) {
+++		res_READ4->status = NFS4ERR_REP_TOO_BIG_TO_CACHE;
+++		return NFS_REQ_ERROR;
+++	}
+++
++ 	if ((data->minorversion > 0) && nfs4_Is_Fh_DSHandle(&data->currentFH)) {
++ 		/* DS handle, call op_dsread */
++ 		return op_dsread(op, data, resp);
++@@ -1161,6 +1170,15 @@ enum nfs_req_result nfs4_op_read_plus(st
++ 	/* Say we are managing NFS4_OP_READ_PLUS */
++ 	resp->resop = NFS4_OP_READ_PLUS;
++ 
+++	/* Like READ data, READ_PLUS data can't be kept in the slot reply cache
+++	 * (see nfs4_op_read()).
+++	 */
+++	if (data->sa_cachethis) {
+++		resp->nfs_resop4_u.opread_plus.rpr_status =
+++			NFS4ERR_REP_TOO_BIG_TO_CACHE;
+++		return NFS_REQ_ERROR;
+++	}
+++
++ 	if ((data->minorversion > 0) && nfs4_Is_Fh_DSHandle(&data->currentFH)) {
++ 		/* DS handle, call op_dsread */
++ 		return op_dsread_plus(op, data, resp, &info);
++--- a/src/Protocols/NFS/nfs4_op_readdir.c
+++++ b/src/Protocols/NFS/nfs4_op_readdir.c
++@@ -632,6 +632,15 @@ enum nfs_req_result nfs4_op_readdir(stru
++ 	if (res_READDIR4->status != NFS4_OK)
++ 		goto out;
++ 
+++	/* Encoding the reply hands the entries buffer to the transport, which
+++	 * frees it once the reply is sent. So the slot reply cache can't keep
+++	 * READDIR entries.
+++	 */
+++	if (data->sa_cachethis) {
+++		res_READDIR4->status = NFS4ERR_REP_TOO_BIG_TO_CACHE;
+++		goto out;
+++	}
+++
++ 	dir_obj = data->current_obj;
++ 
++ 	/* get the characteristic value for readdir operation */
++--- a/src/Protocols/NFS/nfs4_op_sequence.c
+++++ b/src/Protocols/NFS/nfs4_op_sequence.c
++@@ -374,6 +374,13 @@ enum nfs_req_result nfs4_op_sequence(str
++ 		/* Indicate the failed response size. */
++ 		data->op_resp_size = sizeof(nfsstat4);
++ 
+++		/* Don't let complete_nfs4_compound() cache the reply in the
+++		 * slot: after we drop the slot lock and the session reference,
+++		 * the slot can be freed with its session.
+++		 */
+++		data->sa_cachethis = false;
+++		data->slot = NULL;
+++
++ 		PTHREAD_MUTEX_unlock(&slot->slot_lock);
++ 
++ 		dec_session_ref(session);
+diff -Naur a/debian/patches/klldap-nfs4-restorefh-creds.patch b/debian/patches/klldap-nfs4-restorefh-creds.patch
+--- a/debian/patches/klldap-nfs4-restorefh-creds.patch	1969-12-31 18:00:00.000000000 -0600
++++ b/debian/patches/klldap-nfs4-restorefh-creds.patch	2026-12-21 16:22:21.120308351 -0600
+@@ -0,0 +1,33 @@
++Description: recompute request credentials in RESTOREFH
++ RESTOREFH puts back the saved export and its permissions; compute the
++ caller's credentials and squashing against them again.
++Origin: upstream, https://github.com/nfs-ganesha/nfs-ganesha/commit/44c1346411c2
++Author: Shahar Hochma <shaharhoch@google.com>
++Last-Update: 2026-12-21
++--- a/src/Protocols/NFS/nfs4_op_restorefh.c
+++++ b/src/Protocols/NFS/nfs4_op_restorefh.c
++@@ -37,6 +37,7 @@
++ #include "fsal.h"
++ #include "nfs_core.h"
++ #include "nfs_exports.h"
+++#include "nfs_creds.h"
++ #include "nfs_proto_functions.h"
++ #include "nfs_proto_tools.h"
++ #include "nfs_file_handle.h"
++@@ -132,10 +133,13 @@ enum nfs_req_result nfs4_op_restorefh(st
++ 		pnfs_ds_get_ref(op_ctx->ctx_pnfs_ds);
++ 	}
++ 
++-	/* No need to call nfs4_SetCompoundExport or nfs4_MakeCred
++-	 * because we are restoring saved information, and the
++-	 * credential checking may be skipped.
+++	/* Re-evaluate request credentials and squashing for the restored
+++	 * export permissions, as prior operations in the COMPOUND may have
+++	 * switched to a different export.
++ 	 */
+++	res_RESTOREFH->status = nfs_req_creds(data->req);
+++	if (res_RESTOREFH->status != NFS4_OK)
+++		return NFS_REQ_ERROR;
++ 
++ 	/* Update the current entry */
++ 	set_current_entry(data, data->saved_obj);
 diff -Naur a/debian/patches/klldap-nsswitch-getgrouplist-return.patch b/debian/patches/klldap-nsswitch-getgrouplist-return.patch
 --- a/debian/patches/klldap-nsswitch-getgrouplist-return.patch	1969-12-31 18:00:00.000000000 -0600
 +++ b/debian/patches/klldap-nsswitch-getgrouplist-return.patch	2026-07-14 19:41:51.947055820 -0500
@@ -436,17 +616,21 @@ diff -Naur a/debian/patches/klldap-uid2grp-serialize-fetch.patch b/debian/patche
 + 
 diff -Naur a/debian/patches/series b/debian/patches/series
 --- a/debian/patches/series	2026-06-25 08:10:07.000000000 -0500
-+++ b/debian/patches/series	2026-07-14 19:43:46.129706340 -0500
-@@ -7,3 +7,5 @@
++++ b/debian/patches/series	2026-12-21 16:22:21.123979426 -0600
+@@ -7,3 +7,9 @@
  #0004-vfs-referral-ioerror.patch
  0004-RREADDIR-handle-error-conditions-and-fslocations-better.patch
  0008-Fix-ganesha-top-installation.patch
 +klldap-nsswitch-getgrouplist-return.patch
 +klldap-uid2grp-serialize-fetch.patch
++klldap-nfs4-reply-cache.patch
++klldap-nfs4-restorefh-creds.patch
++klldap-nfs4-create-owner-squash.patch
++klldap-nfs4-attr-index-bound.patch
 diff -Naur a/debian/rules b/debian/rules
 --- a/debian/rules	2026-06-25 08:10:07.000000000 -0500
-+++ b/debian/rules	2026-07-14 19:41:51.947100795 -0500
-@@ -1,6 +1,20 @@
++++ b/debian/rules	2026-12-21 16:22:21.124096307 -0600
+@@ -1,6 +1,21 @@
  #!/usr/bin/make -f
  # -*- makefile -*-
  #
@@ -455,6 +639,7 @@ diff -Naur a/debian/rules b/debian/rules
 +#   - _MSPAC_SUPPORT=NO (restores uid2grp principal path, drops wbclient)
 +#   - FSALs trimmed to VFS only (CEPH/RGW/GLUSTER/GPFS/PROXY/NULL/MEM off,
 +#     RADOS recovery+URLs off, 9P off; arch-conditional blocks removed)
++#   - USE_NFSACL3=OFF (NFSv3 ACL side protocol disabled)
 +#   - LIZARDFS/SAUNAFS pinned NO (stock left them to auto-disable on
 +#     missing libs; pinned for determinism)
 +#   - install steps for removed FSAL sample configs dropped
@@ -467,7 +652,7 @@ diff -Naur a/debian/rules b/debian/rules
  # Expected debian/rules file that is used by the dpkg build procedure
  #
  #   $ git clone <nfs-ganesha>
-@@ -11,34 +25,10 @@
+@@ -11,34 +26,10 @@
  export DESTDIR=$(CURDIR)/debian/tmp
  export DEB_BUILD_MAINT_OPTIONS = hardening=+all
  
@@ -502,7 +687,7 @@ diff -Naur a/debian/rules b/debian/rules
  override_dh_auto_configure:
  	 cd src && ln -s ../debian .
  	 cd src && dh_auto_configure -- \
-@@ -49,29 +39,31 @@
+@@ -49,29 +40,32 @@
  		-DFSAL_DESTINATION=/usr/lib/${DEB_HOST_MULTIARCH}/ganesha \
  		-DCMAKE_BUILD_TYPE=RelWithDebInfo \
  		-DUSE_MONITORING=YES \
@@ -536,6 +721,7 @@ diff -Naur a/debian/rules b/debian/rules
  		-DUSE_DBUS=ON \
 -		-DUSE_9P=ON \
 +		-DUSE_9P=OFF \
++		-DUSE_NFSACL3=OFF \
  		-DDISTNAME_HAS_GIT_DATA=OFF \
  		-DUSE_MAN_PAGE=YES \
 -		-D_MSPAC_SUPPORT=YES \
@@ -543,7 +729,7 @@ diff -Naur a/debian/rules b/debian/rules
  		-DSANITIZE_ADDRESS=NO
  
  
-@@ -88,20 +80,9 @@
+@@ -88,20 +82,9 @@
  	mkdir -p debian/tmp/usr/share/dbus-1/system.d/
  	mkdir -p debian/tmp/usr/lib/ganesha
  	mkdir -p debian/tmp/usr/lib/${DEB_HOST_MULTIARCH}/ganesha
@@ -564,7 +750,7 @@ diff -Naur a/debian/rules b/debian/rules
  	cp src/scripts/systemd/nfs-ganesha.service.debian8 debian/tmp/usr/lib/systemd/system/nfs-ganesha.service
  	cp src/scripts/systemd/nfs-ganesha-config.service debian/tmp/usr/lib/systemd/system/
  	cp src/scripts/systemd/nfs-ganesha-lock.service.debian10 debian/tmp/usr/lib/systemd/system/nfs-ganesha-lock.service
-@@ -109,8 +90,6 @@
+@@ -109,8 +92,6 @@
  	cp src/scripts/systemd/sysconfig/nfs-ganesha debian/tmp/etc/default/
  	cp src/scripts/ganeshactl/org.ganesha.nfsd.conf debian/tmp/usr/share/dbus-1/system.d/nfs-ganesha-dbus.conf
  	install -m 0755 src/scripts/nfs-ganesha-config.sh debian/tmp/usr/lib/ganesha/

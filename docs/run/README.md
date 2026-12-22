@@ -16,7 +16,7 @@ See [examples/docker-compose.yml](../../examples/docker-compose.yml).
 | `SYS_ADMIN` | Serving your folders |
 | `DAC_READ_SEARCH` | Walking folders with strict permissions |
 
-Do not set `user:`. Do not use user namespace remapping: the numbers on disk must be the same inside and outside. On SELinux, add `:z` to the persistent volumes (`/config`, `/export`, the Ganesha recovery dir) so a recreated container can read a volume an earlier one wrote (needed for upgrades); the keytab stays `:ro`.
+Do not set `user:`. Do not use user namespace remapping: the numbers on disk must be the same inside and outside. On SELinux, add `:z` to the persistent volumes (`/config`, `/export`, the Ganesha recovery dir) so a recreated container can read a volume an earlier one wrote (needed for upgrades); the keytab stays `:ro`. If another host service (for example Samba) also serves the `/export` folder, `:z` relabels its files on disk and can break that service; keep `:z` as the default, but in that case drop `:z` on that mount and give the volume a shared SELinux label host-side instead (a `context=` mount option, or a label you manage yourself).
 
 ## First run
 

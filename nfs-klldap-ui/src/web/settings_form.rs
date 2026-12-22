@@ -61,6 +61,9 @@ pub(crate) struct ShareTemplateRow {
     pub fs_warning: Option<String>,
     /// Set when the share is served without Kerberos.
     pub sys_warning: Option<&'static str>,
+    /// Set when the serve folder does not exist / cannot be read yet: the save
+    /// succeeds but the export will not mount until the folder is created.
+    pub path_missing: Option<String>,
 }
 
 impl ShareTemplateRow {
@@ -92,6 +95,7 @@ impl ShareTemplateRow {
             warning: None,
             fs_warning: None,
             sys_warning: None,
+            path_missing: None,
         }
     }
 }

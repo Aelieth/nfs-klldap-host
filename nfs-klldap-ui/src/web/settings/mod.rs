@@ -451,6 +451,16 @@ pub(crate) fn build_settings_template(
                         status.effective_enable_acl,
                     )
                 }),
+            path_missing: {
+                let serve = cfg.serve_path_for(s);
+                if std::path::Path::new(&serve).is_dir() {
+                    None
+                } else {
+                    Some(format!(
+                        "The folder {serve} does not exist or cannot be read yet; create it, or this share will not mount."
+                    ))
+                }
+            },
         }
         })
         .collect();

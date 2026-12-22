@@ -20,6 +20,7 @@
                       {% if let Some(warn) = row.warning %}<div class="alert alert-warning" style="font-size:.75em;padding:6px 8px;margin:0 0 8px">{{ warn }}</div>{% endif %}
                       {% if let Some(fw) = row.fs_warning %}<div class="alert alert-warning" style="font-size:.75em;padding:6px 8px;margin:0 0 8px">{{ fw }}</div>{% endif %}
                       {% if let Some(sw) = row.sys_warning %}<div class="alert alert-warning" style="font-size:.75em;padding:6px 8px;margin:0 0 8px">{{ sw }}</div>{% endif %}
+                      {% if let Some(pm) = row.path_missing %}<div class="alert alert-warning" style="font-size:.75em;padding:6px 8px;margin:0 0 8px">{{ pm }}</div>{% endif %}
                       <div class="fld-grid">
                         <div class="fld wide">
                           <label class="fld-lab" title="Path on the host that backs this share.&#10;&rarr; host_path (required)">host_path <span class="ico">i</span></label>

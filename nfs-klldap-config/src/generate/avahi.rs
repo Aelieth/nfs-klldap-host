@@ -5,7 +5,8 @@ use std::path::Path;
 
 use crate::{ConfigError, NfsKlldapConfig};
 
-use super::directives::sanitize_name;
+use super::directives::{derive_export_id, sanitize_name};
+use super::EffectiveMode;
 
 const NAVAHI_PREFIX: &str = "nfs-klldap-";
 
@@ -27,13 +28,33 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+fn xml_comment_escape(s: &str) -> String {
+    // XML 1.0 forbids "--" anywhere inside a comment and trailing "-".
+    let mut out = xml_escape(s).replace("--", "- -");
+    while out.contains("--") {
+        out = out.replace("--", "- -");
+    }
+    if out.ends_with('-') {
+        out.push(' ');
+    }
+    out
+}
+
 /// One `<service-group>` file per effective share (avahi allows only one
 /// group per file). The prune is prefix-scoped so foreign service files in
 /// the directory survive. While the toggle is off the directory is never
 /// created (keeps dev-machine generates from touching /etc/avahi), but an
 /// existing directory is still swept so a flip to off withdraws every advert.
 pub fn write_avahi_services(cfg: &NfsKlldapConfig, dir: &Path) -> Result<(), ConfigError> {
-    if !cfg.navahi_discovery && !dir.exists() {
+    write_avahi_services_with_mode(cfg, EffectiveMode::for_config(cfg), dir)
+}
+
+pub(super) fn write_avahi_services_with_mode(
+    cfg: &NfsKlldapConfig,
+    mode: EffectiveMode,
+    dir: &Path,
+) -> Result<(), ConfigError> {
+    if !mode.navahi_discovery && !dir.exists() {
         return Ok(());
     }
     fs::create_dir_all(dir)?;
@@ -50,15 +71,16 @@ pub fn write_avahi_services(cfg: &NfsKlldapConfig, dir: &Path) -> Result<(), Con
     };
 
     let mut staged: Vec<(String, String)> = Vec::new();
+    let mut used_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     for share in &cfg.shares {
-        if !crate::share_navahi_effective(cfg, share) {
+        if !mode.share_navahi(share) {
             continue;
         }
         let pseudo = crate::derive_share_pseudo(share);
         let xml = format!(
             r#"<?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
-<!-- Generated from nfs-klldap.conf share "{name_esc}"; edits are overwritten. -->
+<!-- Generated from nfs-klldap.conf share "{comment_esc}"; edits are overwritten. -->
 <service-group>
   <name replace-wildcards="yes">{name_esc} on %h</name>
   <service>
@@ -68,15 +90,25 @@ pub fn write_avahi_services(cfg: &NfsKlldapConfig, dir: &Path) -> Result<(), Con
   </service>
 </service-group>
 "#,
+            comment_esc = xml_comment_escape(&share.name),
             name_esc = xml_escape(&share.name),
             host_line = host_line,
             port = NFS_PORT,
             path_esc = xml_escape(&pseudo),
         );
-        staged.push((
-            format!("{NAVAHI_PREFIX}{}.service", sanitize_name(&share.name)),
-            xml,
-        ));
+        let base = sanitize_name(&share.name);
+        let candidate = format!("{NAVAHI_PREFIX}{base}.service");
+        let filename = if used_files.insert(candidate.clone()) {
+            candidate
+        } else {
+            let disambig = format!(
+                "{NAVAHI_PREFIX}{base}-{:04x}.service",
+                derive_export_id(&share.name, 1000)
+            );
+            used_files.insert(disambig.clone());
+            disambig
+        };
+        staged.push((filename, xml));
     }
 
     let mut written: std::collections::HashSet<String> = std::collections::HashSet::new();

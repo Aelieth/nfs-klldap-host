@@ -281,6 +281,31 @@ fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
     entries
 }
 
+/// Unescapes kernel mountinfo octal sequences (`\040` space, `\011` tab,
+/// `\012` newline, `\134` backslash) so mount paths with spaces match.
+fn unescape_mountinfo_field(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &bytes[i + 1..i + 4];
+            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let val = ((oct[0] - b'0') << 6) | ((oct[1] - b'0') << 3) | (oct[2] - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 10 {
@@ -290,9 +315,9 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
     if dash + 3 >= parts.len() {
         return None;
     }
-    let mount_point = parts.get(4)?.to_string();
+    let mount_point = unescape_mountinfo_field(parts.get(4)?);
     let fstype = parts[dash + 1].to_string();
-    let mount_source = parts[dash + 2].to_string();
+    let mount_source = unescape_mountinfo_field(parts[dash + 2]);
     let super_options: Vec<String> = parts[dash + 3..]
         .iter()
         .flat_map(|s| s.split(','))
@@ -407,8 +432,25 @@ pub fn serve_path_posix_acl_write_probe(dir: &Path) -> Option<bool> {
 }
 
 /// Best-effort cleanup of probe files a crashed/killed process left behind
-/// (>1h old). Probes are verdict-cached (TTL 300s), so this readdir is rare.
+/// (>1h old). Rate-limited per directory to once per 10 minutes so generate
+/// never scans huge share roots on every reload.
 fn reap_stale_probe_files(dir: &Path) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static LAST_REAP: OnceLock<Mutex<HashMap<std::path::PathBuf, Instant>>> = OnceLock::new();
+    let map = LAST_REAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    {
+        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .get(dir)
+            .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(600))
+        {
+            return;
+        }
+        guard.insert(dir.to_path_buf(), now);
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -592,6 +634,14 @@ mod tests {
         assert_eq!(caps.fstype, "btrfs");
         assert!(!caps.acl_capable);
         assert!(caps.mount_options.iter().any(|o| o == "noacl"));
+    }
+
+    #[test]
+    fn mountinfo_unescapes_octal_spaces_in_mount_point() {
+        let fixture = "41 36 0:64 / /export/my\\040media rw,relatime - vfat /dev/sdf1 rw\n";
+        let caps = probe_from_mountinfo(fixture, Path::new("/export/my media/sub"));
+        assert_eq!(caps.fstype, "vfat");
+        assert!(!caps.acl_capable);
     }
 
     #[test]

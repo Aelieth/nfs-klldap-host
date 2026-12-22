@@ -135,12 +135,41 @@ impl AppState {
         }
     }
 
+    /// Re-read nfs-klldap.conf during first-run setup, where the chosen mode
+    /// (`standalone`, `navahi_discovery`) takes effect immediately before the
+    /// initial service bring-up.
+    pub fn reload_config_after_setup(&self) -> Result<(), String> {
+        let cfg = crate::config::load_config_from(&self.config_path)?;
+        let fs = FsManager::new(cfg.clone());
+        *self
+            .config
+            .write()
+            .map_err(|e| format!("config lock poisoned: {e}"))? = cfg;
+        *self
+            .fs
+            .write()
+            .map_err(|e| format!("fs lock poisoned: {e}"))? = fs;
+        self.acl_caps.invalidate_all();
+        self.check_in.poke();
+        Ok(())
+    }
+
     /// Re-read nfs-klldap.conf and rebuild the in-memory FsManager (share paths / allow-list).
     /// Scope: config snapshot, FsManager, and ACL verdict cache only — the
     /// AuthManager admin group, LDAP client, keytab banner, and TLS/bind are
     /// process-start facts that only the forced full restart refreshes.
     pub fn reload_config_and_fs(&self) -> Result<(), String> {
-        let cfg = crate::config::load_config_from(&self.config_path)?;
+        let mut cfg = crate::config::load_config_from(&self.config_path)?;
+        // Restart-gated flags keep their process-start values until a full
+        // restart so SIGHUP never flips directory_in_use() or navahi live.
+        {
+            let live = self
+                .config
+                .read()
+                .map_err(|e| format!("config lock poisoned: {e}"))?;
+            cfg.standalone = live.standalone;
+            cfg.navahi_discovery = live.navahi_discovery;
+        }
         let fs = FsManager::new(cfg.clone());
         *self
             .config

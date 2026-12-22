@@ -646,11 +646,41 @@ mod tests {
 
     #[test]
     fn probe_server_rejects_broken_tls_handshake() {
+        use std::io::{Read, Write};
+        // Server sends a real certificate (so RecordingVerifier captures a
+        // non-empty chain) and then aborts the handshake before completion
+        // (requiring a client cert the prober never sends).
+        let signed = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert = signed.cert.der().clone();
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(signed.signing_key.serialize_der().into());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client_roots = RootCertStore::empty();
+        client_roots.add(cert.clone()).unwrap();
+        let client_verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(client_roots),
+                provider.clone(),
+            )
+            .build()
+            .unwrap();
+        let srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_client_cert_verifier(client_verifier)
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
-            if let Ok((stream, _)) = listener.accept() {
-                drop(stream);
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+                let mut buf = [0u8; 16];
+                let _ = tls.read(&mut buf);
+                let _ = tls.flush();
             }
         });
         assert!(probe_server(&format!("ldaps://127.0.0.1:{port}"), false, &[]).is_err());

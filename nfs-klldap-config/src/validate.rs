@@ -166,6 +166,19 @@ impl NfsKlldapConfig {
         if !self.standalone && self.ldap_uri.trim().is_empty() {
             return Err(ConfigError::Validation("ldap_uri is required".into()));
         }
+        if !self.standalone {
+            let uri_low = self.ldap_uri.trim().to_ascii_lowercase();
+            if !uri_low.is_empty()
+                && !uri_low.starts_with("ldap://")
+                && !uri_low.starts_with("ldaps://")
+            {
+                eprintln!(
+                    "WARN [nfs-klldap-config] ldap_uri '{}' is missing a scheme; \
+                     use ldaps:// or ldap://.",
+                    self.ldap_uri.trim()
+                );
+            }
+        }
         if self.standalone && !self.ldap_uri.trim().is_empty() {
             eprintln!(
                 "INFO [nfs-klldap-config] standalone = true: ldap_uri and the other \
@@ -261,6 +274,8 @@ impl NfsKlldapConfig {
             }
             // Left over from a time without KLLDAP. The share must not stop the
             // others from being served, so it gets the default instead.
+            normalize_blank(&mut share.security);
+            normalize_blank(&mut share.squash);
             if !self.standalone && share.security.as_deref() == Some("sys") {
                 eprintln!(
                     "WARN [nfs-klldap-config] share '{}': security = \"sys\" only works without \
@@ -392,7 +407,7 @@ impl NfsKlldapConfig {
         let mut seen_pseudo = HashSet::new();
         let mut seen_serve = HashSet::new();
         for share in &self.shares {
-            let pseudo = crate::derive_share_pseudo(share);
+            let pseudo = crate::normalize_path(&crate::derive_share_pseudo(share));
             if pseudo == "/" {
                 return Err(ConfigError::Validation(format!(
                     "share '{}': pseudo_path '/' collides with the NFSv4 pseudo-fs root; use a distinct path like /{}",
@@ -405,7 +420,7 @@ impl NfsKlldapConfig {
                     share.name, pseudo
                 )));
             }
-            let serve = self.serve_path_for(share);
+            let serve = crate::normalize_path(&self.serve_path_for(share));
             if !seen_serve.insert(serve.clone()) {
                 return Err(ConfigError::Validation(format!(
                     "share '{}': duplicate container_path '{}' — two exports cannot serve the same Path",
@@ -568,11 +583,24 @@ impl NfsKlldapConfig {
                  bracket, brace or '=', so Kerberos is unlikely to work. {FIX}"
             );
         }
+        if self.sssd.domain.as_deref().is_some_and(is_odd_realm) {
+            eprintln!(
+                "WARN [nfs-klldap-config] sssd.domain has a space, quote, \
+                 bracket, brace or '=', so SSSD may fail to parse sssd.conf. {FIX}"
+            );
+        }
         let keytab = std::env::var("NFS_KLLDAP_KEYTAB_PATH").unwrap_or_default();
         if keytab.trim().contains(LINE_BREAKS) {
             eprintln!(
                 "WARN [nfs-klldap-config] NFS_KLLDAP_KEYTAB_PATH has a line break, \
                  so only one line of it is used."
+            );
+        }
+        let trusted_cert = std::env::var("NFS_KLLDAP_TRUSTED_CERT").unwrap_or_default();
+        if trusted_cert.trim().contains(LINE_BREAKS) {
+            eprintln!(
+                "WARN [nfs-klldap-config] NFS_KLLDAP_TRUSTED_CERT has a line break, \
+                 which is not valid for a file path."
             );
         }
     }
@@ -611,8 +639,9 @@ impl NfsKlldapConfig {
                 ("source_path", share.source_path.as_deref()),
             ] {
                 if let Some(value) = value.filter(|v| has_parent_component(v)) {
+                    let indexed_key = format!("shares[{i}].{key}");
                     add(
-                        key,
+                        &indexed_key,
                         value,
                         format!(
                             "shares[{i}].{key} contains '..'. Write the directory \
@@ -643,11 +672,26 @@ impl NfsKlldapConfig {
             } else {
                 continue;
             };
+            let label = field.label();
             concerns.push(SaveConcern {
-                key: field.key.to_string(),
+                key: label.clone(),
                 value: value.to_string(),
-                message: format!("{} has {problem}", field.label()),
+                message: format!("{label} has {problem}"),
             });
+        }
+        if !self.standalone {
+            let uri = self.ldap_uri.trim();
+            let uri_low = uri.to_ascii_lowercase();
+            if !uri.is_empty()
+                && !uri_low.starts_with("ldap://")
+                && !uri_low.starts_with("ldaps://")
+            {
+                concerns.push(SaveConcern {
+                    key: "ldap_uri".to_string(),
+                    value: uri.to_string(),
+                    message: "ldap_uri must start with ldaps:// or ldap://.".to_string(),
+                });
+            }
         }
         if let Some(realm) = self.kerberos.realm.as_deref() {
             if is_odd_realm(realm) {
@@ -657,6 +701,17 @@ impl NfsKlldapConfig {
                     message: "kerberos.realm has a space, quote, bracket, brace or \
                               '='. Enter the realm name alone, for example \
                               KRB.EXAMPLE.COM."
+                        .to_string(),
+                });
+            }
+        }
+        if let Some(domain) = self.sssd.domain.as_deref() {
+            if is_odd_realm(domain) {
+                concerns.push(SaveConcern {
+                    key: "sssd.domain".to_string(),
+                    value: domain.trim().to_string(),
+                    message: "sssd.domain has a space, quote, bracket, brace or \
+                              '='. Use a simple name such as default."
                         .to_string(),
                 });
             }
@@ -1029,7 +1084,10 @@ impl NfsKlldapConfig {
 
         if let Ok(v) = std::env::var("NFS_KLLDAP_SSSD_KLLLDAP_IGNORED_ATTRIBUTES") {
             let t = v.trim().to_ascii_lowercase();
-            self.sssd.kllldap_ignored_attributes = Some(t == "true" || t == "1" || t == "yes" || t == "on");
+            if !t.is_empty() {
+                self.sssd.kllldap_ignored_attributes =
+                    Some(t == "true" || t == "1" || t == "yes" || t == "on");
+            }
         }
 
         if let Ok(v) = std::env::var("NFS_KLLDAP_SSSD_LDAP_TLS_REQCERT") {
@@ -1046,7 +1104,10 @@ impl NfsKlldapConfig {
         }
         if let Ok(v) = std::env::var("NFS_KLLDAP_SSSD_LDAP_ID_USE_START_TLS") {
             let t = v.trim().to_ascii_lowercase();
-            self.sssd.ldap_id_use_start_tls = Some(t == "true" || t == "1" || t == "yes" || t == "on");
+            if !t.is_empty() {
+                self.sssd.ldap_id_use_start_tls =
+                    Some(t == "true" || t == "1" || t == "yes" || t == "on");
+            }
         }
 
         if std::env::var("NFS_KLLDAP_WEBUI_TLS").is_ok() {
@@ -1148,6 +1209,29 @@ mod container_path_validation_tests {
         share.container_path = "/other/movies".into();
         let mut cfg = minimal_cfg_with_share(share);
         assert!(cfg.validate_and_derive().is_err());
+    }
+
+    #[test]
+    fn schemeless_ldap_uri_loads_with_warning_but_save_refuses_it() {
+        let mut cfg = minimal_cfg_with_share(minimal_share());
+        cfg.ldap_uri = "klldap.test:6360".into();
+        assert!(cfg.check_for_save(None).is_err());
+        // Already on disk unchanged must not block unrelated edits.
+        assert!(cfg.check_for_save(Some(&cfg)).is_ok());
+        // Load still succeeds for 1.0 backwards compatibility.
+        cfg.kerberos.realm = Some("TEST.COM".into());
+        assert!(cfg.validate_and_derive().is_ok());
+    }
+
+    #[test]
+    fn blank_start_tls_env_does_not_clobber_file_value() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cfg = minimal_cfg_with_share(minimal_share());
+        cfg.sssd.ldap_id_use_start_tls = Some(true);
+        std::env::set_var("NFS_KLLDAP_SSSD_LDAP_ID_USE_START_TLS", "   ");
+        cfg.apply_core_env_overrides();
+        std::env::remove_var("NFS_KLLDAP_SSSD_LDAP_ID_USE_START_TLS");
+        assert_eq!(cfg.sssd.ldap_id_use_start_tls, Some(true));
     }
 
     #[test]

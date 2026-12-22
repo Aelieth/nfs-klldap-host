@@ -69,6 +69,11 @@ struct Supervisor {
     /// True between start_avahi and stop_avahi. Respawn keys off this, not the
     /// conf flag — toggle flips wait for a recycle (restart-gated contract).
     avahi_managed: bool,
+    /// Running restart-gated modes (applied only at bring-up or SIGUSR1 full
+    /// recycle; preserved across SIGHUP so toggling them in Settings never
+    /// changes live exports before "Restart and apply").
+    running_standalone: bool,
+    running_navahi: bool,
     /// Last [[shares]] fingerprint for WebUI-only recycle detection.
     last_shares_fingerprint: u64,
     /// Steady-state respawn rate limiter (WI-18, Idle-tick liveness).
@@ -123,6 +128,8 @@ pub fn run_supervisor(config_path: &Path) -> Result<(), String> {
         services_started: false,
         ganesha_managed: false,
         avahi_managed: false,
+        running_standalone: false,
+        running_navahi: false,
         last_shares_fingerprint: 0,
         respawn: respawn::RespawnBudget::default(),
         failed_start: None,
@@ -555,9 +562,13 @@ while :; do :; done
         }
         self.run_post_generate_hooks()?;
         self.fix_derived_permissions();
-        self.last_shares_fingerprint = NfsKlldapConfig::load(&self.env.nfs_config)
-            .map(|c| fingerprint_shares(&c))
-            .unwrap_or(0);
+        if let Ok(cfg) = NfsKlldapConfig::load(&self.env.nfs_config) {
+            self.running_standalone = cfg.standalone;
+            self.running_navahi = cfg.navahi_discovery;
+            self.last_shares_fingerprint = fingerprint_shares(&cfg);
+        } else {
+            self.last_shares_fingerprint = 0;
+        }
         for d in [
             "/var/lib/nfs-klldap",
             "/var/run/nfs-klldap",
@@ -747,7 +758,7 @@ while :; do :; done
         reap_children();
         self.refresh_tracked_ganesha_pid();
         self.log_info("SIGHUP received — reloading configuration...");
-        let changes = self.regenerate_and_diff()?;
+        let changes = self.regenerate_and_diff(self.services_started)?;
         // A cold HUP has nothing running to reload gracefully: fall back to the
         // full plan so an external HUP racing bring-up still starts every
         // service (the pre-scoped-plan behavior).
@@ -782,7 +793,7 @@ while :; do :; done
         self.log_info("SIGUSR1 received — forced full service recycle...");
         // Deltas are still computed and logged for observability; the forced
         // plan applies either way.
-        self.regenerate_and_diff()?;
+        self.regenerate_and_diff(false)?;
         let plan = plan_full_recycle(self.env.host_nfs_mode);
         self.execute_recycle_plan(plan);
         self.finish_recycle();
@@ -790,7 +801,13 @@ while :; do :; done
     }
 
     /// Regenerates all derived config and reports which fingerprints moved.
-    fn regenerate_and_diff(&mut self) -> Result<FingerprintChanges, String> {
+    /// When `preserve_running_mode` is true (SIGHUP on a live stack), passes
+    /// the running standalone/navahi flags so toggling them on disk stays
+    /// restart-gated until SIGUSR1 full recycle.
+    fn regenerate_and_diff(
+        &mut self,
+        preserve_running_mode: bool,
+    ) -> Result<FingerprintChanges, String> {
         let exports_fp_before = fingerprint_exports_dir(&self.env.exports_dir);
         let identity_fp_before = fingerprint_identity_artifacts(
             &self.env.sssd_conf,
@@ -802,10 +819,25 @@ while :; do :; done
         // Ceiling, not a courtesy: generate write-probes every ACL share, and
         // a stalled mount inside it would otherwise park THIS loop — no
         // future SIGHUP/SIGUSR1 would ever be serviced again.
+        let mut gen_cmd = Command::new(&self.env.config_bin);
+        gen_cmd
+            .args(["generate", "--config"])
+            .arg(&self.env.nfs_config);
+        if preserve_running_mode {
+            gen_cmd.env(
+                "NFS_KLLDAP_EFFECTIVE_STANDALONE",
+                if self.running_standalone { "1" } else { "0" },
+            );
+            gen_cmd.env(
+                "NFS_KLLDAP_EFFECTIVE_NAVAHI",
+                if self.running_navahi { "1" } else { "0" },
+            );
+        } else {
+            gen_cmd.env_remove("NFS_KLLDAP_EFFECTIVE_STANDALONE");
+            gen_cmd.env_remove("NFS_KLLDAP_EFFECTIVE_NAVAHI");
+        }
         let status = nfs_klldap_config::proc_run::status_with_timeout(
-            Command::new(&self.env.config_bin)
-                .args(["generate", "--config"])
-                .arg(&self.env.nfs_config),
+            &mut gen_cmd,
             std::time::Duration::from_secs(120),
         )
         .map_err(|e| format!("generate on reload failed: {e}"))?;
@@ -825,8 +857,16 @@ while :; do :; done
         let exports_changed = exports_fp_before != exports_fp_after;
         let identity_changed = identity_fp_before != identity_fp_after;
         let avahi_changed = avahi_fp_before != fingerprint_avahi_dir(&self.env.avahi_services_dir);
-        let shares_fp_after = NfsKlldapConfig::load(&self.env.nfs_config)
-            .map(|c| fingerprint_shares(&c))
+        let loaded = NfsKlldapConfig::load(&self.env.nfs_config).ok();
+        if !preserve_running_mode {
+            if let Some(ref cfg) = loaded {
+                self.running_standalone = cfg.standalone;
+                self.running_navahi = cfg.navahi_discovery;
+            }
+        }
+        let shares_fp_after = loaded
+            .as_ref()
+            .map(fingerprint_shares)
             .unwrap_or(shares_fp_before);
         let shares_changed = shares_fp_before != shares_fp_after;
         self.last_shares_fingerprint = shares_fp_after;

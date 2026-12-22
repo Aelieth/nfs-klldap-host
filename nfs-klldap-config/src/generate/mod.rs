@@ -19,14 +19,61 @@ mod fragments;
 pub(crate) use directives::fragment_basename;
 use directives::{escape_double_quoted, ganesha_value};
 pub use avahi::write_avahi_services;
-pub use fragments::write_export_fragments;
 
 
 
 
+
+/// Running restart-gated mode passed by the supervisor on SIGHUP reloads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EffectiveMode {
+    pub standalone: bool,
+    pub navahi_discovery: bool,
+}
+
+impl EffectiveMode {
+    pub fn for_config(cfg: &NfsKlldapConfig) -> Self {
+        let env_bool = |key: &str, default: bool| -> bool {
+            match std::env::var(key).ok().as_deref().map(str::trim) {
+                Some("1" | "true" | "yes" | "on") => true,
+                Some("0" | "false" | "no" | "off") => false,
+                _ => default,
+            }
+        };
+        Self {
+            standalone: env_bool("NFS_KLLDAP_EFFECTIVE_STANDALONE", cfg.standalone),
+            navahi_discovery: env_bool("NFS_KLLDAP_EFFECTIVE_NAVAHI", cfg.navahi_discovery),
+        }
+    }
+
+    pub fn default_security<'a>(&self, cfg: &'a NfsKlldapConfig) -> &'a str {
+        if self.standalone {
+            "sys"
+        } else {
+            &cfg.ganesha.default_security
+        }
+    }
+
+    pub fn share_is_exported(&self, share: &crate::Share) -> bool {
+        let kerberos = share
+            .security
+            .as_deref()
+            .is_some_and(|s| s.trim().starts_with("krb5"));
+        !(self.standalone && kerberos)
+    }
+
+    pub fn manage_gids(&self, share: &crate::Share) -> bool {
+        share.manage_gids.unwrap_or(!self.standalone)
+    }
+
+    pub fn share_navahi(&self, share: &crate::Share) -> bool {
+        self.navahi_discovery && share.navahi_insecure == Some(true) && self.share_is_exported(share)
+    }
+}
 
 pub fn generate_all(cfg: &NfsKlldapConfig, paths: &GenerationPaths) -> Result<(), ConfigError> {
     fs::create_dir_all(&paths.exports_dir)?;
+    let mode = EffectiveMode::for_config(cfg);
     if !cfg.standalone {
         if let Some(pem) = cfg
             .sssd
@@ -37,13 +84,13 @@ pub fn generate_all(cfg: &NfsKlldapConfig, paths: &GenerationPaths) -> Result<()
             write_trusted_certificate(pem, &crate::config::trusted_certificate_path())?;
         }
     }
-    write_sssd_conf(cfg, &paths.sssd_conf)?;
+    write_sssd_conf(cfg, mode, &paths.sssd_conf)?;
     write_krb5_conf(cfg, &paths.krb5_conf)?;
     write_idmap_conf(cfg, &paths.idmap_conf)?;
     write_nfs_conf(&paths.nfs_conf)?;
-    write_export_fragments(cfg, &paths.exports_dir)?;
-    write_ganesha_main(cfg, &paths.ganesha_conf, &paths.exports_dir)?;
-    write_avahi_services(cfg, &paths.avahi_services_dir)?;
+    fragments::write_export_fragments_with_mode(cfg, mode, &paths.exports_dir)?;
+    write_ganesha_main(cfg, mode, &paths.ganesha_conf, &paths.exports_dir)?;
+    avahi::write_avahi_services_with_mode(cfg, mode, &paths.avahi_services_dir)?;
     Ok(())
 }
 
@@ -64,8 +111,16 @@ fn write_trusted_certificate(pem: &str, out: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn write_sssd_conf(cfg: &NfsKlldapConfig, out: &Path) -> Result<(), ConfigError> {
+fn write_sssd_conf(
+    cfg: &NfsKlldapConfig,
+    mode: EffectiveMode,
+    out: &Path,
+) -> Result<(), ConfigError> {
     if cfg.standalone {
+        if !mode.standalone {
+            // Keep running directory sssd.conf intact until full restart.
+            return Ok(());
+        }
         // A file left from directory mode would still be picked up.
         return match fs::remove_file(out) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -510,17 +565,24 @@ fn without_directory_text(conf: &str) -> String {
 
 fn write_ganesha_main(
     cfg: &NfsKlldapConfig,
+    mode: EffectiveMode,
     out: &Path,
     exports_dir: &Path,
 ) -> Result<(), ConfigError> {
-    let sec = cfg.effective_default_security();
-    let realm = cfg.nfsv4_domain();
+    let sec = mode.default_security(cfg);
+    let realm = if mode.standalone {
+        "localdomain".to_string()
+    } else if cfg.standalone {
+        cfg.display_realm().to_ascii_uppercase()
+    } else {
+        cfg.nfsv4_domain()
+    };
 
     let includes: String = cfg
         .shares
         .iter()
         .enumerate()
-        .filter(|(_, s)| cfg.share_is_exported(s))
+        .filter(|(_, s)| mode.share_is_exported(s))
         .map(|(i, s)| {
             let name = fragment_basename(i, &s.name);
             format!("%include {}/{}\n", exports_dir.display(), name)
@@ -579,19 +641,19 @@ fn write_ganesha_main(
     let attr_expiry = cfg.ganesha.attr_expiration_secs.unwrap_or(60);
 
     // Navahi opens the v3 core; off output must stay byte-identical.
-    let core_proto = if cfg.navahi_discovery {
+    let core_proto = if mode.navahi_discovery {
         "3,4"
     } else {
         constants::GANESHA_PROTOCOLS
     };
     // Core Protocols is start-time-only in ganesha — the restart gate itself.
-    let navahi_core_lines = if cfg.navahi_discovery {
+    let navahi_core_lines = if mode.navahi_discovery {
         "    # Navahi: v3 MOUNT namespace = Pseudo; fixed MNT port for firewalls.\n    Mount_Path_Pseudo = true;\n    MNT_Port = 20048;\n"
     } else {
         ""
     };
 
-    let krb5_body = if cfg.standalone {
+    let krb5_body = if mode.standalone {
         "    Active_krb5 = FALSE;\n".to_string()
     } else {
         let keytab = std::env::var("NFS_KLLDAP_KEYTAB_PATH")
@@ -687,7 +749,7 @@ EXPORT_DEFAULTS {{
         krb5_body = krb5_body,
     );
 
-    if cfg.standalone {
+    if mode.standalone {
         content = without_directory_text(&content);
     }
 
@@ -1086,5 +1148,60 @@ EXPORT {
                 assert!(!text.contains(word), "{word} in {}: {text}", file.display());
             }
         }
+    }
+
+    #[test]
+    fn export_id_is_stable_across_share_reordering_and_mode_is_restart_gated() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mk_share = |name: &str| Share {
+            name: name.into(),
+            host_path: PathBuf::from(format!("/srv/{name}")),
+            container_path: format!("/export/{name}"),
+            enable_acl: Some(false),
+            navahi_insecure: Some(true),
+            ..Default::default()
+        };
+        let mut a = NfsKlldapConfig {
+            ldap_uri: "ldaps://dir.example.test:6360".into(),
+            sssd: SssdSection {
+                ldap_default_bind_dn: "uid=svc,ou=people,dc=example,dc=test".into(),
+                ldap_default_authtok: "secret".into(),
+                ..Default::default()
+            },
+            shares: vec![mk_share("alpha"), mk_share("beta")],
+            ..Default::default()
+        };
+        let paths = generate(&mut a, dir.path());
+        let id_line = |p: &Path| {
+            fs::read_to_string(p)
+                .unwrap()
+                .lines()
+                .find(|l| l.contains("Export_Id"))
+                .unwrap()
+                .to_string()
+        };
+        let beta_before = id_line(&paths.exports_dir.join("11-beta.conf"));
+
+        // Reordering puts beta first without shifting its Export_Id.
+        a.shares.reverse();
+        generate_all(&a, &paths).unwrap();
+        let beta_after = id_line(&paths.exports_dir.join("10-beta.conf"));
+        assert_eq!(beta_before, beta_after);
+
+        // SIGHUP keeps running mode even when disk toggles standalone+navahi.
+        assert!(paths.sssd_conf.is_file());
+        a.standalone = true;
+        a.navahi_discovery = true;
+        std::env::set_var("NFS_KLLDAP_EFFECTIVE_STANDALONE", "0");
+        std::env::set_var("NFS_KLLDAP_EFFECTIVE_NAVAHI", "0");
+        let res = generate_all(&a, &paths);
+        std::env::remove_var("NFS_KLLDAP_EFFECTIVE_STANDALONE");
+        std::env::remove_var("NFS_KLLDAP_EFFECTIVE_NAVAHI");
+        res.unwrap();
+        assert!(paths.sssd_conf.is_file(), "SIGHUP must not delete running sssd.conf");
+        let frag = fs::read_to_string(paths.exports_dir.join("10-beta.conf")).unwrap();
+        assert!(frag.contains("SecType = krb5p;"), "SIGHUP must not leak sys: {frag}");
+        assert!(!paths.avahi_services_dir.join("nfs-klldap-beta.service").exists());
     }
 }

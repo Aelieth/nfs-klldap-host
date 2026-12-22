@@ -169,21 +169,39 @@ fn a_link_or_a_file_in_the_way_is_refused() {
 
 #[test]
 fn a_failed_save_removes_only_a_new_empty_folder() {
-    let s = setup(ONE_SHARE);
-    let before = s.text();
-    // A directory where the atomic write's temp copy would go makes the save
-    // fail (atomic_write_secret writes a "<name>.klldap-tmp" sibling first).
-    let blocked = {
-        let mut n = s.config.file_name().unwrap().to_os_string();
-        n.push(".klldap-tmp");
-        s.config.with_file_name(n)
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let export = tmp.path().join("export");
+    std::fs::create_dir(&cfg_dir).unwrap();
+    std::fs::create_dir(&export).unwrap();
+    let gid = std::fs::metadata(&export).unwrap().gid();
+    let config = cfg_dir.join("c");
+    let shares = ONE_SHARE.replace("ROOT", export.to_str().unwrap());
+    let text = format!(
+        "# the admin's own note\nldap_uri = \"ldaps://klldap.test:6360\"\n[storage]\n\
+         container_root = \"{}\"\n[sssd]\nldap_default_bind_dn = \"uid=admin\"\n\
+         ldap_default_authtok = \"s\"\n{shares}",
+        export.display()
+    );
+    std::fs::write(&config, &text).unwrap();
+    let s = Setup {
+        _tmp: tmp,
+        config,
+        export,
+        gid,
     };
-    std::fs::create_dir(&blocked).unwrap();
-    assert!(s.make("family", "").unwrap_err().contains("Could not save"));
-    assert!(!s.export.join("family").exists());
-
+    let before = s.text();
+    // Make the config directory read-only so reading succeeds but atomic temp
+    // file creation fails (independent of temp file naming).
+    std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let first = s.make("family", "");
     std::fs::create_dir(s.export.join("kept")).unwrap();
-    assert!(s.make("kept", "").is_err());
+    let second = s.make("kept", "");
+    std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(first.unwrap_err().contains("Could not save"));
+    assert!(!s.export.join("family").exists());
+    assert!(second.is_err());
     assert!(s.export.join("kept").exists(), "it was there before");
     assert_eq!(s.text(), before);
 

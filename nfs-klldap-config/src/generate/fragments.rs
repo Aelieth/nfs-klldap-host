@@ -7,21 +7,31 @@ use crate::constants;
 use crate::{ConfigError, FsCapabilities, NfsKlldapConfig};
 
 use super::directives::{derive_export_id, export_fs_directives, export_read_access_line, export_pseudo_line, fragment_basename, ganesha_value};
+use super::EffectiveMode;
 
-pub fn write_export_fragments(cfg: &NfsKlldapConfig, exports_dir: &Path) -> Result<(), ConfigError> {
+pub(super) fn write_export_fragments_with_mode(
+    cfg: &NfsKlldapConfig,
+    mode: EffectiveMode,
+    exports_dir: &Path,
+) -> Result<(), ConfigError> {
     // Validate all shares before any write; an abort mid-loop split the dir.
     let mut staged: Vec<(String, String)> = Vec::new();
+    let mut used_ids: std::collections::HashSet<u16> = std::collections::HashSet::new();
     let mountinfo_once: Option<String> = std::env::var("NFS_KLLDAP_MOUNTINFO_PATH").ok().and_then(|p| std::fs::read_to_string(p).ok()).or_else(|| std::fs::read_to_string("/proc/self/mountinfo").ok());
 
     for (i, share) in cfg.shares.iter().enumerate() {
-        if !cfg.share_is_exported(share) {
+        if !mode.share_is_exported(share) {
             continue;
         }
-        let export_id = derive_export_id(&share.name, 1000 + (i as u16 * 10));
+        // Stable name-derived Export_Id with linear probing on collision.
+        let mut export_id = derive_export_id(&share.name, 1000);
+        while !used_ids.insert(export_id) {
+            export_id = if export_id >= 55999 { 1000 } else { export_id + 1 };
+        }
         let path = cfg.serve_path_for(share);
         let pseudo = crate::derive_share_pseudo(share);
-        let navahi = crate::share_navahi_effective(cfg, share);
-        let default_sec = cfg.effective_default_security();
+        let navahi = mode.share_navahi(share);
+        let default_sec = mode.default_security(cfg);
         let base_sec = share.security.as_deref().unwrap_or(default_sec);
         // Navahi clients are AUTH_SYS-only; sys goes last, krb5 first.
         let sec = if navahi && !base_sec.split(',').any(|s| s.trim() == "sys") {
@@ -52,7 +62,7 @@ pub fn write_export_fragments(cfg: &NfsKlldapConfig, exports_dir: &Path) -> Resu
             crate::acl_probe_verdict(&caps, Path::new(&path))
         };
         let mut eff = crate::compute_effective_flags_probed(share, &caps, verdict);
-        eff.manage_gids = cfg.effective_manage_gids(share);
+        eff.manage_gids = mode.manage_gids(share);
         let (disable_acl_line, manage_gids_line, umask_line, mut auto_comment) = export_fs_directives(share, &caps, &eff);
         if navahi {
             auto_comment.push_str(
@@ -134,16 +144,15 @@ pub fn write_export_fragments(cfg: &NfsKlldapConfig, exports_dir: &Path) -> Resu
         crate::atomic_write(&exports_dir.join(&filename), block.as_bytes())?;
         written.insert(filename);
     }
-    // Prune fragments for shares that no longer exist (same NN- naming rule).
+    // Prune fragments for removed shares (2+ digit prefix before '-').
     for entry in fs::read_dir(exports_dir)? {
         let p = entry?.path();
         if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
             if written.contains(name) {
                 continue;
             }
-            if name.ends_with(".conf") && name.len() >= 7 {
-                let b = name.as_bytes();
-                if b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] == b'-' {
+            if let Some((prefix, _)) = name.strip_suffix(".conf").and_then(|s| s.split_once('-')) {
+                if prefix.len() >= 2 && prefix.bytes().all(|b| b.is_ascii_digit()) {
                     let _ = fs::remove_file(&p);
                 }
             }

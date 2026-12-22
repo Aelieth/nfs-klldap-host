@@ -30,10 +30,17 @@ pub fn uploaded_keytab_path(config_path: &Path) -> PathBuf {
 /// Makes every program read the uploaded keytab, by a link at `system`.
 /// A keytab that was mounted there always wins. True when the link is in place.
 pub fn use_uploaded_keytab(config_path: &Path, system: &Path) -> std::io::Result<bool> {
-    let uploaded = uploaded_keytab_path(config_path);
-    if !uploaded.is_file() {
+    let raw = uploaded_keytab_path(config_path);
+    if !raw.is_file() {
         return Ok(false);
     }
+    // Resolve relative paths to absolute so the symlink at `system` never
+    // points relative to `system`'s own parent directory (symlink loop).
+    let uploaded = if raw.is_relative() {
+        std::env::current_dir()?.join(&raw)
+    } else {
+        raw
+    };
     match std::fs::symlink_metadata(system) {
         Ok(_) => Ok(std::fs::read_link(system).is_ok_and(|to| to == uploaded)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -176,16 +183,26 @@ impl LdapReachability {
     }
 }
 
-/// Default LDAP/LDAPS port from ldap_uri (636 when omitted).
+/// Default LDAP/LDAPS port from ldap_uri (389 for ldap://, 636 for ldaps://).
 pub fn ldap_uri_port(uri: &str) -> u16 {
-    uri.split(':')
-        .next_back()
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let default_port = if lower.starts_with("ldap://") { 389 } else { 636 };
+    let after_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let port_str = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once("]:").map(|(_, p)| p)
+    } else {
+        authority.rsplit_once(':').map(|(_, p)| p)
+    };
+    port_str
         .and_then(|s| {
-            s.trim_end_matches(|c: char| !c.is_ascii_digit())
-                .parse()
-                .ok()
+            let digits = s.trim_end_matches(|c: char| !c.is_ascii_digit());
+            (!digits.is_empty()).then(|| digits.parse::<u16>().ok()).flatten()
         })
-        .unwrap_or(636)
+        .unwrap_or(default_port)
 }
 
 /// Formats an apply-log-style reachability report with setup-wizard hints.
@@ -1075,5 +1092,14 @@ ldap_default_authtok = "sekret"
             attempt_realm_from_config(&path).as_deref(),
             Some("MYREALM.EXAMPLE")
         );
+    }
+
+    #[test]
+    fn ldap_uri_port_honors_scheme_defaults_and_ipv6() {
+        assert_eq!(ldap_uri_port("ldap://dir.test"), 389);
+        assert_eq!(ldap_uri_port("ldaps://dir.test"), 636);
+        assert_eq!(ldap_uri_port("ldaps://dir.test:6360"), 6360);
+        assert_eq!(ldap_uri_port("ldap://[::1]"), 389);
+        assert_eq!(ldap_uri_port("ldaps://[::1]:6360"), 6360);
     }
 }

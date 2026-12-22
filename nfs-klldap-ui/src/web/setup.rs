@@ -440,7 +440,7 @@ fn save(
         state.auth.remove_simple_password();
     }
     saved?;
-    if let Err(e) = state.reload_config_and_fs() {
+    if let Err(e) = state.reload_config_after_setup() {
         eprintln!("WARN: could not load the new setup file: {e}");
     }
     Ok(())

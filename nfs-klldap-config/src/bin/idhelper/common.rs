@@ -234,12 +234,17 @@ impl IdCache {
     }
 
     pub(crate) fn write_to_file(&self, path: &Path) -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension("tmp");
-        {
-            let f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+        let tmp = path.with_file_name(tmp_name);
+        let write_res: io::Result<()> = (|| {
+            let f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             let mut w = BufWriter::new(f);
             writeln!(w, "# nfs-klldap-idhelper cache v{}", CACHE_VERSION)?;
             writeln!(w, "# principal|uid|gid|kind|source|supplemental (comma sep, may be empty)")?;
@@ -254,8 +259,19 @@ impl IdCache {
                     e.principal, e.uid, e.gid, e.kind.as_str(), e.source, supps
                 )?;
             }
+            w.flush()?;
+            let f = w.into_inner().map_err(io::Error::from)?;
+            let _ = f.sync_all();
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        fs::rename(tmp, path)?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(())
     }
 }

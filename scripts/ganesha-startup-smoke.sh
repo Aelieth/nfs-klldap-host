@@ -54,13 +54,15 @@ if grep -qa 'Unsupported code path for principal' /usr/bin/ganesha.nfsd; then
 else
     ok "MSPAC uid2grp stub absent from ganesha.nfsd"
 fi
-if ldd /usr/bin/ganesha.nfsd | grep -qi wbclient; then
+# Read ldd to its end first: grep -q stops early, and pipefail then reports a miss.
+linked="$(ldd /usr/bin/ganesha.nfsd)"
+if grep -qi wbclient <<<"$linked"; then
     bad "ganesha.nfsd links wbclient"
 else
     ok "no wbclient linkage"
 fi
 for lib in libgssapi_krb5 'libntirpc\.so' libnfsidmap libdbus-1; do
-    if ldd /usr/bin/ganesha.nfsd | grep -q "$lib"; then
+    if grep -q "$lib" <<<"$linked"; then
         ok "linked: $lib"
     else
         bad "missing expected linkage: $lib"

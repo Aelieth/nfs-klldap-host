@@ -299,8 +299,8 @@ KVNO Timestamp           Principal
     #[test]
     fn parse_hosts_extracts_host_portion() {
         let hosts = parse_klist_nfs_hosts(KLIST_K);
-        assert!(hosts.contains(&"aurora".to_string()));
-        assert!(hosts.contains(&"aurora.test.com".to_string()));
+        assert!(hosts.iter().any(|i| i == "aurora"));
+        assert!(hosts.iter().any(|i| i == "aurora.test.com"));
     }
 
     #[test]

@@ -25,14 +25,15 @@ pub fn fingerprint_file(path: &Path) -> u64 {
     fingerprint_bytes(&bytes, FNV1A_SEED)
 }
 
-/// Combined fingerprint of SSSD/Kerberos/idmap derived configs.
+/// Combined fingerprint of SSSD/Kerberos/idmap derived configs and trusted CA.
 pub fn fingerprint_identity_artifacts(
     sssd_conf: &Path,
     krb5_conf: &Path,
     idmap_conf: &Path,
 ) -> u64 {
+    let ca_path = crate::config::trusted_certificate_path();
     let mut h: u64 = FNV1A_SEED;
-    for path in [sssd_conf, krb5_conf, idmap_conf] {
+    for path in [sssd_conf, krb5_conf, idmap_conf, ca_path.as_path()] {
         let fp = fingerprint_file(path);
         h ^= fp;
         h = h.wrapping_mul(0x100000001b3);
@@ -134,6 +135,28 @@ mod tests {
         let fp1 = fingerprint_identity_artifacts(&sssd, &krb5, &idmap);
         fs::write(&sssd, b"[sssd]\nldap_uri = ldaps://klldap.test:6360\n").unwrap();
         let fp2 = fingerprint_identity_artifacts(&sssd, &krb5, &idmap);
+        assert_ne!(fp1, fp2);
+    }
+
+    #[test]
+    fn identity_fingerprint_tracks_trusted_certificate_file() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (sssd, krb5, idmap) = (
+            tmp.path().join("sssd.conf"),
+            tmp.path().join("krb5.conf"),
+            tmp.path().join("idmapd.conf"),
+        );
+        let ca = tmp.path().join("klldap-ca.pem");
+        fs::write(&sssd, b"[sssd]\n").unwrap();
+        fs::write(&krb5, b"[libdefaults]\n").unwrap();
+        fs::write(&idmap, b"[General]\n").unwrap();
+        std::env::set_var("NFS_KLLDAP_TRUSTED_CERT", &ca);
+        fs::write(&ca, b"cert-a").unwrap();
+        let fp1 = fingerprint_identity_artifacts(&sssd, &krb5, &idmap);
+        fs::write(&ca, b"cert-b").unwrap();
+        let fp2 = fingerprint_identity_artifacts(&sssd, &krb5, &idmap);
+        std::env::remove_var("NFS_KLLDAP_TRUSTED_CERT");
         assert_ne!(fp1, fp2);
     }
 

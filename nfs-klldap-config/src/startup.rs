@@ -351,10 +351,12 @@ pub fn check_ldap_bind(cfg: &NfsKlldapConfig) -> Result<(), BindProblem> {
         ca_file.as_deref(),
         s.ldap_id_use_start_tls,
     );
-    // A certificate that was only just confirmed is in the config, not yet in
-    // the file the generator writes.
-    let confirmed = match (&s.ldap_tls_cacert, &s.ldap_tls_certificate) {
-        (None, Some(pem)) if !no_verify => certs_from_pem(pem.as_bytes()),
+    let has_explicit_cacert = s
+        .ldap_tls_cacert
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
+    let confirmed = match (has_explicit_cacert, &s.ldap_tls_certificate) {
+        (false, Some(pem)) if !no_verify => certs_from_pem(pem.as_bytes()),
         _ => Vec::new(),
     };
     let settings = if confirmed.is_empty() {

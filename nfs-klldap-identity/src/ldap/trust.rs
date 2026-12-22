@@ -147,8 +147,14 @@ struct StoredCertVerifier {
 
 impl StoredCertVerifier {
     fn new(mut roots: RootCertStore, trusted: &[CertificateDer<'static>]) -> Result<Self, String> {
+        let mut added_trusted = 0usize;
         for cert in trusted {
-            let _ = roots.add(cert.clone());
+            if roots.add(cert.clone()).is_ok() {
+                added_trusted += 1;
+            }
+        }
+        if !trusted.is_empty() && added_trusted == 0 && !trusted.iter().any(is_self_issued) {
+            return Err("none of the configured certificates are usable trust anchors".into());
         }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
@@ -178,7 +184,12 @@ impl ServerCertVerifier for StoredCertVerifier {
             Ok(ok) => return Ok(ok),
             Err(e) => e,
         };
-        if !self.stored.iter().any(|c| c.as_ref() == end_entity.as_ref()) {
+        let pinned_fallback_allowed = matches!(
+            &refused,
+            rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
+        ) || format!("{refused:?}").contains("CaUsedAsEndEntity");
+        if !pinned_fallback_allowed || !self.stored.iter().any(|c| c.as_ref() == end_entity.as_ref())
+        {
             return Err(refused);
         }
         check_dates(end_entity, now)?;
@@ -224,6 +235,59 @@ pub fn verifying_client_config(
 ) -> Result<Arc<ClientConfig>, String> {
     let verifier = StoredCertVerifier::new(SYSTEM_ROOTS.clone(), trusted)?;
     Ok(config_with(Arc::new(verifier)))
+}
+
+/// Client config trusting only `trusted` (matches SSSD `ldap_tls_cacert`).
+pub fn verifying_client_config_only(
+    trusted: &[CertificateDer<'static>],
+) -> Result<Arc<ClientConfig>, String> {
+    let verifier = StoredCertVerifier::new(RootCertStore::empty(), trusted)?;
+    Ok(config_with(Arc::new(verifier)))
+}
+
+/// Fail-closed verifier used when a configured CA file cannot be loaded.
+#[derive(Debug)]
+struct RejectingVerifier;
+
+impl ServerCertVerifier for RejectingVerifier {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Err(CertificateError::UnknownIssuer.into())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(CertificateError::UnknownIssuer.into())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(CertificateError::UnknownIssuer.into())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+pub(crate) fn rejecting_client_config() -> Arc<ClientConfig> {
+    config_with(Arc::new(RejectingVerifier))
 }
 
 /// What to do about the certificate a server presented.
@@ -280,21 +344,34 @@ fn judge_chain(
     if refusal != CertRefusal::UnknownIssuer {
         return ServerTrust::Refused(refusal);
     }
-    let Some(position) = chain.iter().position(is_self_issued) else {
+    let candidates: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, c)| is_self_issued(c))
+        .map(|(idx, _)| idx)
+        .collect();
+    if candidates.is_empty() {
         return ServerTrust::NeedsCaFile;
-    };
-    let anchor = chain[position].clone();
-    let alone = StoredCertVerifier::new(RootCertStore::empty(), std::slice::from_ref(&anchor))
-        .map_err(CertRefusal::Other)
-        .and_then(|verifier| check_chain(&verifier, chain, host, now));
-    match alone {
-        Ok(()) => ServerTrust::NeedsConfirmation {
-            sha256: fingerprint_sha256(&anchor),
-            anchor,
-            is_server_cert: position == 0,
-        },
-        Err(refusal) => ServerTrust::Refused(refusal),
     }
+    let mut last_refusal = refusal;
+    for position in candidates {
+        let anchor = chain[position].clone();
+        let alone = StoredCertVerifier::new(RootCertStore::empty(), std::slice::from_ref(&anchor))
+            .map_err(CertRefusal::Other)
+            .and_then(|verifier| check_chain(&verifier, chain, host, now));
+        match alone {
+            Ok(()) => {
+                return ServerTrust::NeedsConfirmation {
+                    sha256: fingerprint_sha256(&anchor),
+                    anchor,
+                    is_server_cert: position == 0,
+                };
+            }
+            Err(r) => last_refusal = r,
+        }
+    }
+    ServerTrust::Refused(last_refusal)
 }
 
 /// Records the chain and lets the handshake finish. Only for `probe_server`,
@@ -377,11 +454,14 @@ pub fn probe_server(
         .set_config(config_with(recorder.clone()));
     let connected = LdapConn::with_settings(settings, ldap_uri);
     let chain = recorder.take_chain();
+    match connected {
+        Ok(mut conn) => {
+            let _ = conn.unbind();
+        }
+        Err(e) => return Err(e.to_string()),
+    }
     if chain.is_empty() {
-        return Err(match connected {
-            Ok(_) => "the connection is not encrypted".into(),
-            Err(e) => e.to_string(),
-        });
+        return Err("the connection is not encrypted".into());
     }
     Ok(judge_chain(SYSTEM_ROOTS.clone(), trusted, &chain, &name, UnixTime::now()))
 }
@@ -511,5 +591,17 @@ mod tests {
         let print = fingerprint_sha256(&CertificateDer::from(b"abc".to_vec()));
         assert!(print.starts_with("BA:78:16:BF:"));
         assert_eq!(print.len(), 32 * 3 - 1);
+    }
+
+    #[test]
+    fn probe_server_rejects_broken_tls_handshake() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        assert!(probe_server(&format!("ldaps://127.0.0.1:{port}"), false, &[]).is_err());
     }
 }

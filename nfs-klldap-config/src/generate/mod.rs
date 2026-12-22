@@ -27,8 +27,15 @@ pub use fragments::write_export_fragments;
 
 pub fn generate_all(cfg: &NfsKlldapConfig, paths: &GenerationPaths) -> Result<(), ConfigError> {
     fs::create_dir_all(&paths.exports_dir)?;
-    if let Some(pem) = &cfg.sssd.ldap_tls_certificate {
-        write_trusted_certificate(pem, &crate::config::trusted_certificate_path())?;
+    if !cfg.standalone {
+        if let Some(pem) = cfg
+            .sssd
+            .ldap_tls_certificate
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+        {
+            write_trusted_certificate(pem, &crate::config::trusted_certificate_path())?;
+        }
     }
     write_sssd_conf(cfg, &paths.sssd_conf)?;
     write_krb5_conf(cfg, &paths.krb5_conf)?;
@@ -297,13 +304,23 @@ access_provider = {access}"#,
     out.push_str(&format!(
         "\nkrb5_kpasswd = {}", krb5_kpasswd_val));
 
-    if let Some(v) = &s.ldap_tls_reqcert {
-        if !v.trim().is_empty() {
-            out.push_str(&format!(
-                "\nldap_tls_reqcert = {}", v.trim()));
-        }
+    let ca_file = s.tls_ca_file();
+    let (no_verify, _) = nfs_klldap_identity::ldap_tls_policy(
+        &cfg.ldap_uri,
+        s.ldap_tls_reqcert.as_deref(),
+        ca_file.as_deref(),
+        s.ldap_id_use_start_tls,
+    );
+    if let Some(v) = s.ldap_tls_reqcert.as_deref().filter(|v| !v.trim().is_empty()) {
+        out.push_str(&format!("\nldap_tls_reqcert = {}", v.trim()));
+    } else if no_verify {
+        eprintln!(
+            "WARN [nfs-klldap-config] ldap_uri uses ldaps:// with no CA configured; \
+             writing ldap_tls_reqcert = never for SSSD until KLLDAP's certificate is trusted in the WebUI."
+        );
+        out.push_str("\nldap_tls_reqcert = never");
     }
-    if let Some(file) = s.tls_ca_file() {
+    if let Some(file) = ca_file {
         out.push_str(&format!("\nldap_tls_cacert = {file}"));
     }
     if let Some(v) = s.ldap_id_use_start_tls {
@@ -848,6 +865,7 @@ access_provider = permit
 krb5_realm = EXAMPLE.ORG
 krb5_server = klldap.example.org
 krb5_kpasswd = klldap.example.org
+ldap_tls_reqcert = never
 "#;
 
     const KRB5_1_0: &str = r#"[libdefaults]
@@ -1010,6 +1028,13 @@ EXPORT {
         let include = format!("%include {}/10-movies.conf\n", paths.exports_dir.display());
         assert_eq!(read(&paths.ganesha_conf), format!("{GANESHA_1_0}{include}"));
         assert_eq!(read(&paths.exports_dir.join("10-movies.conf")), EXPORT_1_0);
+
+        let mut verified = directory_cfg();
+        verified.sssd.ldap_tls_cacert = Some("/etc/ssl/certs/ca-certificates.crt".into());
+        let verified_paths = generate(&mut verified, tmp.path());
+        let sssd_verified = read(&verified_paths.sssd_conf);
+        assert!(sssd_verified.contains("ldap_tls_cacert = /etc/ssl/certs/ca-certificates.crt"));
+        assert!(!sssd_verified.contains("ldap_tls_reqcert = never"));
     }
 
     #[test]

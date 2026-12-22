@@ -31,11 +31,15 @@
 {% if needs_ca_file %}
   <strong>KLLDAP's certificate is not trusted yet.</strong>
   It was issued by an authority this server does not know. Paste that authority's certificate here. Get it from whoever set up KLLDAP (the CA that signed KLLDAP's certificate).
+  {% if off_by_environment %}
+  <p>The container setting <code>NFS_KLLDAP_SSSD_LDAP_TLS_REQCERT</code> turns the check off. Remove it and start the container again.</p>
+  {% else %}
   <form method="post" action="/certificate" style="margin-top:.5rem">
     <textarea name="ca_text" rows="5" style="width:100%;font-family:monospace" placeholder="-----BEGIN CERTIFICATE-----" required></textarea>
     <button type="submit" class="btn btn-primary">Trust this certificate</button>
     <span class="muted">Restarts the services. Shares are away for a few seconds.</span>
   </form>
+  {% endif %}
 {% endif %}
 {% if not_encrypted %}
   <strong>The connection to KLLDAP is not encrypted.</strong>

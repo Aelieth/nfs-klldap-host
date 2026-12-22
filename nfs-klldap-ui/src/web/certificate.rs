@@ -65,8 +65,14 @@ pub(crate) fn stored_certificates(cfg: &NfsKlldapConfig) -> Vec<CertificateDer<'
 }
 
 fn stored_pem(cfg: &NfsKlldapConfig) -> String {
-    match &cfg.sssd.ldap_tls_cacert {
-        Some(file) => std::fs::read_to_string(file.trim()).unwrap_or_default(),
+    match cfg
+        .sssd
+        .ldap_tls_cacert
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(file) => std::fs::read_to_string(file).unwrap_or_default(),
         None => cfg.sssd.ldap_tls_certificate.clone().unwrap_or_default(),
     }
 }
@@ -282,6 +288,12 @@ pub(crate) async fn trust_certificate(
     let user = require_auth(&state, &headers).await?;
     let path = state.config_path.clone();
     let stored = tokio::task::spawn_blocking(move || {
+        if off_by_environment() {
+            return Err(format!(
+                "The container setting {REQCERT_ENV} turns the certificate check off. Remove it \
+                 and start the container again."
+            ));
+        }
         let cfg = NfsKlldapConfig::load_lenient(&path).map_err(|e| e.to_string())?;
         let decision = decide(&cfg, &form.sha256, &form.ca_text)?;
         // The environment wins over the file, so storing would change nothing.
@@ -430,5 +442,18 @@ mod tests {
             !render_card(Finding::NotEncrypted, false).contains("signed KLLDAP's certificate"),
             "only the needs-CA card may mention KLLDAP's certificate signer"
         );
+        let env_off = render_card(Finding::NeedsCaFile, true);
+        assert!(
+            env_off.contains("NFS_KLLDAP_SSSD_LDAP_TLS_REQCERT") && !env_off.contains("<form"),
+            "REQCERT env override must hide the trust form on NeedsCaFile: {env_off}"
+        );
+    }
+
+    #[test]
+    fn blank_cacert_falls_back_to_inline_certificate() {
+        let mut cfg = NfsKlldapConfig::default();
+        cfg.sssd.ldap_tls_cacert = Some("   ".into());
+        cfg.sssd.ldap_tls_certificate = Some(certificate());
+        assert!(!stored_certificates(&cfg).is_empty());
     }
 }

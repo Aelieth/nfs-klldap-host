@@ -395,6 +395,12 @@ async fn main() {
             {
                 Ok(c) => c,
                 Err(first_err) => {
+                    if !crate::certs::is_managed_self_signed_path(&tls_paths.cert, &tls_paths.key) {
+                        eprintln!("FATAL: Custom WebUI TLS material failed to load ({first_err}); refusing to overwrite operator files.");
+                        eprintln!("  cert: {}", tls_paths.cert.display());
+                        eprintln!("  key : {}", tls_paths.key.display());
+                        std::process::exit(1);
+                    }
                     eprintln!(
                         "WARNING: TLS material at {} failed to load ({first_err}); regenerating self-signed cert",
                         tls_paths.cert.display()

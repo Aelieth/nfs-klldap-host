@@ -924,12 +924,18 @@ while :; do :; done
     }
 
     /// Signals the WebUI poller ("reload" for SIGHUP, "restart" for full restart).
+    /// A reload never replaces "restart": the page that waits for the restart may
+    /// not have looked yet. The WebUI removes the marker when it asks for more.
     fn touch_recycle_marker(&self, kind: &str) {
+        let marker = env::recycle_marker_path();
+        if kind == "reload" && fs::read_to_string(&marker).is_ok_and(|s| s.trim() == "restart") {
+            return;
+        }
         if let Ok(mut f) = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(env::recycle_marker_path())
+            .open(marker)
         {
             use std::io::Write;
             let _ = writeln!(f, "{kind}");

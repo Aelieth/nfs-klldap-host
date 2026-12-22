@@ -215,4 +215,85 @@ mod tests {
         assert!(refusal.hold_back(wrong, now).is_some());
         assert!(refusal.hold_back(right, now).is_none());
     }
+
+    /// Answers one bind and one search with these result codes. The search also
+    /// gets one entry, so an accepted partial list would show.
+    fn server(bind_rc: u8, search_rc: u8) -> String {
+        use std::io::{Read, Write};
+        fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag, u8::try_from(content.len()).unwrap()];
+            out.extend_from_slice(content);
+            out
+        }
+        fn message(id: u8, op: &[u8]) -> Vec<u8> {
+            tlv(0x30, &[&[0x02, 0x01, id], op].concat())
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("ldap://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut head = [0u8; 2];
+            while stream.read_exact(&mut head).is_ok() {
+                let mut body = vec![0u8; usize::from(head[1])];
+                if stream.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let (id, op) = (body[2], body[3]);
+                let (tag, rc) = match op {
+                    0x60 => (0x61, bind_rc),
+                    0x63 => (0x65, search_rc),
+                    _ => return,
+                };
+                let mut reply = Vec::new();
+                if op == 0x63 {
+                    let entry = [tlv(0x04, b"uid=alice,dc=t"), tlv(0x30, &[])].concat();
+                    reply = message(id, &tlv(0x64, &entry));
+                }
+                reply.extend(message(id, &tlv(tag, &[0x0a, 0x01, rc, 0x04, 0x00, 0x04, 0x00])));
+                if stream.write_all(&reply).is_err() {
+                    return;
+                }
+            }
+        });
+        uri
+    }
+
+    /// What one search over a fresh connection comes to.
+    fn outcome(bind_rc: u8, search_rc: u8) -> String {
+        let request = SearchRequest {
+            base: "dc=t".into(),
+            scope: Scope::Subtree,
+            filter: "(objectClass=*)".into(),
+            attrs: vec!["1.1".into()],
+        };
+        let uri = server(bind_rc, search_rc);
+        let start = Start::Fresh(LdapConnSettings::new());
+        let wait = Duration::from_secs(5);
+        match run_search(start, &uri, "cn=svc", "pw", request, wait, &AtomicBool::new(false)) {
+            Outcome::Answered(entries, _) => format!("{} entries", entries.len()),
+            Outcome::Rejected(..) => "rejected".into(),
+            Outcome::BindRefused(_) => "bind refused".into(),
+            Outcome::Broken(_) => "broken".into(),
+            Outcome::Stalled(_) => "stalled".into(),
+        }
+    }
+
+    #[test]
+    fn result_codes_of_a_real_server_are_told_apart() {
+        assert_eq!(outcome(0, 0), "1 entries");
+        // Wrong password, locked account: never tried again on the spot.
+        for rc in [48, 49, 50, 53] {
+            assert_eq!(outcome(rc, 0), "bind refused", "bind code {rc}");
+        }
+        for rc in [1, 51, 52, 80] {
+            assert_eq!(outcome(rc, 0), "broken", "bind code {rc}");
+        }
+        // Size and time limits: a partial list is no list.
+        for rc in [3, 4, 11, 32, 50] {
+            assert_eq!(outcome(0, rc), "rejected", "search code {rc}");
+        }
+        for rc in [8, 51, 52] {
+            assert_eq!(outcome(0, rc), "broken", "search code {rc}");
+        }
+    }
 }

@@ -171,4 +171,11 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn only_a_file_on_another_filesystem_than_the_root_is_persistent() {
+        assert!(is_persistent_config(Path::new("/proc/version")));
+        assert!(!is_persistent_config(Path::new("/")));
+        assert!(!is_persistent_config(Path::new("/no/such/file")));
+    }
 }

@@ -759,6 +759,76 @@ async fn setup_with_klldap_refuses_account_that_can_only_see_itself() {
     assert!(!state.setup.finished());
 }
 
+/// The Settings page with KLLDAP set up, but its certificate not yet trusted.
+fn host_with(klldap: &FakeKlldap) -> (AppState, String, tempfile::TempDir) {
+    let (state, _token, tmp) = new_host();
+    let conf = format!(
+        "ldap_uri = \"ldaps://{}\"\n[sssd]\nldap_default_bind_dn = \"uid=svc\"\n\
+         ldap_default_authtok = \"{SECRET}\"\n",
+        klldap.address
+    );
+    std::fs::write(&state.config_path, conf).unwrap();
+    let session = state.auth.create_privileged_session("localhost");
+    (state, format!("session={session}"), tmp)
+}
+
+#[tokio::test]
+async fn settings_trust_only_the_certificate_that_was_shown() {
+    std::env::set_var("NFS_KLLDAP_SUPERVISOR_PID", "0");
+    let klldap = FakeKlldap::start();
+    let (state, cookie, _tmp) = host_with(&klldap);
+    assert!(state.setup.finished());
+    let before = std::fs::read_to_string(&state.config_path).unwrap();
+    let app = router(state.clone());
+    let headers = [("cookie", cookie.as_str())];
+
+    let card = send(&app, "GET", "/certificate", &headers, "").await.body;
+    let at = card.find("name=\"sha256\"").expect("the card asks to confirm");
+    let shown = card[at..].split("value=\"").nth(1).unwrap().split('"').next().unwrap();
+    assert_eq!(shown.len(), 95, "{card}");
+
+    for wrong in ["", "AA:BB"] {
+        send(&app, "POST", "/certificate", &headers, &form(&[("sha256", wrong)])).await;
+        assert_eq!(std::fs::read_to_string(&state.config_path).unwrap(), before, "{wrong:?}");
+    }
+    send(&app, "POST", "/certificate", &headers, &form(&[("sha256", shown)])).await;
+    assert!(saved_config(&state).sssd.ldap_tls_certificate.is_some_and(|c| c.contains("BEGIN")));
+    assert!(klldap.binds().is_empty(), "no password was sent");
+}
+
+#[tokio::test]
+async fn a_setup_that_was_not_saved_leaves_no_new_password_behind() {
+    use crate::web::setup::{save, Ready, SetupForm};
+    let form: SetupForm = serde_json::from_value(serde_json::json!({ "webui_password": PASSWORD })).unwrap();
+    // One is refused, the other is written but cannot start this server.
+    for text in ["not a setup file", "ldap_uri = \"\"\n"] {
+        let (state, _token, _tmp) = new_host();
+        let ready = Ready { setup_file: text.into(), keytab: None };
+        assert!(save(&state, &form, &ready, true).is_err(), "{text}");
+        assert!(!state.auth.has_simple_password(), "{text}: the page asks for it again");
+
+        state.auth.set_simple_password(PASSWORD).unwrap();
+        assert!(save(&state, &form, &ready, false).is_err(), "{text}");
+        assert!(state.auth.has_simple_password(), "{text}: an older password stays");
+    }
+}
+
+#[test]
+fn the_restarting_page_waits_for_a_restart_and_not_for_a_reload() {
+    use crate::web::settings::full_restart_finished;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("marker");
+    assert!(!full_restart_finished(&marker));
+    for (text, finished) in [("reload\n", false), ("restart\n", true), ("", false)] {
+        std::fs::write(&marker, text).unwrap();
+        assert_eq!(full_restart_finished(&marker), finished, "{text:?}");
+    }
+    std::fs::write(&marker, "restart\n").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 60);
+    std::fs::File::options().write(true).open(&marker).unwrap().set_modified(old).unwrap();
+    assert!(!full_restart_finished(&marker), "an old restart");
+}
+
 #[tokio::test]
 async fn restart_status_answers_during_the_first_run() {
     let (state, _token, _tmp) = new_host();

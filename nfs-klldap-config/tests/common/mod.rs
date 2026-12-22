@@ -4,7 +4,6 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -50,11 +49,16 @@ pub fn cargo_bin(name: &str) -> PathBuf {
     path
 }
 
+/// Lets a child write the script. A file this process had open for writing may
+/// still be held by a parallel test's fork, and then cannot be run.
 pub fn write_exe(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
+    let status = Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 /// Per-test temp layout: stubs/, out/, out/exports.d, and the config file.

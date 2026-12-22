@@ -1381,4 +1381,18 @@ mod tests {
             seen[1]
         );
     }
+
+    #[tokio::test]
+    async fn another_web_page_is_not_taken_for_klldap() {
+        for (reply, is_klldap) in [
+            (plain(200, r#"{"password_reset_enabled":false}"#), true),
+            (plain(200, r#"{"status":"ok"}"#), false),
+            (plain(200, "<html>Welcome to your router</html>"), false),
+            (plain(404, r#"{"password_reset_enabled":false}"#), false),
+        ] {
+            let (url, _) = server(vec![reply.clone()]).await;
+            let c = searching((1, 1), &[]);
+            assert_eq!(c.is_klldap(&Target::parse(&url).unwrap()).await, is_klldap, "{reply}");
+        }
+    }
 }

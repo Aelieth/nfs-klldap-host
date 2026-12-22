@@ -163,21 +163,27 @@ mod tests {
         cfg
     }
 
+    /// Lets a child write the script. A file this process had open for writing
+    /// may still be held by a parallel test's fork, and then cannot be run.
+    fn write_script(path: &Path, body: &str) {
+        let status = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     fn write_env_dump_hook(dir: &Path, dump: &Path) -> std::path::PathBuf {
         let hook = dir.join("hook.sh");
-        std::fs::write(
+        write_script(
             &hook,
-            format!(
+            &format!(
                 "#!/bin/sh\nenv | grep -E '^(SHARE_NAME|HOST_PATH|SOURCE_PATH|SERVE_PATH|CONTAINER_PATH|PSEUDO_PATH|EXPORT_PATH)=' | sort > {}\n",
                 dump.display()
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         hook
     }
 
@@ -243,12 +249,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let hook = tmp.path().join("slow.sh");
-        std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_script(&hook, "#!/bin/sh\nsleep 30\n");
         let cfg = cfg_with_share(None);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_trigger = stop.clone();

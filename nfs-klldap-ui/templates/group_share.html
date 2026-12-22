@@ -22,7 +22,7 @@
   const el = id => document.getElementById(id);
   const group = el('gs-group'), host = el('gs-host'), line = el('gs-line');
   const createBtn = el('gs-create'), suggestions = el('gs-suggestions');
-  let asked = 0, searched = 0, timer = null;
+  let asked = 0, searched = 0, timer = null, hostTimer = null, checked = null;
 
   // The page is loaded again after a creation, so that the list holds the new share.
   try {
@@ -35,22 +35,33 @@
     }
   } catch (e) {}
 
+  function typed() {
+    return new URLSearchParams({ group: group.value.trim(), host_folder: host.value.trim() }).toString();
+  }
+
+  // A click on the button takes the focus from a field. Checking the same text
+  // again would switch the button off under the mouse, and the click is lost.
+  function previewIfChanged() {
+    if (typed() !== checked) preview();
+  }
+
   function preview() {
     const mine = ++asked;
+    clearTimeout(hostTimer);
     createBtn.disabled = true;
-    const query = new URLSearchParams({ group: group.value.trim(), host_folder: host.value.trim() });
-    fetch('/settings/group-share?' + query, { credentials: 'include' })
+    checked = typed();
+    fetch('/settings/group-share?' + checked, { credentials: 'include' })
       .then(r => r.json())
       .then(d => {
         if (mine !== asked) return;
         if (d.message) { line.textContent = d.message; return; }
         el('gs-host-row').hidden = !d.ask;
         el('gs-host-question').textContent = 'Which folder on the host is mounted at ' + d.container_root + '?';
-        if (d.ask && d.guess && !host.value) { host.value = d.guess; el('gs-guess').hidden = false; }
+        if (d.ask && d.guess && !host.value) { host.value = d.guess; el('gs-guess').hidden = false; checked = typed(); }
         line.textContent = d.line;
         createBtn.disabled = !d.ok;
       })
-      .catch(() => { if (mine === asked) line.textContent = 'The server did not answer.'; });
+      .catch(() => { if (mine === asked) { checked = null; line.textContent = 'The server did not answer.'; } });
   }
 
   function search() {
@@ -93,6 +104,7 @@
 
   group.addEventListener('input', () => {
     asked++;
+    checked = null;
     createBtn.disabled = true;
     line.textContent = '';
     clearTimeout(timer);
@@ -100,9 +112,16 @@
   });
   group.addEventListener('focus', search);
   group.addEventListener('blur', () => setTimeout(() => { searched++; suggestions.innerHTML = ''; }, 150));
-  group.addEventListener('change', preview);
-  host.addEventListener('input', () => { el('gs-guess').hidden = true; createBtn.disabled = true; });
-  host.addEventListener('change', preview);
+  group.addEventListener('change', previewIfChanged);
+  host.addEventListener('input', () => {
+    asked++;
+    checked = null;
+    el('gs-guess').hidden = true;
+    createBtn.disabled = true;
+    clearTimeout(hostTimer);
+    hostTimer = setTimeout(preview, 400);
+  });
+  host.addEventListener('change', previewIfChanged);
   // Enter here must not save the shares form around this.
   [group, host].forEach(f => f.addEventListener('keydown', ev => {
     if (ev.key === 'Enter') { ev.preventDefault(); suggestions.innerHTML = ''; preview(); }

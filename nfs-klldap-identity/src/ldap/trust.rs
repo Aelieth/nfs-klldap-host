@@ -698,4 +698,19 @@ mod tests {
         });
         assert!(probe_server(&format!("ldaps://127.0.0.1:{port}"), false, &[]).is_err());
     }
+
+    #[test]
+    fn a_stored_certificate_is_good_only_between_its_dates() {
+        let at = |year| {
+            let t = rcgen::date_time_ymd(year, 6, 1).unix_timestamp();
+            UnixTime::since_unix_epoch(std::time::Duration::from_secs(t.try_into().unwrap()))
+        };
+        let mut p = params(HOST, true);
+        p.not_before = rcgen::date_time_ymd(2030, 1, 1);
+        p.not_after = rcgen::date_time_ymd(2032, 1, 1);
+        let cert = self_signed(p);
+        assert_eq!(check_dates(&cert, at(2029)), Err(CertificateError::NotValidYet.into()));
+        assert_eq!(check_dates(&cert, at(2031)), Ok(()));
+        assert_eq!(check_dates(&cert, at(2033)), Err(CertificateError::Expired.into()));
+    }
 }

@@ -662,7 +662,7 @@ pub fn attempt_realm_from_config(config_path: &Path) -> Option<String> {
                 let val = rest[eq_pos + 1..]
                     .trim()
                     .trim_matches(|c| c == '"' || c == '\'');
-                if !val.is_empty() && (val.starts_with("ldap://") || val.starts_with("ldaps://")) {
+                if crate::has_ldap_scheme(val) {
                     if let Some(r) = crate::derive_realm_from_uri(val) {
                         if !r.eq_ignore_ascii_case("EXAMPLE.COM")
                             && !r.eq_ignore_ascii_case("EXAMPLE")
@@ -774,6 +774,7 @@ mod tests {
 
     #[test]
     fn compute_startup_step_non_persistent_stays_before_ready() {
+        let _env = TestPersistentEnv::unset();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nfs-klldap.conf");
         fs::write(&path, "ldap_uri = \"ldaps://x.test:6360\"\n").unwrap();
@@ -790,6 +791,7 @@ mod tests {
 
     #[test]
     fn compute_startup_step_missing_ldap_uri_is_step_two() {
+        let _env = TestPersistentEnv::unset();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nfs-klldap.conf");
         fs::write(&path, "[sssd]\nldap_default_bind_dn = \"uid=a,dc=x\"\n").unwrap();
@@ -831,9 +833,16 @@ ldap_default_authtok = "sekret"
 
     impl TestPersistentEnv {
         fn set() -> Self {
+            let unset = Self::unset();
+            std::env::set_var("NFS_KLLDAP_TEST_PERSISTENT", "1");
+            unset
+        }
+
+        /// Keeps the variable away for as long as this lives.
+        fn unset() -> Self {
             static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let lock = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-            std::env::set_var("NFS_KLLDAP_TEST_PERSISTENT", "1");
+            std::env::remove_var("NFS_KLLDAP_TEST_PERSISTENT");
             Self { _lock: lock }
         }
     }

@@ -1503,6 +1503,33 @@ mod directory_watch_tests {
         assert_eq!(ran[0], "sss_cache -E");
         assert!(ran[1].starts_with("dbus-send --system") && ran[1].ends_with("purge_gids"));
     }
+
+    #[test]
+    fn a_cold_start_with_no_users_keeps_the_cached_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = rebulk_paths_in(tmp.path());
+        with_test_rebulk_override(TestRebulkOverride { paths }, || {
+            let dir = Arc::new(FakeDirectory::new("dc=t"));
+            dir.set_revision(Some("44"));
+            dir.put_group("media", 3005, &["alice"]);
+            use_id_resolver_for_test(IdLdapResolver::over_fake(dir));
+            let mut before = IdCache::default();
+            before.insert(Resolved {
+                principal: "alice@EX.COM".into(),
+                name: "alice".into(),
+                uid: 3001,
+                gid: 3000,
+                kind: PrincipalKind::User,
+                source: "bulk".into(),
+                supplemental_gids: vec![3005],
+            });
+            let cache = Mutex::new(before);
+            let _watch = DirectoryWatch::start(&cache, "EX.COM", POLL, TIMED);
+            assert!(cache.lock().unwrap().get("alice@EX.COM").is_some());
+            assert!(!paths.nss.nss_group.exists(), "nothing was written");
+            reset_id_resolver_for_test();
+        });
+    }
 }
 
 // drive GRPS handler + socket response path (not just direct fn)

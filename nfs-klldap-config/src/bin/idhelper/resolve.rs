@@ -475,12 +475,24 @@ fn load_resolver_from_config() -> Option<(IdLdapResolver, String, String)> {
     Some((resolver, cfg.sssd.ldap_default_bind_dn.clone(), cfg.sssd.ldap_default_authtok.clone()))
 }
 
+type ResolverSlot = Mutex<Option<&'static (IdLdapResolver, String, String)>>;
+
 /// Shared resolver for observer and getent paths. Tests reset via reset_id_resolver_for_test.
-static ID_RESOLVER: Mutex<Option<&'static (IdLdapResolver, String, String)>> =
-    Mutex::new(None);
+#[cfg(not(test))]
+static ID_RESOLVER: ResolverSlot = Mutex::new(None);
+
+// One per thread, so that a test never searches another test's directory.
+#[cfg(test)]
+thread_local! {
+    static ID_RESOLVER: &'static ResolverSlot = Box::leak(Box::default());
+}
 
 fn id_resolver_slot() -> std::sync::MutexGuard<'static, Option<&'static (IdLdapResolver, String, String)>> {
-    ID_RESOLVER.lock().unwrap_or_else(|e| e.into_inner())
+    #[cfg(not(test))]
+    let slot = &ID_RESOLVER;
+    #[cfg(test)]
+    let slot = ID_RESOLVER.with(|slot| *slot);
+    slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(crate) fn get_or_init_resolver() -> Option<(&'static IdLdapResolver, &'static str, &'static str)> {
@@ -1167,5 +1179,22 @@ ldap_default_authtok = "sekret"
         assert!(gs.contains(&100));
         let pc = std::fs::read_to_string(paths.nss_passwd).unwrap_or_default();
         assert!(pc.contains("testuser1@EX.COM") || pc.contains("testuser1:x:3001"));
+    }
+
+    #[test]
+    fn a_cached_principal_in_another_spelling_is_resolved_again() {
+        let _lock = crate::common::ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = crate::materialize::NssMaterializePaths::under(tmp.path());
+        let mut cache = IdCache::default();
+        for (asked, from_cache) in [
+            ("host/client-a@ex.com", false),
+            ("host/client-a@ex.com", true),
+            ("host/client-a@EX.COM", false),
+        ] {
+            let r = resolve_principal(asked, "EX.COM", &[], &mut cache, &paths);
+            assert_eq!(r.principal, asked, "getpwnam needs the name as it was asked");
+            assert_eq!(r.source == "cache", from_cache, "{asked}: {}", r.source);
+        }
     }
 }

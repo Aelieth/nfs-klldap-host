@@ -103,7 +103,7 @@ In the setup file a share looks like this:
 ```toml
 [[shares]]
 name           = "users"
-host_path      = "/media/users"      # the folder on the Docker host
+host_path      = "/srv/nfs/users"    # the folder on the Docker host
 container_path = "/export/users"     # the same folder inside the container
 # pseudo_path  = "/users"            # what clients mount; default /<name>
 ```

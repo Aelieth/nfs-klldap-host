@@ -53,7 +53,26 @@ fn supervisor_loop_real_sigusr1_full_recycle_restarts_everything_without_diff() 
         },
     );
 
+    // The restarting page waits for the word "restart". A reload that follows
+    // at once, such as the watcher's own, must not take it away.
+    let marker_text = || fs::read_to_string(&recycle_marker).unwrap_or_default();
+    assert_eq!(marker_text().trim(), "restart");
+    let recycled = |log: &str| log.matches("Services recycled after config apply.").count();
+    let before = recycled(&sup.log());
+    sup.sighup();
+    sup.wait_for(Duration::from_secs(35), "reload did not complete", |log| recycled(log) > before);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(marker_text().trim(), "restart", "the reload replaced the marker");
+    fs::remove_file(&recycle_marker).unwrap();
+    sup.sighup();
+    sup.wait_for(Duration::from_secs(35), "second reload did not complete", |log| {
+        recycled(log) > before + 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(marker_text().trim(), "reload", "a reload alone is no restart");
+
     let combined = sup.stop_and_log();
+    let (combined, _) = combined.split_once("SIGHUP received").unwrap_or((&combined, ""));
     let post_usr1 = combined
         .split_once("SIGUSR1 received — forced full service recycle")
         .map(|(_, tail)| tail)

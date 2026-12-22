@@ -273,8 +273,7 @@ pub(crate) async fn try_schedule_service_recycle(
     kind: super::RecycleKind,
     log_context: &str,
 ) -> bool {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static RECYCLE_GEN: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
 
     let accepted = {
         let mut flag = state.restart_requested.lock().await;
@@ -293,7 +292,8 @@ pub(crate) async fn try_schedule_service_recycle(
     if !accepted {
         return false;
     }
-    let gen = RECYCLE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = std::sync::Arc::clone(&state.restart_generation);
+    let gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
     let label = log_context.to_string();
     let hup_pid = std::env::var("NFS_KLLDAP_SUPERVISOR_PID").unwrap_or_else(|_| "1".to_string());
     let delay_ms = std::env::var("NFS_KLLDAP_RECYCLE_DELAY_MS")
@@ -314,11 +314,11 @@ pub(crate) async fn try_schedule_service_recycle(
         tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
         // Skip firing if a newer escalation (e.g. FullRestart over SharesApply)
         // superseded this task during the debounce delay.
-        if RECYCLE_GEN.load(Ordering::SeqCst) != gen {
+        if generation.load(Ordering::SeqCst) != gen {
             return;
         }
         if !send_recycle_signal(&label, &hup_pid, kind) {
-            if RECYCLE_GEN.load(Ordering::SeqCst) == gen {
+            if generation.load(Ordering::SeqCst) == gen {
                 *restart_flag.lock().await = None;
             }
             return;
@@ -326,12 +326,12 @@ pub(crate) async fn try_schedule_service_recycle(
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(unlatch_timeout_ms);
         while !recycle_marker_is_fresh(&marker, latch_at) && std::time::Instant::now() < deadline {
-            if RECYCLE_GEN.load(Ordering::SeqCst) != gen {
+            if generation.load(Ordering::SeqCst) != gen {
                 return;
             }
             tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
         }
-        if RECYCLE_GEN.load(Ordering::SeqCst) == gen {
+        if generation.load(Ordering::SeqCst) == gen {
             *restart_flag.lock().await = None;
         }
     });
@@ -1167,25 +1167,22 @@ pub(crate) async fn clear_ldap_cache(
     ok.push_str("</div>");
     Html(ok)
 }
+/// True when the marker tells of a full restart in the last ten minutes.
+pub(crate) fn full_restart_finished(marker: &std::path::Path) -> bool {
+    let recent = std::fs::metadata(marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < std::time::Duration::from_secs(10 * 60));
+    recent && std::fs::read_to_string(marker).is_ok_and(|s| s.trim() == "restart")
+}
 /// GET /restart-status — public poller endpoint 200 only when the supervisor
 /// has finished a full restart (not a graceful shares reload) recently.
 pub(crate) async fn restart_status() -> impl IntoResponse {
     let marker = service_recycle_marker_path();
-    let fresh = tokio::task::spawn_blocking(move || {
-        let recent = std::fs::metadata(&marker)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age < std::time::Duration::from_secs(10 * 60));
-        if !recent {
-            return false;
-        }
-        std::fs::read_to_string(&marker)
-            .map(|s| s.trim() == "restart")
-            .unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false);
+    let fresh = tokio::task::spawn_blocking(move || full_restart_finished(&marker))
+        .await
+        .unwrap_or(false);
     if fresh {
         return (axum::http::StatusCode::OK, "recycled");
     }

@@ -70,6 +70,8 @@ RUN set -euxo pipefail && \
     esac && \
     cargo chef cook --release --target "$TARGET" --recipe-path recipe.json
 
+# The cook step leaves its own manifest with version 0.0.1 here.
+COPY --chown=nfs:nfs Cargo.toml Cargo.lock ./
 COPY --chown=nfs:nfs nfs-klldap-identity /build/nfs-klldap-identity
 COPY --chown=nfs:nfs nfs-klldap-config /build/nfs-klldap-config
 COPY --chown=nfs:nfs nfs-klldap-ui /build/nfs-klldap-ui

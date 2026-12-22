@@ -305,6 +305,7 @@ async fn main() {
         keytab_alert,
         apply_progress: Arc::new(Mutex::new(None)),
         restart_requested: Arc::new(Mutex::new(None)),
+        restart_generation: Arc::default(),
         direct_tls: !webui_tls_off,
         webui_bind: addr.clone(),
         webui_ip: primary_local_ip(),

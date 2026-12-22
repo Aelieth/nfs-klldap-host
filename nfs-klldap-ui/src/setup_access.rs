@@ -295,4 +295,16 @@ mod tests {
         assert_eq!(access.exchange(""), None);
         assert!(!tmp.path().join(SIDECAR_FILENAME).exists());
     }
+
+    #[test]
+    fn a_cookie_runs_out_while_the_webui_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (access, token) = open_access(&tmp);
+        let cookie = access.exchange(&token).unwrap();
+        assert!(access.is_valid(&cookie));
+        for expires in access.lock().cookies.values_mut() {
+            *expires = unix_now();
+        }
+        assert!(!access.is_valid(&cookie));
+    }
 }

@@ -366,8 +366,10 @@ fn spawn_fake_admin_ldap() -> String {
                     }
                     0x63 => {
                         let low = text.to_ascii_lowercase();
-                        if low.contains("memberof") {
-                            if low.contains("admin") && !low.contains("alice") {
+                        // The group's DN in the filter. The attribute name alone
+                        // is also in the search for the user.
+                        if low.contains("cn=lldap_admin,ou=groups") {
+                            if !low.contains("alice") {
                                 let e = ber_entry(
                                     id,
                                     "uid=admin,ou=people,dc=test,dc=com",
@@ -433,6 +435,12 @@ async fn post_login_klldap_admin_end_to_end_over_real_ldap() {
         .await
         .expect("service account binds to fake LDAP");
     *state.lldap.write().await = Arc::new(client);
+    // Refused because of the group, not because the account was not found.
+    let client = state.lldap.read().await.clone();
+    assert!(matches!(
+        client.verify_user_is_admin("alice", "alice-secret", "lldap_admin").await,
+        Err(crate::sign_in::SignInError::NotMember(_))
+    ));
     let app = router(state);
 
     // 1) Wrong password for an admin user must be refused with no session cookie.

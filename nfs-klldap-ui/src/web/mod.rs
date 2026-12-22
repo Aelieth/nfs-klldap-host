@@ -85,6 +85,8 @@ pub struct AppState {
     /// Holds the recycle kind in flight to dedupe supervisor signals; a
     /// pending SharesApply can be upgraded to FullRestart (never the reverse).
     pub restart_requested: Arc<Mutex<Option<RecycleKind>>>,
+    /// Rises with each accepted request, so that a superseded one stands down.
+    pub restart_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Returns true when the WebUI terminates TLS internally.
     pub direct_tls: bool,
     /// WebUI bind address:port as launched (NFS_KLLDAP_WEBUI_BIND).

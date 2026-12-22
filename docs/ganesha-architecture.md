@@ -19,7 +19,7 @@ Single TOML (`nfs-klldap.conf`) is source of truth. `nfs-klldap-config` validate
 
 ```yaml
 volumes:
-  - /media/:/export:rw
+  - /srv/nfs:/export:rw
   - ./config:/config:rw
   - ./secrets/krb5.keytab:/etc/krb5.keytab:ro
   - ./ganesha-recovery:/var/lib/nfs/ganesha:rw  # NFSv4 recovery across recreate

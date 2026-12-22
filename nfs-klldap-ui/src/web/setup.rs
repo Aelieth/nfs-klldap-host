@@ -407,14 +407,14 @@ fn submit(state: &AppState, form: &SetupForm) -> Result<bool, Refused> {
 }
 
 /// Everything the form asks for, checked and ready to be written.
-struct Ready {
-    setup_file: String,
-    keytab: Option<CheckedKeytab>,
+pub(super) struct Ready {
+    pub setup_file: String,
+    pub keytab: Option<CheckedKeytab>,
 }
 
 /// The setup file last: it makes the supervisor start the services, which read
 /// the keytab. When it cannot be written, setup simply stays open.
-fn save(
+pub(super) fn save(
     state: &AppState,
     form: &SetupForm,
     ready: &Ready,
@@ -661,7 +661,7 @@ fn checks_certificate(cfg: &NfsKlldapConfig) -> bool {
         s.tls_ca_file().as_deref(),
         s.ldap_id_use_start_tls,
     );
-    !unchecked && (start_tls || cfg.ldap_uri.starts_with("ldaps://"))
+    !unchecked && (start_tls || cfg.ldap_uri.trim().to_ascii_lowercase().starts_with("ldaps://"))
 }
 
 fn normalize_ldap_uri_for_compare(uri: &str) -> String {
@@ -1083,5 +1083,24 @@ mod tests {
             normalize_ldap_uri_for_compare("ldaps://klldap.test"),
             normalize_ldap_uri_for_compare("ldaps://klldap.test:6360")
         );
+    }
+
+    #[test]
+    fn a_password_is_sent_only_where_the_certificate_is_checked() {
+        let cfg = |uri: &str, reqcert: Option<&str>, start_tls| NfsKlldapConfig {
+            ldap_uri: uri.into(),
+            sssd: nfs_klldap_config::SssdSection {
+                ldap_tls_reqcert: reqcert.map(str::to_string),
+                ldap_id_use_start_tls: start_tls,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for uri in ["ldaps://klldap.test:6360", "LDAPS://klldap.test:6360", "Ldaps://klldap.test"] {
+            assert!(checks_certificate(&cfg(uri, Some("demand"), None)), "{uri}");
+            assert!(!checks_certificate(&cfg(uri, Some("never"), None)), "{uri}, check off");
+        }
+        assert!(!checks_certificate(&cfg("ldap://klldap.test:3890", None, None)));
+        assert!(checks_certificate(&cfg("ldap://klldap.test:3890", None, Some(true))));
     }
 }

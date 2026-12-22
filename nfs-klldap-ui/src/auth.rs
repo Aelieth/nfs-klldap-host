@@ -640,4 +640,22 @@ mod tests {
             "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
         );
     }
+
+    #[test]
+    fn the_admin_check_comes_due_again_after_its_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = AuthManager::new(tmp.path().join("nfs-klldap.conf"), None, None);
+        let token = mgr.create_privileged_session("someadmin");
+        let set = |at| {
+            let mut map = mgr.sessions.write().unwrap();
+            map.get_mut(&token_hash(&token)).unwrap().recheck_at = at;
+        };
+        assert_eq!(mgr.membership_due(&token), None, "checked at sign-in");
+        set(Some(Instant::now()));
+        assert_eq!(mgr.membership_due(&token).as_deref(), Some("someadmin"));
+        mgr.membership_checked(&token, true);
+        assert_eq!(mgr.membership_due(&token), None);
+        set(None);
+        assert_eq!(mgr.membership_due(&token).as_deref(), Some("someadmin"), "after a restart");
+    }
 }

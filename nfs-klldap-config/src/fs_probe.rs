@@ -885,4 +885,22 @@ mod tests {
         assert!(eff.manage_gids);
         assert!(!eff.auto_applied);
     }
+
+    #[test]
+    fn the_write_probe_never_follows_a_link_that_is_already_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "mine").unwrap();
+        let share = tmp.path().join("share");
+        std::fs::create_dir(&share).unwrap();
+        // More names than all tests in this process can use up.
+        let taken = 2000;
+        for seq in 0..taken {
+            let name = format!(".nfs-klldap-aclprobe-{}-{seq}", std::process::id());
+            std::os::unix::fs::symlink(&victim, share.join(name)).unwrap();
+        }
+        assert_eq!(serve_path_posix_acl_write_probe(&share), None);
+        assert_eq!(std::fs::read_dir(&share).unwrap().count(), taken, "no link was removed");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine");
+    }
 }

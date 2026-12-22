@@ -49,6 +49,7 @@ fn test_app_state(cp: &std::path::Path, mountinfo: Option<PathBuf>) -> AppState 
         keytab_alert: Arc::new(StdMutex::new(None)),
         apply_progress: Arc::new(Mutex::new(None)),
         restart_requested: Arc::new(Mutex::new(None)),
+        restart_generation: Arc::default(),
         direct_tls: true,
         webui_bind: "0.0.0.0:9630".into(),
         webui_ip: Some(std::net::IpAddr::from([192, 0, 2, 7])),
@@ -380,6 +381,32 @@ async fn recycle_latch_releases_after_marker_and_reschedules() {
     std::env::remove_var("NFS_KLLDAP_SUPERVISOR_PID");
     std::env::remove_var("NFS_KLLDAP_RECYCLE_DELAY_MS");
     std::env::remove_var("NFS_KLLDAP_RECYCLE_MARKER");
+}
+
+// The signature tells the file watcher that the WebUI reloads by itself. When
+// that reload is refused, the watcher must still send its own.
+#[tokio::test]
+async fn a_save_whose_reload_was_refused_leaves_no_signature() {
+    use std::os::unix::fs::MetadataExt;
+    std::env::set_var("NFS_KLLDAP_SUPERVISOR_PID", "0");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (state, _mi) = acl_watch_state(&tmp, "", true);
+    let run = tempfile::tempdir().unwrap();
+    let signature = run.path().join("sig");
+    std::env::set_var("NFS_KLLDAP_WEBUI_SIGHUP_SIG", &signature);
+    *state.restart_requested.lock().await = Some(super::RecycleKind::FullRestart);
+    let conf = state.config_path.clone();
+    let token = state.auth.create_privileged_session("webadmin");
+    let form = format!(
+        "share_orig_name_0=s1&share_name_0=s1&share_host_0=%2Fs1&share_container_path_0={}&share_rw_0=true",
+        urlencoding::encode(&tmp.path().join("serve").display().to_string())
+    );
+    let (_, page) = post_settings_form(&router(state), "/settings/save-shares", &token, form).await;
+    std::env::remove_var("NFS_KLLDAP_WEBUI_SIGHUP_SIG");
+    assert!(page.contains("Shares saved"), "{page}");
+    let ino = std::fs::metadata(&conf).unwrap().ino();
+    let text = std::fs::read_to_string(&signature).unwrap_or_default();
+    assert!(!text.starts_with(&format!("{ino}:")), "{text}");
 }
 
 // A "Restart and apply" arriving while a graceful shares apply is in flight
@@ -4036,4 +4063,78 @@ pseudo_path = "/custom-photos"
     let cfg = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
     assert_eq!(cfg.shares[0].name, "pics");
     assert_eq!(cfg.shares[0].pseudo_path.as_deref(), Some("/pics"));
+}
+
+/// The successful controls of one form on a rendered page, as a browser sends
+/// them. Only what the shares form uses.
+fn controls(html: &str, form_id: &str) -> Vec<(String, String)> {
+    fn attr(tag: &str, name: &str) -> Option<String> {
+        let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        let text = &tag[at..at + tag[at..].find('"')?];
+        Some(text.replace("&#34;", "\"").replace("&#39;", "'").replace("&#38;", "&"))
+    }
+    let has = |tag: &str, word: &str| tag.split_whitespace().any(|w| w.trim_end_matches('/') == word);
+    let start = html.find(&format!("id=\"{form_id}\"")).expect("the form is on the page");
+    let form = &html[start..start + html[start..].find("</form>").unwrap()];
+    let mut out = Vec::new();
+    for (at, _) in form.match_indices('<') {
+        let tag = &form[at..at + form[at..].find('>').unwrap()];
+        let Some(name) = attr(tag, "name").filter(|_| !has(tag, "disabled")) else { continue };
+        if tag.starts_with("<input") {
+            let kind = attr(tag, "type").unwrap_or_default();
+            if kind != "checkbox" {
+                out.push((name, attr(tag, "value").unwrap_or_default()));
+            } else if has(tag, "checked") {
+                out.push((name, "on".into()));
+            }
+        } else if tag.starts_with("<select") {
+            let options: Vec<&str> = form[at..at + form[at..].find("</select>").unwrap()]
+                .split("<option")
+                .skip(1)
+                .map(|o| &o[..o.find('>').unwrap()])
+                .collect();
+            let picked = options.iter().find(|o| has(o, "selected")).or(options.first());
+            out.push((name, picked.and_then(|o| attr(o, "value")).unwrap_or_default()));
+        }
+    }
+    out
+}
+
+// The page as a browser sends it back: nothing about a share may change that
+// the admin did not touch, also when the card above it goes away.
+#[tokio::test]
+async fn an_untouched_share_keeps_every_option_when_the_one_above_is_deleted() {
+    std::env::set_var("NFS_KLLDAP_SUPERVISOR_PID", "0");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (state, _mi) = acl_watch_state(&tmp, "", true);
+    let conf = state.config_path.clone();
+    let root = tmp.path().display();
+    let kept = format!(
+        "[[shares]]\nname = \"full\"\nhost_path = \"/h/full\"\ncontainer_path = \"{root}/b\"\n\
+         pseudo_path = \"/other\"\nsecurity = \"krb5i\"\nrw = false\nsquash = \"root_id_squash\"\n\
+         cache_profile = \"Write - Heavy\"\nenable_acl = false\nmanage_gids = false\n\
+         read_access_policy = \"post\"\nmanage_gids_expiration = 77\nattr_expiration_secs = 0\n\
+         navahi_insecure = true\nsource_path = \"{root}/raw\"\ncollab_group = \"gb\"\n"
+    );
+    let head = std::fs::read_to_string(&conf).unwrap();
+    std::fs::write(&conf, format!("{head}\n{kept}")).unwrap();
+    state.reload_config_and_fs().unwrap();
+    let shares = || format!("{:#?}", nfs_klldap_config::NfsKlldapConfig::load(&conf).unwrap().shares.pop().unwrap());
+    let before = shares();
+    let token = state.auth.create_privileged_session("webadmin");
+    let app = router(state);
+
+    for delete_first in [false, true] {
+        let mut fields = controls(&get_html(&app, &token, "/settings").await, "shares-form");
+        if delete_first {
+            fields.retain(|(name, _)| !(name.starts_with("share_") && name.ends_with("_0")));
+        }
+        let body: Vec<String> =
+            fields.iter().map(|(k, v)| format!("{k}={}", urlencoding::encode(v))).collect();
+        let (_, page) =
+            post_settings_form(&app, "/settings/save-shares", &token, body.join("&")).await;
+        assert!(page.contains("Shares saved"), "{page}");
+        assert_eq!(shares(), before, "first share deleted: {delete_first}");
+    }
+    assert_eq!(nfs_klldap_config::NfsKlldapConfig::load(&conf).unwrap().shares.len(), 1);
 }

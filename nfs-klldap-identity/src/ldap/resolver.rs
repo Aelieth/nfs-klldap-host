@@ -2580,4 +2580,17 @@ mod tests {
         assert!(!gs.is_empty());
         assert!(gs.contains(&2002));
     }
+
+    #[test]
+    fn an_answer_without_users_never_empties_the_held_set() {
+        let (dir, r) = fake_with_alice();
+        r.reload_identities("dn", "pw").expect("first load");
+        r.hold_revision(Some("41".into()));
+        dir.remove("uid=alice,ou=people,dc=t");
+        // Not even when KLLDAP says that something changed.
+        dir.set_revision(Some("42"));
+        assert_eq!(r.read_directory_revision("dn", "pw"), Ok(Some("42".into())));
+        assert!(r.reload_identities("dn", "pw").is_err());
+        assert!(r.snapshot().users.contains_key("alice"));
+    }
 }

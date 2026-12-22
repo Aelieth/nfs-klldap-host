@@ -58,7 +58,7 @@ With KLLDAP 0.8.6 or later, the server tells KLLDAP its name and shares. KLLDAP'
 
 ## WebUI (port 9630)
 
-HTTPS by default. Sign in as `localhost`, or as a KLLDAP user in the admin group (`lldap_admin` unless you change `webui_admin_group`). The user and the group need POSIX numbers.
+HTTPS by default. Sign in as `localhost`, or as a KLLDAP user in the admin group (`lldap_admin` unless you change `webui_admin_group`).
 
 | Page | What it does |
 |------|--------------|

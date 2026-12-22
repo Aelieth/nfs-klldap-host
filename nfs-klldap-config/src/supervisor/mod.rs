@@ -74,6 +74,13 @@ struct Supervisor {
     /// changes live exports before "Restart and apply").
     running_standalone: bool,
     running_navahi: bool,
+    /// Set when a SIGHUP reload's post_generate_hook fails after generate
+    /// already wrote new exports on disk (#16); forces export reload on retry.
+    hook_retry_needed: bool,
+    /// True when the service should be running so failed cold spawns can still
+    /// be recovered by check_and_respawn_services.
+    sssd_managed: bool,
+    idhelper_managed: bool,
     /// Last [[shares]] fingerprint for WebUI-only recycle detection.
     last_shares_fingerprint: u64,
     /// Steady-state respawn rate limiter (WI-18, Idle-tick liveness).
@@ -130,6 +137,9 @@ pub fn run_supervisor(config_path: &Path) -> Result<(), String> {
         avahi_managed: false,
         running_standalone: false,
         running_navahi: false,
+        hook_retry_needed: false,
+        sssd_managed: false,
+        idhelper_managed: false,
         last_shares_fingerprint: 0,
         respawn: respawn::RespawnBudget::default(),
         failed_start: None,
@@ -552,20 +562,25 @@ while :; do :; done
             "Generating derived configuration from {}",
             self.env.nfs_config.display()
         ));
-        let status = Command::new(&self.env.config_bin)
+        let mut gen_cmd = Command::new(&self.env.config_bin);
+        gen_cmd
             .args(["generate", "--config"])
-            .arg(&self.env.nfs_config)
-            .status()
-            .map_err(|e| format!("generate failed: {e}"))?;
+            .arg(&self.env.nfs_config);
+        let status = nfs_klldap_config::proc_run::status_with_timeout(
+            &mut gen_cmd,
+            Duration::from_secs(120),
+        )
+        .map_err(|e| format!("generate failed: {e}"))?;
         if !status.success() {
             return Err("Initial config generation failed".into());
         }
-        self.run_post_generate_hooks()?;
+        let loaded_cfg = NfsKlldapConfig::load(&self.env.nfs_config).ok();
+        self.run_post_generate_hooks_with_cfg(loaded_cfg.as_ref())?;
         self.fix_derived_permissions();
-        if let Ok(cfg) = NfsKlldapConfig::load(&self.env.nfs_config) {
+        if let Some(ref cfg) = loaded_cfg {
             self.running_standalone = cfg.standalone;
             self.running_navahi = cfg.navahi_discovery;
-            self.last_shares_fingerprint = fingerprint_shares(&cfg);
+            self.last_shares_fingerprint = fingerprint_shares(cfg);
         } else {
             self.last_shares_fingerprint = 0;
         }
@@ -845,7 +860,14 @@ while :; do :; done
             self.log_error("Config generator failed during reload");
             return Err("config generate failed".into());
         }
-        self.run_post_generate_hooks()?;
+        let loaded = NfsKlldapConfig::load(&self.env.nfs_config).ok();
+        if let Err(e) = self.run_post_generate_hooks_with_cfg(loaded.as_ref()) {
+            // Exports were already written on disk; remember to retry exports
+            // apply once the hook succeeds (#16).
+            self.hook_retry_needed = true;
+            return Err(e);
+        }
+        let retry_exports = std::mem::take(&mut self.hook_retry_needed);
         self.fix_derived_permissions();
         self.env.host_nfs_mode = resolve_host_nfs_mode(&self.env.nfs_config);
         let exports_fp_after = fingerprint_exports_dir(&self.env.exports_dir);
@@ -854,10 +876,9 @@ while :; do :; done
             &self.env.krb5_conf,
             &self.env.idmap_conf,
         );
-        let exports_changed = exports_fp_before != exports_fp_after;
+        let exports_changed = retry_exports || exports_fp_before != exports_fp_after;
         let identity_changed = identity_fp_before != identity_fp_after;
         let avahi_changed = avahi_fp_before != fingerprint_avahi_dir(&self.env.avahi_services_dir);
-        let loaded = NfsKlldapConfig::load(&self.env.nfs_config).ok();
         if !preserve_running_mode {
             if let Some(ref cfg) = loaded {
                 self.running_standalone = cfg.standalone;
@@ -951,16 +972,31 @@ while :; do :; done
         if self.env.ganesha_conf.is_file() {
             chmod_file(&self.env.ganesha_conf, 0o644);
         }
-        let _ = Command::new("chmod")
-            .args(["-R", "a+rX"])
-            .arg(&self.env.exports_dir)
-            .status();
+        let mut chmod_cmd = Command::new("chmod");
+        chmod_cmd.args(["-R", "a+rX"]).arg(&self.env.exports_dir);
+        let _ = nfs_klldap_config::proc_run::status_with_timeout(
+            &mut chmod_cmd,
+            Duration::from_secs(30),
+        );
     }
 
     fn run_post_generate_hooks(&self) -> Result<(), String> {
         let cfg = NfsKlldapConfig::load(&self.env.nfs_config)
             .map_err(|e| format!("post_generate_hook: config load failed: {e}"))?;
-        run_post_generate_hooks(&cfg).map_err(|e| match e {
+        self.run_post_generate_hooks_with_cfg(Some(&cfg))
+    }
+
+    fn run_post_generate_hooks_with_cfg(&self, cfg: Option<&NfsKlldapConfig>) -> Result<(), String> {
+        let loaded;
+        let cfg = match cfg {
+            Some(c) => c,
+            None => {
+                loaded = NfsKlldapConfig::load(&self.env.nfs_config)
+                    .map_err(|e| format!("post_generate_hook: config load failed: {e}"))?;
+                &loaded
+            }
+        };
+        run_post_generate_hooks(cfg).map_err(|e| match e {
             ConfigError::Validation(msg) => msg,
             other => other.to_string(),
         })
@@ -1012,8 +1048,15 @@ while :; do :; done
             // full bring-up to have happened.
             "webui" => dead(self.pids.webui),
             "watcher" => self.services_started && dead(self.pids.watcher),
-            "sssd" => self.services_started && dead(self.pids.sssd),
-            "idhelper" => self.services_started && dead(self.pids.idhelper),
+            "sssd" => {
+                self.services_started
+                    && (dead(self.pids.sssd) || (self.sssd_managed && self.pids.sssd.is_none()))
+            }
+            "idhelper" => {
+                self.services_started
+                    && (dead(self.pids.idhelper)
+                        || (self.idhelper_managed && self.pids.idhelper.is_none()))
+            }
             "dbus" => self.services_started && dead(self.pids.dbus),
             "ganesha" => {
                 self.ganesha_managed
@@ -1061,20 +1104,39 @@ while :; do :; done
     }
 
     /// Copytruncate the three runtime logs at the size cap (0 = disabled).
+    /// Offloaded onto a short-lived thread so copying up to 64 MiB never
+    /// blocks PID 1 signal handling or child reaping.
     fn rotate_runtime_logs(&mut self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ROTATING: AtomicBool = AtomicBool::new(false);
         let cap = self.env.log_rotate_max_bytes;
+        if cap == 0 || ROTATING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let json = self.env.log_format_json;
         let webui_log = std::env::var("NFS_KLLDAP_WEBUI_LOG")
             .unwrap_or_else(|_| "/var/log/webui.log".to_string());
-        for log in ["/var/log/ganesha.log", "/var/log/idhelper.log", webui_log.as_str()] {
-            match logrotate::rotate_if_oversized(Path::new(log), cap) {
-                Ok(true) => self.log_info(&format!(
-                    "rotated {log} at the {}MB cap (one .1 generation kept)",
-                    cap / (1024 * 1024)
-                )),
-                Ok(false) => {}
-                Err(e) => self.log_warn(&format!("log rotation failed for {log}: {e}")),
+        thread::spawn(move || {
+            for log in [
+                "/var/log/ganesha.log".to_string(),
+                "/var/log/idhelper.log".to_string(),
+                webui_log,
+            ] {
+                match logrotate::rotate_if_oversized(Path::new(&log), cap) {
+                    Ok(true) => log_line(
+                        "INFO",
+                        &format!(
+                            "rotated {log} at the {}MB cap (one .1 generation kept)",
+                            cap / (1024 * 1024)
+                        ),
+                        json,
+                    ),
+                    Ok(false) => {}
+                    Err(e) => log_line("WARN", &format!("log rotation failed for {log}: {e}"), json),
+                }
             }
-        }
+            ROTATING.store(false, Ordering::Release);
+        });
     }
 
     /// Drop a dead tracked launcher/daemon pid (never pgrep on refresh).
@@ -1300,24 +1362,36 @@ while :; do :; done
 
     /// True when this host runs without a directory: users and groups are
     /// plain numbers, and SSSD and the id helper have nothing to do.
+    /// Once services have started, returns the running (restart-gated) mode
+    /// so an unapplied edit to `standalone` in nfs-klldap.conf cannot drift
+    /// live services before 'Restart and apply' (#29).
     fn standalone(&self) -> bool {
-        NfsKlldapConfig::load(&self.env.nfs_config).is_ok_and(|cfg| cfg.standalone)
+        if self.services_started {
+            self.running_standalone
+        } else {
+            NfsKlldapConfig::load(&self.env.nfs_config).is_ok_and(|cfg| cfg.standalone)
+        }
     }
 
-    /// Brings SSSD and the id helper in line with the setup file, or stops
-    /// them when it names no directory.
+    /// Brings SSSD and the id helper in line with the running mode, or stops
+    /// them (and cleans up lingering children + idhelper.sock) in standalone.
     fn restart_identity_services(&mut self, sssd: bool, idhelper: bool) {
         if self.standalone() {
             if sssd {
+                self.sssd_managed = false;
                 self.log_info("No directory in use — users and groups are plain numbers");
                 if let Some(pid) = self.pids.sssd.take() {
                     signal_process_term(pid);
                 }
+                pkill_process("-TERM", "sssd");
             }
             if idhelper {
+                self.idhelper_managed = false;
                 if let Some(pid) = self.pids.idhelper.take() {
                     signal_process_term(pid);
                 }
+                pkill_binary("-TERM", &self.env.idhelper_bin);
+                let _ = fs::remove_file(idhelper_socket_path());
             }
             return;
         }
@@ -1372,6 +1446,9 @@ while :; do :; done
             30
         };
         for _ in 0..attempts {
+            if shutdown_requested() {
+                return false;
+            }
             if Path::new(&sock).exists() {
                 return true;
             }
@@ -1384,22 +1461,25 @@ while :; do :; done
     }
 
     fn navahi_enabled(&self) -> bool {
-        NfsKlldapConfig::load(&self.env.nfs_config)
-            .map(|cfg| cfg.navahi_discovery)
-            .unwrap_or(false)
+        if self.services_started {
+            self.running_navahi
+        } else {
+            NfsKlldapConfig::load(&self.env.nfs_config)
+                .map(|cfg| cfg.navahi_discovery)
+                .unwrap_or(false)
+        }
     }
 
-    fn krb5_shares_enabled(&self) -> bool {
-        NfsKlldapConfig::load(&self.env.nfs_config)
-            .map(|cfg| {
-                cfg.shares.iter().any(|s| {
-                    s.security
-                        .as_deref()
-                        .unwrap_or(cfg.effective_default_security())
-                        .starts_with("krb5")
-                })
+    fn krb5_shares_enabled(cfg: Option<&NfsKlldapConfig>) -> bool {
+        cfg.map(|cfg| {
+            cfg.shares.iter().any(|s| {
+                s.security
+                    .as_deref()
+                    .unwrap_or(cfg.effective_default_security())
+                    .starts_with("krb5")
             })
-            .unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
     /// Gives known principals a chance to resolve before Ganesha asks for them,
@@ -1420,7 +1500,7 @@ while :; do :; done
             return;
         }
         let cfg = NfsKlldapConfig::load(&self.env.nfs_config).ok();
-        if self.krb5_shares_enabled() {
+        if Self::krb5_shares_enabled(cfg.as_ref()) {
             if let Some(ref c) = cfg {
                 if !ldap_bind_configured(c) {
                     self.log_warn(
@@ -1449,6 +1529,9 @@ while :; do :; done
         ));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
+            if shutdown_requested() {
+                return;
+            }
             for p in &principals {
                 let _ = probe_socket_grps(p, &sock);
                 let _ = probe_socket_grouplist(p, &sock);
@@ -1474,6 +1557,9 @@ while :; do :; done
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], NFS_PORT));
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while std::time::Instant::now() < deadline {
+            if shutdown_requested() {
+                return false;
+            }
             self.refresh_tracked_ganesha_pid();
             if self.pids.ganesha.is_some_and(process_is_live)
                 && std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok()
@@ -1556,6 +1642,9 @@ while :; do :; done
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while std::time::Instant::now() < deadline {
+            if shutdown_requested() {
+                return false;
+            }
             let report = check_ganesha_readiness(
                 self.pids.ganesha,
                 &envp,
@@ -1563,69 +1652,32 @@ while :; do :; done
                 &glog,
                 &sock,
             );
-            if let Some(root_g) = probe_id_g_under_env("root", &envp) {
-                self.log_info(&format!(
-                    "readiness root id -G (under daemon env): {}",
-                    root_g
-                        .iter()
-                        .map(|g| g.to_string())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ));
-            }
-            if let Some(sample) = sample.as_deref() {
-                if let Some(sample_g) = probe_id_g_under_env(sample, &envp) {
-                    self.log_info(&format!(
-                        "readiness {} id -G (under daemon env): {}",
-                        sample,
-                        sample_g
-                            .iter()
-                            .map(|g| g.to_string())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ));
-                }
-            }
-            if let Some(sample_short) = sample_short.as_deref() {
-                if let Some(short_g) = probe_id_g_under_env(sample_short, &envp) {
-                    self.log_info(&format!(
-                        "readiness short pw_name {} id -G (under daemon env): {}",
-                        sample_short,
-                        short_g
-                            .iter()
-                            .map(|g| g.to_string())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ));
-                }
-            }
-            if let Some(pid) = self.pids.ganesha {
-                if let Some(root_seen) = probe_ganesha_process_groups(pid, "root") {
-                    self.log_info(&format!(
-                        "readiness ganesha-seen root id -G (proc/{pid}/environ): {}",
-                        root_seen.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
-                    ));
-                }
-                if let Some(sample) = sample.as_deref() {
-                    if let Some(sample_seen) = probe_ganesha_process_groups(pid, sample) {
-                        self.log_info(&format!(
-                            "readiness ganesha-seen {} id -G (proc/{pid}/environ): {}",
-                            sample,
-                            sample_seen.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
-                        ));
-                    }
-                }
-                if let Some(sample_short) = sample_short.as_deref() {
-                    if let Some(short_seen) = probe_ganesha_process_groups(pid, sample_short) {
-                        self.log_info(&format!(
-                            "readiness ganesha-seen short pw_name {} id -G (proc/{pid}/environ): {}",
-                            sample_short,
-                            short_seen.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
-                        ));
-                    }
-                }
-            }
             if report.is_ready() {
+                // Log detailed id -G diagnostics once on readiness rather than
+                // spawning 6 extra subprocesses on every 350ms poll tick.
+                if let Some(root_g) = probe_id_g_under_env("root", &envp) {
+                    self.log_info(&format!(
+                        "readiness root id -G (under daemon env): {}",
+                        root_g.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
+                    ));
+                }
+                if let Some(sample_p) = sample.as_deref() {
+                    if let Some(sample_g) = probe_id_g_under_env(sample_p, &envp) {
+                        self.log_info(&format!(
+                            "readiness {} id -G (under daemon env): {}",
+                            sample_p,
+                            sample_g.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
+                        ));
+                    }
+                }
+                if let Some(pid) = self.pids.ganesha {
+                    if let Some(root_seen) = probe_ganesha_process_groups(pid, "root") {
+                        self.log_info(&format!(
+                            "readiness ganesha-seen root id -G (proc/{pid}/environ): {}",
+                            root_seen.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
+                        ));
+                    }
+                }
                 match (sample.as_deref(), sample_short.as_deref()) {
                     (Some(sample), Some(sample_short)) => self.log_info(&format!(
                         "Ganesha readiness confirmed: root+short({sample_short}) getgrouplist+grps+gl ok, sample({sample}) getgrouplist+grps+gl ok",
@@ -1712,6 +1764,7 @@ while :; do :; done
     }
 
     fn restart_sssd_and_wait(&mut self) {
+        self.sssd_managed = true;
         if let Some(pid) = self.pids.sssd {
             signal_process_term(pid);
         }
@@ -1723,8 +1776,12 @@ while :; do :; done
         if let Ok(level) = std::env::var("SSSD_DEBUG_LEVEL") {
             cmd.args(["-d", &level]);
         }
-        if let Ok(child) = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-            self.pids.sssd = Some(child.id());
+        match cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(child) => self.pids.sssd = Some(child.id()),
+            Err(e) => {
+                self.pids.sssd = None;
+                self.log_warn(&format!("SSSD spawn failed: {e}"));
+            }
         }
         self.log_info("Waiting for SSSD NSS responder...");
         let pipe = nss_pipe_path();
@@ -1735,6 +1792,9 @@ while :; do :; done
             60
         };
         for _ in 0..attempts {
+            if shutdown_requested() {
+                return;
+            }
             if pipe.exists() {
                 self.log_info("SSSD ready");
                 return;
@@ -1777,6 +1837,7 @@ while :; do :; done
     }
 
     fn restart_idhelper_and_wait_bulk(&mut self) {
+        self.idhelper_managed = true;
         self.refresh_idhelper_preresolve();
         if let Some(pid) = self.pids.idhelper {
             signal_process_term(pid);
@@ -1806,8 +1867,12 @@ while :; do :; done
                 cmd.stdout(Stdio::null()).stderr(Stdio::null());
             }
         }
-        if let Ok(child) = cmd.spawn() {
-            self.pids.idhelper = Some(child.id());
+        match cmd.spawn() {
+            Ok(child) => self.pids.idhelper = Some(child.id()),
+            Err(e) => {
+                self.pids.idhelper = None;
+                self.log_warn(&format!("idhelper spawn failed: {e}"));
+            }
         }
         // Wait on the configured NSS path (tests set NSS_PASSWD under tmp/), not
         // a hard-coded /var/lib/nfs-klldap path that may be unwritable or unused.
@@ -1818,6 +1883,9 @@ while :; do :; done
             60
         };
         for _ in 0..attempts {
+            if shutdown_requested() {
+                return;
+            }
             // Marker-free: wait only for consistent full snapshot root entry (idempotent always-run seed)
             if let Ok(content) = fs::read_to_string(&nss) {
                 if content.lines().any(|l| {
@@ -1842,9 +1910,12 @@ while :; do :; done
             && !pgrep_running("rpcbind")
         {
             self.log_info("Starting rpcbind...");
-            let _ = Command::new("rpcbind").arg("-w").status();
+            let mut rb = Command::new("rpcbind");
+            rb.arg("-w");
+            let _ = nfs_klldap_config::proc_run::status_with_timeout(&mut rb, Duration::from_secs(5));
             if !pgrep_running("rpcbind") {
-                let _ = Command::new("rpcbind").status();
+                let mut rb2 = Command::new("rpcbind");
+                let _ = nfs_klldap_config::proc_run::status_with_timeout(&mut rb2, Duration::from_secs(5));
             }
         }
         let _ = fs::create_dir_all("/run/dbus");
@@ -1862,21 +1933,25 @@ while :; do :; done
             }
         }
         for _ in 0..50 {
-            if Path::new("/run/dbus/system_bus_socket").exists()
-                && Command::new("dbus-send")
-                    .args([
-                        "--system",
-                        "--print-reply",
-                        "--dest=org.freedesktop.DBus",
-                        "/org/freedesktop/DBus",
-                        "org.freedesktop.DBus.ListNames",
-                    ])
-                    .output()
+            if shutdown_requested() {
+                return;
+            }
+            if Path::new("/run/dbus/system_bus_socket").exists() {
+                let mut dbus_cmd = Command::new("dbus-send");
+                dbus_cmd.args([
+                    "--system",
+                    "--print-reply",
+                    "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus.ListNames",
+                ]);
+                if nfs_klldap_config::proc_run::run_with_timeout(&mut dbus_cmd, Duration::from_secs(5))
                     .map(|o| o.status.success())
                     .unwrap_or(false)
-            {
-                self.log_info("D-Bus system bus is ready");
-                return;
+                {
+                    self.log_info("D-Bus system bus is ready");
+                    return;
+                }
             }
             thread::sleep(Duration::from_millis(200));
         }

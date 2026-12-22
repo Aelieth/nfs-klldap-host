@@ -1,9 +1,23 @@
 //! Post-generate hook runs after successful generate.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use crate::{ConfigError, NfsKlldapConfig};
+
+/// Default per-share ceiling for post_generate_hook so a hung hook cannot park
+/// PID 1 forever (#28). Override via `NFS_KLLDAP_POST_GENERATE_HOOK_TIMEOUT_SECS`.
+const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 120;
+
+fn hook_timeout() -> Duration {
+    let secs = std::env::var("NFS_KLLDAP_POST_GENERATE_HOOK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_HOOK_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
 
 /// Returns the hook path from [ganesha] post_generate_hook or env override.
 pub fn effective_post_generate_hook(cfg: &NfsKlldapConfig) -> Option<String> {
@@ -78,8 +92,8 @@ fn run_hook_for_share(
         share.name
     );
 
-    let child = Command::new(hook_path)
-        .env("SHARE_NAME", &share.name)
+    let mut cmd = Command::new(hook_path);
+    cmd.env("SHARE_NAME", &share.name)
         .env("HOST_PATH", share.host_path.display().to_string())
         // SOURCE_PATH = where the real data lives inside the container (staging source).
         .env("SOURCE_PATH", &source_path)
@@ -88,18 +102,17 @@ fn run_hook_for_share(
         // Back-compat: CONTAINER_PATH historically meant the serve path.
         .env("CONTAINER_PATH", &serve_path)
         .env("PSEUDO_PATH", &pseudo)
-        .env("EXPORT_PATH", &pseudo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| ConfigError::Validation(format!("post_generate_hook spawn failed: {e}")))?;
+        .env("EXPORT_PATH", &pseudo);
 
-    // wait_with_output drains stdout and stderr concurrently. Reading one to
-    // end then the other can deadlock if the hook fills the second pipe's
-    // ~64KB buffer while the parent is still blocked on the first.
-    let output = child
-        .wait_with_output()
-        .map_err(|e| ConfigError::Validation(format!("post_generate_hook wait failed: {e}")))?;
+    // Run with wall-clock ceiling + process-group kill (#28) and concurrent
+    // stdout/stderr draining so a hung or chatty hook never parks PID 1.
+    let output = crate::proc_run::run_with_timeout(&mut cmd, hook_timeout()).map_err(|e| {
+        ConfigError::Validation(format!(
+            "post_generate_hook {} failed for share '{}': {e}",
+            hook_path.display(),
+            share.name
+        ))
+    })?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let status = output.status;
@@ -225,5 +238,25 @@ mod tests {
         cfg.ganesha.post_generate_hook = Some(hook.display().to_string());
         let err = run_post_generate_hooks(&cfg).expect_err("must reject non-executable hook");
         assert!(err.to_string().contains("not executable"), "{err}");
+    }
+
+    #[test]
+    fn hung_hook_is_killed_at_timeout() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        std::env::remove_var("NFS_KLLDAP_POST_GENERATE_HOOK");
+        std::env::set_var("NFS_KLLDAP_POST_GENERATE_HOOK_TIMEOUT_SECS", "1");
+        let tmp = tempfile::tempdir().unwrap();
+        let hook = tmp.path().join("hang.sh");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut cfg = cfg_with_share(None);
+        cfg.ganesha.post_generate_hook = Some(hook.display().to_string());
+        let err = run_post_generate_hooks(&cfg).expect_err("hung hook must time out");
+        std::env::remove_var("NFS_KLLDAP_POST_GENERATE_HOOK_TIMEOUT_SECS");
+        assert!(err.to_string().contains("ceiling"), "{err}");
     }
 }

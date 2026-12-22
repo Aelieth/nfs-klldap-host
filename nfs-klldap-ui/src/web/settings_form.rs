@@ -172,13 +172,16 @@ pub(crate) struct SubmittedShare {
     /// Original name rendered on the card (from `share_orig_name_<idx>`).
     /// `Some("")` means a newly added card; `None` means the field was omitted.
     pub(crate) orig_name: Option<String>,
+    /// True when the `share_pseudo_<idx>` input was submitted (editable on the
+    /// form); false when disabled/omitted so raw-TOML pseudo_path is preserved.
+    pub(crate) pseudo_submitted: bool,
     pub(crate) share: nfs_klldap_config::Share,
 }
 
 pub(crate) fn collect_submitted_shares_from_structured_form(
     extra: &std::collections::HashMap<String, String>,
 ) -> Vec<SubmittedShare> {
-    let mut rows: Vec<(Option<String>, ShareFormRow)> = vec![];
+    let mut rows: Vec<(Option<String>, bool, ShareFormRow)> = vec![];
     for (k, v) in extra {
         if let Some(suf) = k.strip_prefix("share_name_") {
             if let Ok(idx) = suf.parse::<usize>() {
@@ -195,7 +198,8 @@ pub(crate) fn collect_submitted_shares_from_structured_form(
                     .to_string();
                 if nm.is_empty() || ht.is_empty() || cp.is_empty() { continue; }
                 let orig_name = share_field(extra, "orig_name", idx).map(|s| s.trim().to_string());
-                rows.push((orig_name, ShareFormRow {
+                let pseudo_submitted = share_field(extra, "pseudo", idx).is_some();
+                rows.push((orig_name, pseudo_submitted, ShareFormRow {
                     idx,
                     name: nm,
                     host: ht,
@@ -217,9 +221,10 @@ pub(crate) fn collect_submitted_shares_from_structured_form(
             }
         }
     }
-    rows.sort_by_key(|(_, r)| r.idx);
-    rows.into_iter().map(|(orig_name, r)| SubmittedShare {
+    rows.sort_by_key(|(_, _, r)| r.idx);
+    rows.into_iter().map(|(orig_name, pseudo_submitted, r)| SubmittedShare {
         orig_name,
+        pseudo_submitted,
         share: nfs_klldap_config::Share {
             name: r.name,
             host_path: std::path::PathBuf::from(r.host),

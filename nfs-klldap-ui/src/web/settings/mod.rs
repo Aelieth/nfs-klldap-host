@@ -655,25 +655,30 @@ pub(crate) async fn settings_save_raw(
     Form(form): Form<RawSaveForm>,
 ) -> Result<impl IntoResponse, Redirect> {
     let user = require_auth(&state, &headers).await?;
-    let _write_guard = state.config_write_lock.lock().await;
-    // The same checks as NfsKlldapConfig::load, without a copy of the text on
-    // disk: it holds the bind password. Run off the async worker pool.
+    // Run save + hot-apply inside a detached task holding an owned lock guard
+    // so a browser disconnect cannot release config_write_lock mid-save.
     let st = state.clone();
     let raw = form.raw_content.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        let validation = nfs_klldap_config::NfsKlldapConfig::parse_str(
-            &st.config_path.display().to_string(),
-            &raw,
-        )
-        .and_then(|mut cfg| cfg.validate_and_derive());
-        let saved = match validation {
-            Err(e) => Err(format!("Validation failed — not saving: {e}")),
-            Ok(()) => save_config_text(&st.config_path, &raw),
-        };
-        saved.map(|notes| {
-            let web_applied = st.hot_apply_klldap_web_url();
-            (notes_text(&notes), web_applied)
+    let outcome = tokio::spawn(async move {
+        let _write_guard = st.config_write_lock.clone().lock_owned().await;
+        let st2 = st.clone();
+        tokio::task::spawn_blocking(move || {
+            let validation = nfs_klldap_config::NfsKlldapConfig::parse_str(
+                &st2.config_path.display().to_string(),
+                &raw,
+            )
+            .and_then(|mut cfg| cfg.validate_and_derive());
+            let saved = match validation {
+                Err(e) => Err(format!("Validation failed — not saving: {e}")),
+                Ok(()) => save_config_text(&st2.config_path, &raw),
+            };
+            saved.map(|notes| {
+                let web_applied = st2.hot_apply_klldap_web_url();
+                (notes_text(&notes), web_applied)
+            })
         })
+        .await
+        .unwrap_or_else(|_| Err("Validation/save task failed.".into()))
     })
     .await
     .unwrap_or_else(|_| Err("Validation/save task failed.".into()));
@@ -700,73 +705,78 @@ pub(crate) async fn settings_save_structured(
     Form(form): Form<StructuredSettingsForm>,
 ) -> Result<impl IntoResponse, Redirect> {
     let user = require_auth(&state, &headers).await?;
-    let _write_guard = state.config_write_lock.lock().await;
     let st = state.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
-        let original_text = std::fs::read_to_string(&st.config_path)
-            .map_err(|e| format!("Not saved. Could not read nfs-klldap.conf: {e}"))?;
-        let mut doc = original_text.parse::<toml_edit::DocumentMut>().map_err(|e| {
-            format!("Not saved. The existing nfs-klldap.conf has a TOML syntax error ({e}). Fix it in the Raw TOML editor first.")
-        })?;
-        let current_cfg = nfs_klldap_config::NfsKlldapConfig::parse_str(
-            &st.config_path.display().to_string(),
-            &original_text,
-        )
-        .and_then(|mut c| c.validate_and_derive().map(|_| c))
-        .unwrap_or_default();
-        // Two addresses can count as the current one: the environment may override
-        // the one on disk, and the form shows the effective value.
-        let on_disk = read_ldap_uri_from_disk(&st.config_path);
-        if spec::changes_ldap_uri_without_password(
-            &form,
-            &[current_cfg.ldap_uri.as_str(), on_disk.as_str()],
-        ) {
-            return Err(
-                "Not saved. You changed ldap_uri, so type the service account's password \
-                 (sssd.bind_pw) again as well. The stored password is only used with the \
-                 address it was saved for."
-                    .into(),
-            );
-        }
-        let mut current_web_urls: Vec<String> = Vec::new();
-        if let Some(u) = current_cfg.klldap_web_url.as_deref().filter(|s| !s.trim().is_empty()) {
-            current_web_urls.push(u.to_string());
-        }
-        if let Some(u) = doc
-            .get("klldap_web_url")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            current_web_urls.push(u.to_string());
-        }
-        match st.check_in.web_address() {
-            WebAddress::Secure(u) | WebAddress::PlainOnly(u) => current_web_urls.push(u),
-            _ => {}
-        }
-        if let Some(u) = crate::check_in::default_web_url(&current_cfg.ldap_uri) {
-            current_web_urls.push(u);
-        }
-        let web_refs: Vec<&str> = current_web_urls.iter().map(String::as_str).collect();
-        if spec::changes_klldap_web_url_without_password(&form, &web_refs) {
-            return Err(
-                "Not saved. You changed klldap_web_url, so type the service account's password \
-                 (sssd.bind_pw) again as well. The stored password is only sent to an address \
-                 you saved it for."
-                    .into(),
-            );
-        }
-        apply_structured_form_to_toml_doc(&form, &mut doc);
-        let text = doc.to_string();
-        nfs_klldap_config::NfsKlldapConfig::parse_str(
-            &st.config_path.display().to_string(),
-            &text,
-        )
-        .and_then(|mut c| c.validate_and_derive())
-        .map_err(|e| format!("Validation error: {}", e))?;
-        let notes = save_config_text(&st.config_path, &text)?;
-        // N6: a corrected KLLDAP web address applies at once, no Restart needed.
-        let web_applied = st.hot_apply_klldap_web_url();
-        Ok((notes_text(&notes), web_applied))
+    let result = tokio::spawn(async move {
+        let _write_guard = st.config_write_lock.clone().lock_owned().await;
+        let st2 = st.clone();
+        tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
+            let original_text = std::fs::read_to_string(&st2.config_path)
+                .map_err(|e| format!("Not saved. Could not read nfs-klldap.conf: {e}"))?;
+            let mut doc = original_text.parse::<toml_edit::DocumentMut>().map_err(|e| {
+                format!("Not saved. The existing nfs-klldap.conf has a TOML syntax error ({e}). Fix it in the Raw TOML editor first.")
+            })?;
+            let current_cfg = nfs_klldap_config::NfsKlldapConfig::parse_str(
+                &st2.config_path.display().to_string(),
+                &original_text,
+            )
+            .and_then(|mut c| c.validate_and_derive().map(|_| c))
+            .unwrap_or_default();
+            // Two addresses can count as the current one: the environment may override
+            // the one on disk, and the form shows the effective value.
+            let on_disk = read_ldap_uri_from_disk(&st2.config_path);
+            if spec::changes_ldap_uri_without_password(
+                &form,
+                &[current_cfg.ldap_uri.as_str(), on_disk.as_str()],
+            ) {
+                return Err(
+                    "Not saved. You changed ldap_uri, so type the service account's password \
+                     (sssd.bind_pw) again as well. The stored password is only used with the \
+                     address it was saved for."
+                        .into(),
+                );
+            }
+            let mut current_web_urls: Vec<String> = Vec::new();
+            if let Some(u) = current_cfg.klldap_web_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                current_web_urls.push(u.to_string());
+            }
+            if let Some(u) = doc
+                .get("klldap_web_url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                current_web_urls.push(u.to_string());
+            }
+            match st2.check_in.web_address() {
+                WebAddress::Secure(u) | WebAddress::PlainOnly(u) => current_web_urls.push(u),
+                _ => {}
+            }
+            if let Some(u) = crate::check_in::default_web_url(&current_cfg.ldap_uri) {
+                current_web_urls.push(u);
+            }
+            let web_refs: Vec<&str> = current_web_urls.iter().map(String::as_str).collect();
+            if spec::changes_klldap_web_url_without_password(&form, &web_refs) {
+                return Err(
+                    "Not saved. You changed klldap_web_url, so type the service account's password \
+                     (sssd.bind_pw) again as well. The stored password is only sent to an address \
+                     you saved it for."
+                        .into(),
+                );
+            }
+            apply_structured_form_to_toml_doc(&form, &mut doc);
+            let text = doc.to_string();
+            nfs_klldap_config::NfsKlldapConfig::parse_str(
+                &st2.config_path.display().to_string(),
+                &text,
+            )
+            .and_then(|mut c| c.validate_and_derive())
+            .map_err(|e| format!("Validation error: {}", e))?;
+            let notes = save_config_text(&st2.config_path, &text)?;
+            // N6: a corrected KLLDAP web address applies at once, no Restart needed.
+            let web_applied = st2.hot_apply_klldap_web_url();
+            Ok((notes_text(&notes), web_applied))
+        })
+        .await
+        .unwrap_or_else(|_| Err("Save task failed.".into()))
     })
     .await
     .unwrap_or_else(|_| Err("Save task failed.".into()));
@@ -793,126 +803,154 @@ pub(crate) async fn settings_save_shares(
     Form(form): Form<StructuredSettingsForm>,
 ) -> Result<impl IntoResponse, Redirect> {
     let user = require_auth(&state, &headers).await?;
-    let _write_guard = state.config_write_lock.lock().await;
     let st = state.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
-        let original_text = std::fs::read_to_string(&st.config_path)
-            .map_err(|e| format!("Not saved. Could not read nfs-klldap.conf: {e}"))?;
-        let mut doc: toml_edit::DocumentMut = original_text.parse().map_err(|e| {
-            format!("Not saved. The existing nfs-klldap.conf has a TOML syntax error ({e}). Fix it in the Raw TOML editor first.")
-        })?;
-        let old_cfg = nfs_klldap_config::NfsKlldapConfig::parse_str(
-            &st.config_path.display().to_string(),
-            &original_text,
-        )
-        .and_then(|mut c| c.validate_and_derive().map(|_| c))
-        .map_err(|e| format!("Not saved. Existing config failed validation: {e}"))?;
-        let mut submitted = collect_submitted_shares_from_structured_form(&form.fields);
+    let actor = user.0.clone();
+    let result = tokio::spawn(async move {
+        let _write_guard = st.config_write_lock.clone().lock_owned().await;
+        let st2 = st.clone();
+        let saved = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+            let original_text = std::fs::read_to_string(&st2.config_path)
+                .map_err(|e| format!("Not saved. Could not read nfs-klldap.conf: {e}"))?;
+            let mut doc: toml_edit::DocumentMut = original_text.parse().map_err(|e| {
+                format!("Not saved. The existing nfs-klldap.conf has a TOML syntax error ({e}). Fix it in the Raw TOML editor first.")
+            })?;
+            let old_cfg = nfs_klldap_config::NfsKlldapConfig::parse_str(
+                &st2.config_path.display().to_string(),
+                &original_text,
+            )
+            .and_then(|mut c| c.validate_and_derive().map(|_| c))
+            .map_err(|e| format!("Not saved. Existing config failed validation: {e}"))?;
+            let mut submitted = collect_submitted_shares_from_structured_form(&form.fields);
 
-        // If the pseudo_path submitted matches the auto-derived (/{name}), treat as not-explicit
-        // so we don't persist the default value in TOML (keeps it clean/"auto").
-        for item in &mut submitted {
-            let new_share = &mut item.share;
-            if let Some(p) = &new_share.pseudo_path {
-                let auto = format!("/{}", new_share.name);
-                let norm = if p.starts_with('/') { p.clone() } else { format!("/{}", p) };
-                if norm == auto {
-                    new_share.pseudo_path = None;
+            // If the pseudo_path submitted matches the auto-derived (/{name}), treat as not-explicit
+            // so we don't persist the default value in TOML (keeps it clean/"auto").
+            for item in &mut submitted {
+                let new_share = &mut item.share;
+                if let Some(p) = &new_share.pseudo_path {
+                    let auto = format!("/{}", new_share.name);
+                    let norm = if p.starts_with('/') { p.clone() } else { format!("/{}", p) };
+                    if norm == auto {
+                        new_share.pseudo_path = None;
+                    }
                 }
             }
-        }
 
-        for item in &mut submitted {
-            let new_share = &mut item.share;
-            // Match strictly by the hidden original card name when present
-            // (empty = newly added share, inherits nothing). When the hidden
-            // field was omitted (e.g. direct API POST), match only by exact
-            // current name — never by list position.
-            let lookup_name = match item.orig_name.as_deref() {
-                Some("") => None,
-                Some(orig) => Some(orig),
-                None => Some(new_share.name.as_str()),
+            for item in &mut submitted {
+                let new_share = &mut item.share;
+                // Match strictly by the hidden original card name when present
+                // (empty = newly added share, inherits nothing). When the hidden
+                // field was omitted (e.g. direct API POST), match only by exact
+                // current name — never by list position.
+                let lookup_name = match item.orig_name.as_deref() {
+                    Some("") => None,
+                    Some(orig) => Some(orig),
+                    None => Some(new_share.name.as_str()),
+                };
+                let matched = lookup_name.and_then(|name| {
+                    old_cfg
+                        .shares
+                        .iter()
+                        .enumerate()
+                        .find(|(_, s)| s.name == name)
+                });
+                let Some((old_idx, old)) = matched else { continue };
+                // Only preserve an explicit raw-TOML pseudo_path when the input was
+                // disabled/omitted; if the user submitted an editable field that
+                // matched `/{name}` (or cleared it), let it reset to automatic.
+                if !item.pseudo_submitted
+                    && new_share.pseudo_path.is_none()
+                    && share_pseudo_path_explicit_in_raw(&doc, old_idx)
+                {
+                    new_share.pseudo_path = old.pseudo_path.clone();
+                }
+                // Preserve any raw-TOML squash value the root_squash checkbox
+                // cannot represent (all_squash, root_id_squash, etc.) as long as
+                // the checkbox remained unchecked.
+                if let Some(old_sq) = old.squash.as_deref() {
+                    let raw_only_squash = old_sq != "root_squash" && old_sq != "no_root_squash";
+                    if raw_only_squash && new_share.squash.as_deref() == Some("no_root_squash") {
+                        new_share.squash = Some(old_sq.to_string());
+                    }
+                }
+                // source_path (ACL staging source) has no structured-form control yet; preserve any
+                // value set via raw TOML so a structured save does not silently drop staging.
+                if new_share.source_path.is_none() {
+                    new_share.source_path = old.source_path.clone();
+                }
+                // attr_expiration_secs likewise rides raw TOML only for now.
+                if new_share.attr_expiration_secs.is_none() {
+                    new_share.attr_expiration_secs = old.attr_expiration_secs;
+                }
+                // collab_group (group-share umask-002 marker) has no structured control;
+                // preserve it so a structured save does not silently drop it.
+                if new_share.collab_group.is_none() {
+                    new_share.collab_group = old.collab_group.clone();
+                }
+                // navahi_insecure is muted (disabled → never submitted) while the
+                // global toggle is off: absence then means "untouched", not cleared.
+                // With the global on, absence is a real uncheck and clears the key.
+                if !old_cfg.navahi_discovery && new_share.navahi_insecure.is_none() {
+                    new_share.navahi_insecure = old.navahi_insecure;
+                }
+            }
+            let mut cfg = old_cfg;
+            cfg.shares = submitted.into_iter().map(|s| s.share).collect();
+            // Flagging ACL on a share whose serve path provably cannot store POSIX
+            // ACLs would only fail later at generate (blocking every export): refuse
+            // the save here so the GUI gets immediate feedback.
+            let save_snap =
+                nfs_klldap_config::MountinfoSnapshot::capture(st2.fs_probe_mountinfo_path.as_deref());
+            for share in &cfg.shares {
+                if share.enable_acl != Some(true) {
+                    continue;
+                }
+                let serve = std::path::PathBuf::from(cfg.serve_path_for(share));
+                // A save decision must not ride a stale verdict, so force a fresh probe.
+                let outcome = st2
+                    .acl_caps
+                    .verdict_for_snapshot(&save_snap, &serve, &serve, false, true);
+                // Only a KNOWN mount may reject the save: pre-deploy configs point at
+                // paths that do not exist yet, and generate remains the hard gate.
+                if outcome.caps.fstype != "unknown"
+                    && outcome.verdict == nfs_klldap_config::AclProbeVerdict::Incapable
+                {
+                    return Err(format!(
+                        "share '{}': enable_acl = true but serve path '{}' (fstype={}) cannot store POSIX ACLs — use the staging pattern (source_path) or leave ACL off/auto.",
+                        share.name,
+                        serve.display(),
+                        outcome.caps.fstype
+                    ));
+                }
+            }
+            let explicit_pseudos: Vec<bool> =
+                cfg.shares.iter().map(|s| s.pseudo_path.is_some()).collect();
+            cfg.validate_and_derive()
+                .map_err(|e| format!("Validation error: {}", e))?;
+            // validate_and_derive fills None pseudo_path with "/{name}" in memory;
+            // keep automatic shares without a pseudo_path key on disk.
+            for (share, keep_explicit) in cfg.shares.iter_mut().zip(explicit_pseudos) {
+                if !keep_explicit {
+                    share.pseudo_path = None;
+                }
+            }
+            apply_shares_to_toml_doc(&mut doc, &cfg.shares);
+            let text = doc.to_string();
+            let notes = save_config_text(&st2.config_path, &text)?;
+            let reload_msg = match st2.reload_config_and_fs() {
+                Ok(()) => String::new(),
+                Err(e) => format!(" (in-memory reload failed: {e})"),
             };
-            let matched = lookup_name.and_then(|name| {
-                old_cfg
-                    .shares
-                    .iter()
-                    .enumerate()
-                    .find(|(_, s)| s.name == name)
-            });
-            let Some((old_idx, old)) = matched else { continue };
-            if new_share.pseudo_path.is_none() && share_pseudo_path_explicit_in_raw(&doc, old_idx) {
-                new_share.pseudo_path = old.pseudo_path.clone();
-            }
-            // Preserve any raw-TOML squash value the root_squash checkbox
-            // cannot represent (all_squash, root_id_squash, etc.) as long as
-            // the checkbox remained unchecked.
-            if let Some(old_sq) = old.squash.as_deref() {
-                let raw_only_squash = old_sq != "root_squash" && old_sq != "no_root_squash";
-                if raw_only_squash && new_share.squash.as_deref() == Some("no_root_squash") {
-                    new_share.squash = Some(old_sq.to_string());
-                }
-            }
-            // source_path (ACL staging source) has no structured-form control yet; preserve any
-            // value set via raw TOML so a structured save does not silently drop staging.
-            if new_share.source_path.is_none() {
-                new_share.source_path = old.source_path.clone();
-            }
-            // attr_expiration_secs likewise rides raw TOML only for now.
-            if new_share.attr_expiration_secs.is_none() {
-                new_share.attr_expiration_secs = old.attr_expiration_secs;
-            }
-            // collab_group (group-share umask-002 marker) has no structured control;
-            // preserve it so a structured save does not silently drop it.
-            if new_share.collab_group.is_none() {
-                new_share.collab_group = old.collab_group.clone();
-            }
-            // navahi_insecure is muted (disabled → never submitted) while the
-            // global toggle is off: absence then means "untouched", not cleared.
-            // With the global on, absence is a real uncheck and clears the key.
-            if !old_cfg.navahi_discovery && new_share.navahi_insecure.is_none() {
-                new_share.navahi_insecure = old.navahi_insecure;
-            }
-        }
-        let mut cfg = old_cfg;
-        cfg.shares = submitted.into_iter().map(|s| s.share).collect();
-        // Flagging ACL on a share whose serve path provably cannot store POSIX
-        // ACLs would only fail later at generate (blocking every export): refuse
-        // the save here so the GUI gets immediate feedback.
-        let save_snap =
-            nfs_klldap_config::MountinfoSnapshot::capture(st.fs_probe_mountinfo_path.as_deref());
-        for share in &cfg.shares {
-            if share.enable_acl != Some(true) {
-                continue;
-            }
-            let serve = std::path::PathBuf::from(cfg.serve_path_for(share));
-            // A save decision must not ride a stale verdict, so force a fresh probe.
-            let outcome = st
-                .acl_caps
-                .verdict_for_snapshot(&save_snap, &serve, &serve, false, true);
-            // Only a KNOWN mount may reject the save: pre-deploy configs point at
-            // paths that do not exist yet, and generate remains the hard gate.
-            if outcome.caps.fstype != "unknown"
-                && outcome.verdict == nfs_klldap_config::AclProbeVerdict::Incapable
-            {
-                return Err(format!(
-                    "share '{}': enable_acl = true but serve path '{}' (fstype={}) cannot store POSIX ACLs — use the staging pattern (source_path) or leave ACL off/auto.",
-                    share.name,
-                    serve.display(),
-                    outcome.caps.fstype
-                ));
-            }
-        }
-        cfg.validate_and_derive()
-            .map_err(|e| format!("Validation error: {}", e))?;
-        apply_shares_to_toml_doc(&mut doc, &cfg.shares);
-        let text = doc.to_string();
-        let notes = save_config_text(&st.config_path, &text)?;
-        let reload_msg = match st.reload_config_and_fs() {
-            Ok(()) => String::new(),
-            Err(e) => format!(" (in-memory reload failed: {e})"),
-        };
-        Ok((notes_text(&notes), reload_msg))
+            Ok((notes_text(&notes), reload_msg))
+        })
+        .await
+        .unwrap_or_else(|_| Err("Save shares task failed.".into()))?;
+        let _ = try_schedule_service_recycle(
+            &st,
+            super::RecycleKind::SharesApply,
+            &format!("Shares saved by '{actor}'"),
+        )
+        .await;
+        Ok(saved)
     })
     .await
     .unwrap_or_else(|_| Err("Save shares task failed.".into()));
@@ -924,12 +962,6 @@ pub(crate) async fn settings_save_shares(
             return Ok(Html(tpl.render().unwrap()));
         }
     };
-    let _ = try_schedule_service_recycle(
-        &state,
-        super::RecycleKind::SharesApply,
-        &format!("Shares saved by '{}'", user.0),
-    )
-    .await;
     let tpl = build_settings_template_async(
         &state,
         Some(user.0),

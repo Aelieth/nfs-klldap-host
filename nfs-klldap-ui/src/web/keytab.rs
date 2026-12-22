@@ -63,18 +63,43 @@ impl std::fmt::Debug for CheckedKeytab {
     }
 }
 
-/// The realm the admin has set, in the environment or the setup file.
-pub(crate) fn explicit_realm(config_path: &Path) -> Option<String> {
-    set_realm(config_path)
+/// Where an explicitly configured Kerberos realm came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RealmSource {
+    Env,
+    SetupFile,
+}
+
+impl RealmSource {
+    fn subject(self) -> &'static str {
+        match self {
+            Self::Env => "The container setting NFS_KLLDAP_KERBEROS_REALM",
+            Self::SetupFile => "The setup file",
+        }
+    }
+}
+
+/// The realm the admin has set, in the environment or the setup file, together
+/// with which source set it.
+pub(crate) fn explicit_realm_with_source(config_path: &Path) -> Option<(String, RealmSource)> {
+    if let Some(r) = std::env::var("NFS_KLLDAP_KERBEROS_REALM")
+        .ok()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !real_realm(r).is_empty())
+    {
+        return Some((r, RealmSource::Env));
+    }
+    NfsKlldapConfig::load_unchecked(config_path)
+        .ok()?
+        .kerberos
+        .realm
+        .map(|r| r.trim().to_string())
+        .filter(|r| !real_realm(r).is_empty())
+        .map(|r| (r, RealmSource::SetupFile))
 }
 
 fn set_realm(config_path: &Path) -> Option<String> {
-    std::env::var("NFS_KLLDAP_KERBEROS_REALM")
-        .ok()
-        .filter(|r| !r.trim().is_empty())
-        .or_else(|| NfsKlldapConfig::load_unchecked(config_path).ok()?.kerberos.realm)
-        .map(|r| r.trim().to_string())
-        .filter(|r| !real_realm(r).is_empty())
+    explicit_realm_with_source(config_path).map(|(r, _)| r)
 }
 
 /// This server's host name, and the realm for building its full name: the
@@ -206,7 +231,7 @@ pub(crate) fn check_upload_for_realm(
     base64: &str,
     host: &str,
     realm: &str,
-    explicit_realm: Option<&str>,
+    explicit_realm: Option<(&str, RealmSource)>,
 ) -> Result<CheckedKeytab, String> {
     const TOO_LARGE: &str = "That file is too large to be a keytab (more than 64 KiB).";
     if base64.trim().is_empty() {
@@ -224,11 +249,15 @@ pub(crate) fn check_upload_for_realm(
         return Err("That file is not a keytab.".into());
     }
     let ours = realms_for_host(&entries, host, realm)?;
-    if let Some(set) = explicit_realm.map(real_realm).filter(|r| !r.is_empty()) {
+    if let Some((set, source)) = explicit_realm
+        .map(|(r, s)| (real_realm(r), s))
+        .filter(|(r, _)| !r.is_empty())
+    {
         if !ours.iter().any(|r| r.eq_ignore_ascii_case(set)) {
             return Err(format!(
-                "The setup file names the realm {set}, but this keytab is for {}. \
+                "{} names the realm {set}, but this keytab is for {}. \
                  Correct the realm, or get a keytab for {set}.",
+                source.subject(),
                 ours.first().copied().unwrap_or_default()
             ));
         }
@@ -294,12 +323,13 @@ pub(super) fn look_at(config_path: &Path, system: &Path, host: &str, realm: &str
             Err(why) => Some(why),
             // A realm set by hand wins over the keytab's, unless only the
             // spelling differs.
-            Ok(ours) => set_realm(config_path)
-                .filter(|set| !ours.iter().any(|r| r.eq_ignore_ascii_case(set)))
-                .map(|set| {
+            Ok(ours) => explicit_realm_with_source(config_path)
+                .filter(|(set, _)| !ours.iter().any(|r| r.eq_ignore_ascii_case(set)))
+                .map(|(set, source)| {
                     format!(
-                        "The setup file names the realm {set}, but this keytab is for {}. \
+                        "{} names the realm {set}, but this keytab is for {}. \
                          Correct the realm, or get a keytab for {set}.",
+                        source.subject(),
                         ours.first().copied().unwrap_or_default()
                     )
                 }),
@@ -340,13 +370,15 @@ pub(super) fn store_at(
     if let Some(folder) = uploaded.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(folder).map_err(cannot_save)?;
     }
-    // Keep one 0600 backup copy when replacing a previously uploaded keytab.
+    // Keep one 0600 backup copy when replacing a previously uploaded keytab;
+    // refuse to overwrite the active keytab if the backup cannot be written.
     if uploaded.is_file() {
-        if let Ok(prev) = std::fs::read(&uploaded) {
-            if prev != keytab.bytes {
-                let bak = uploaded_keytab_backup_path(config_path);
-                let _ = atomic_write_secret(&bak, &prev);
-            }
+        let prev = std::fs::read(&uploaded)
+            .map_err(|e| format!("The existing keytab could not be backed up: {e}"))?;
+        if prev != keytab.bytes {
+            let bak = uploaded_keytab_backup_path(config_path);
+            atomic_write_secret(&bak, &prev)
+                .map_err(|e| format!("The existing keytab could not be backed up: {e}"))?;
         }
     }
     atomic_write_secret(&uploaded, &keytab.bytes).map_err(cannot_save)?;
@@ -453,8 +485,13 @@ pub(crate) async fn import_keytab(
             return Err("This server does not use Kerberos.".to_string());
         }
         let (host, realm) = server_names(&path);
-        let explicit = set_realm(&path);
-        let keytab = check_upload_for_realm(&form.keytab, &host, &realm, explicit.as_deref())?;
+        let explicit = explicit_realm_with_source(&path);
+        let keytab = check_upload_for_realm(
+            &form.keytab,
+            &host,
+            &realm,
+            explicit.as_ref().map(|(r, s)| (r.as_str(), *s)),
+        )?;
         store(&path, &keytab)?;
         Ok(keytab.principals)
     })

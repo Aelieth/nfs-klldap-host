@@ -86,13 +86,40 @@ fn the_keytab_supplies_the_realm_when_none_is_set() {
 
 #[test]
 fn an_explicit_realm_refuses_a_keytab_for_another_realm() {
+    use crate::web::keytab::RealmSource;
     // Same realm differing only in case is accepted.
     let same_case_folded = base64(&keytab_for("nas", "home.Lan"));
-    assert!(check_upload_for_realm(&same_case_folded, HOST, REALM, Some(REALM)).is_ok());
-    // A genuinely different realm is refused when [kerberos] realm is explicit.
+    assert!(check_upload_for_realm(
+        &same_case_folded,
+        HOST,
+        REALM,
+        Some((REALM, RealmSource::SetupFile)),
+    )
+    .is_ok());
+    // A genuinely different realm is refused with source-accurate wording.
     let wrong_realm = base64(&keytab_for("nas", "CORP.TEST"));
-    let why = check_upload_for_realm(&wrong_realm, HOST, REALM, Some(REALM)).unwrap_err();
-    assert!(why.contains(REALM) && why.contains("CORP.TEST"), "{why}");
+    let why_file = check_upload_for_realm(
+        &wrong_realm,
+        HOST,
+        REALM,
+        Some((REALM, RealmSource::SetupFile)),
+    )
+    .unwrap_err();
+    assert!(
+        why_file.contains("The setup file") && why_file.contains(REALM) && why_file.contains("CORP.TEST"),
+        "{why_file}"
+    );
+    let why_env = check_upload_for_realm(
+        &wrong_realm,
+        HOST,
+        REALM,
+        Some((REALM, RealmSource::Env)),
+    )
+    .unwrap_err();
+    assert!(
+        why_env.contains("NFS_KLLDAP_KERBEROS_REALM") && why_env.contains(REALM) && why_env.contains("CORP.TEST"),
+        "{why_env}"
+    );
 }
 
 #[test]

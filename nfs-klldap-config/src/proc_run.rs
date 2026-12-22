@@ -7,6 +7,8 @@
 //! `ErrorKind::TimedOut` naming the program.
 
 use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -22,6 +24,8 @@ const SLOW_POLL: Duration = Duration::from_millis(15);
 /// timeout fires even on a healthy run.
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
     let program = cmd.get_program().to_string_lossy().into_owned();
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -59,8 +63,24 @@ pub fn status_with_timeout(
     timeout: Duration,
 ) -> io::Result<std::process::ExitStatus> {
     let program = cmd.get_program().to_string_lossy().into_owned();
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn()?;
     wait_or_kill(&mut child, timeout, &program)
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+    let _ = child.kill();
 }
 
 fn wait_or_kill(
@@ -75,7 +95,7 @@ fn wait_or_kill(
             return Ok(status);
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
+            kill_child_tree(child);
             let _ = child.wait();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,

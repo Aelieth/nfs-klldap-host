@@ -307,7 +307,7 @@ fn rebulk_paths() -> RebulkPaths<'static> {
 }
 
 /// Loads the directory and puts it in the NSS stores.
-fn sync_directory(cache: &Mutex<IdCache>, realm: &str) -> Option<RebulkOutcome> {
+pub(crate) fn sync_directory(cache: &Mutex<IdCache>, realm: &str) -> Option<RebulkOutcome> {
     let loaded = load_directory()?;
     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     apply_directory(&mut guard, realm, &loaded, &rebulk_paths())
@@ -335,12 +335,22 @@ fn run_flush_command(program: &str, args: &[&str]) -> Result<(), String> {
 /// Runs one command: program name and args in, Ok or an error string out.
 type RunCommand<'a> = dyn FnMut(&str, &[&str]) -> Result<(), String> + 'a;
 
+fn host_nfs_mode_enabled() -> bool {
+    let path = std::env::var("NFS_CONFIG").unwrap_or_else(|_| "/config/nfs-klldap.conf".into());
+    nfs_klldap_config::resolve_host_nfs_mode(Path::new(&path))
+}
+
 /// Makes SSSD and then Ganesha forget the groups they remember. The same steps
 /// as `ganesha-ctl refresh-identity`, which does the reload itself in between.
 /// Ganesha goes last: it asks again at once, and keeps what it gets for the
 /// whole validity window, so everything it asks must have the new groups.
+/// In HOST_NFS mode there is no in-container Ganesha D-Bus service, so only
+/// SSSD is flushed.
 fn flush_group_caches(run: &mut RunCommand<'_>) -> Result<(), String> {
     let sssd = run("sss_cache", &["-E"]);
+    if host_nfs_mode_enabled() {
+        return sssd;
+    }
     // Also when SSSD failed: the NSS stores are read first, and are new.
     let ganesha = run(
         "dbus-send",
@@ -542,8 +552,9 @@ pub(crate) fn run_daemon() {
         }
     };
 
-    // Make socket world-accessible inside container (root only usage is also.
-    let _ = fs::set_permissions(&sock, std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    // Restrict socket access to root/group inside the container (Ganesha and
+    // helper tools run as root) so unprivileged UIDs cannot spam REBULK.
+    let _ = fs::set_permissions(&sock, std::os::unix::fs::PermissionsExt::from_mode(0o660));
 
     // Load the persisted cache and refresh user rows on the first LDAP sync.
     let mut initial = IdCache::load_from_file(&effective_cache_path());
@@ -561,12 +572,18 @@ pub(crate) fn run_daemon() {
     println!("[idhelper] daemon listening on {}", sock);
     println!("[idhelper] realm={} variants={:?}", realm, server_variants);
 
-    // Eagerly bulk-load the full user+group map. Reading the revision comes first.
+    // Eagerly bulk-load the full user+group map. Reading the revision comes first
+    // unless timed == 0 (which disables both timed rebulk and revision polling).
     let timed = env_secs("NFS_KLLDAP_IDHELPER_REBULK_INTERVAL_SECS", DEFAULT_REBULK_INTERVAL_SECS);
+    let poll = if timed == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(REVISION_POLL_SECS)
+    };
     let watch = DirectoryWatch::start(
         &cache,
         &realm,
-        Duration::from_secs(REVISION_POLL_SECS),
+        poll,
         Duration::from_secs(timed),
     );
 
@@ -629,6 +646,12 @@ pub(crate) fn run_daemon() {
     // all contending the one cache lock. Past the cap the accept thread
     // serves the connection inline — natural backpressure on the listener.
     const MAX_CLIENT_THREADS: usize = 32;
+    struct LiveClientGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for LiveClientGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let live_clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
@@ -644,10 +667,10 @@ pub(crate) fn run_daemon() {
                     let live = Arc::clone(&live_clients);
                     live.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     thread::spawn(move || {
+                        let _guard = LiveClientGuard(live);
                         if let Err(e) = handle_client(s, &realm, &variants, &cache) {
                             eprintln!("[idhelper] client error: {}", e);
                         }
-                        live.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     });
                 }
             }
@@ -709,15 +732,25 @@ impl Drop for FlightGuard {
     }
 }
 
+/// Maximum incoming socket request line (4 KiB) to prevent memory exhaustion.
+const MAX_SOCKET_LINE_BYTES: u64 = 4096;
+/// Ceiling for reading a client request or writing the reply over the socket.
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn handle_client(
     mut stream: UnixStream,
     realm: &str,
     server_variants: &[String],
     cache: &Arc<Mutex<IdCache>>,
 ) -> io::Result<()> {
-    let mut reader = BufReader::new(&mut stream);
+    use std::io::Read;
+    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    {
+        let mut reader = BufReader::new((&stream).take(MAX_SOCKET_LINE_BYTES));
+        reader.read_line(&mut line)?;
+    }
     let req = line.trim();
     if req.is_empty() {
         return Ok(());
@@ -729,7 +762,7 @@ fn handle_client(
 
     // Single-flight applies to the resolve-bearing verbs only; PING/CLASSIFY
     // never touch LDAP or the NSS stores.
-    let _flight = match verb.as_str() {
+    let flight = match verb.as_str() {
         "RESOLVE" | "GRPS" | "GROUPLIST" | "GETGROUPLIST" if !arg.is_empty() => {
             Some(FlightGuard::begin(format!("{verb}:{arg}")))
         }
@@ -770,9 +803,23 @@ fn handle_client(
             }
         }
         "REBULK" => {
-            match sync_directory(cache, realm) {
-                Some(o) => out.push_str(&format!("OK {}\n", o.synced)),
-                None => out.push_str("ERR rebulk failed\n"),
+            // Followers that just waited for an in-flight REBULK leader reuse
+            // that fresh sync instead of triggering a second full LDAP reload.
+            let is_follower = flight.as_ref().is_some_and(|f| !f.leader);
+            if is_follower {
+                let synced = cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entries
+                    .values()
+                    .filter(|r| r.kind == PrincipalKind::User)
+                    .count();
+                out.push_str(&format!("OK {synced}\n"));
+            } else {
+                match sync_directory(cache, realm) {
+                    Some(o) => out.push_str(&format!("OK {}\n", o.synced)),
+                    None => out.push_str("ERR rebulk failed\n"),
+                }
             }
         }
         "GRPS" => {

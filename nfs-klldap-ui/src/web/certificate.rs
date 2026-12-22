@@ -330,26 +330,39 @@ pub(crate) async fn trust_certificate(
     Form(form): Form<TrustForm>,
 ) -> Result<Response, Redirect> {
     let user = require_auth(&state, &headers).await?;
-    let _write_guard = state.config_write_lock.lock().await;
-    let path = state.config_path.clone();
-    let stored = tokio::task::spawn_blocking(move || {
-        if off_by_environment() {
-            return Err(format!(
-                "The container setting {REQCERT_ENV} turns the certificate check off. Remove it \
-                 and start the container again."
-            ));
-        }
-        let cfg = NfsKlldapConfig::load_lenient(&path).map_err(|e| e.to_string())?;
-        let decision = decide(&cfg, &form.sha256, &form.ca_text)?;
-        // The environment wins over the file, so storing would change nothing.
-        let fixed = std::env::var(CACERT_ENV).is_ok_and(|v| !v.trim().is_empty());
-        if fixed && !matches!(decision, Decision::KeepStored) {
-            return Err(format!(
-                "The container setting {CACERT_ENV} names the certificate file. Remove it and \
-                 start the container again."
-            ));
-        }
-        store(&path, &decision)
+    let st = state.clone();
+    let actor = user.0.clone();
+    let stored = tokio::spawn(async move {
+        let _write_guard = st.config_write_lock.clone().lock_owned().await;
+        let path = st.config_path.clone();
+        tokio::task::spawn_blocking(move || {
+            if off_by_environment() {
+                return Err(format!(
+                    "The container setting {REQCERT_ENV} turns the certificate check off. Remove it \
+                     and start the container again."
+                ));
+            }
+            let cfg = NfsKlldapConfig::load_lenient(&path).map_err(|e| e.to_string())?;
+            let decision = decide(&cfg, &form.sha256, &form.ca_text)?;
+            // The environment wins over the file, so storing would change nothing.
+            let fixed = std::env::var(CACERT_ENV).is_ok_and(|v| !v.trim().is_empty());
+            if fixed && !matches!(decision, Decision::KeepStored) {
+                return Err(format!(
+                    "The container setting {CACERT_ENV} names the certificate file. Remove it and \
+                     start the container again."
+                ));
+            }
+            store(&path, &decision)
+        })
+        .await
+        .unwrap_or_else(|_| Err("Something went wrong. Nothing was changed.".into()))?;
+        let _ = try_schedule_service_recycle(
+            &st,
+            RecycleKind::FullRestart,
+            &format!("KLLDAP's certificate trusted by '{actor}'"),
+        )
+        .await;
+        Ok::<(), String>(())
     })
     .await
     .unwrap_or_else(|_| Err("Something went wrong. Nothing was changed.".into()));
@@ -358,12 +371,6 @@ pub(crate) async fn trust_certificate(
         page.message_is_error = true;
         return Ok(Html(page.render().unwrap_or_default()).into_response());
     }
-    let _ = try_schedule_service_recycle(
-        &state,
-        RecycleKind::FullRestart,
-        &format!("KLLDAP's certificate trusted by '{}'", user.0),
-    )
-    .await;
     Ok(render_restarting_page().into_response())
 }
 

@@ -2076,6 +2076,64 @@ container_path = "{}"
     .into_owned();
     assert!(bad_body.contains("Invalid permission mode"), "{bad_body}");
 
+    // 3b) Real-page round-trip (#9): GET /dir-perms pre-fills owner/group and
+    //     hidden uid/gid, plus owner_*_changed="0". Submitting the rendered
+    //     panel values with only mode changed and recursive_scope=all must NOT
+    //     run chown; flipping owner_user_changed=1 DOES run chown even for the
+    //     same owner.
+    let dp_req = add_session_cookie(
+        Request::builder()
+            .method("GET")
+            .uri(format!("/dir-perms?path={p}"))
+            .body(Body::empty())
+            .unwrap(),
+        &token,
+    );
+    let dp_resp = app.clone().oneshot(dp_req).await.unwrap();
+    assert_eq!(dp_resp.status(), StatusCode::OK);
+    let dp_html = String::from_utf8_lossy(
+        &axum::body::to_bytes(dp_resp.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .into_owned();
+    let extract_input_val = |name: &str| -> String {
+        let pat = format!(r#"name="{name}""#);
+        let (_, tail) = dp_html
+            .split_once(&pat)
+            .unwrap_or_else(|| panic!("missing {pat} in /dir-perms HTML"));
+        let (_, val_tail) = tail
+            .split_once(r#"value=""#)
+            .unwrap_or_else(|| panic!("missing value= for {name}"));
+        val_tail.split('"').next().unwrap_or_default().to_string()
+    };
+    let rendered_uid = extract_input_val("owner_user_uid");
+    let rendered_gid = extract_input_val("owner_group_gid");
+    let rendered_user = extract_input_val("owner_user");
+    let rendered_group = extract_input_val("owner_group");
+    assert_eq!(extract_input_val("owner_user_changed"), "0");
+    assert_eq!(extract_input_val("owner_group_changed"), "0");
+    assert!(!rendered_uid.is_empty() && !rendered_gid.is_empty());
+
+    let cmd_untouched = post_and_get_cmd(format!(
+        "path={p}&owner_user={}&owner_group={}&owner_user_uid={rendered_uid}&owner_group_gid={rendered_gid}&owner_user_changed=0&owner_group_changed=0&mode=0750&recursive_scope=all",
+        urlencoding::encode(&rendered_user),
+        urlencoding::encode(&rendered_group),
+    ))
+    .await;
+    assert!(
+        !cmd_untouched.contains("chown"),
+        "rendered panel with owner_*_changed=0 must not chown recursively, got: {cmd_untouched}"
+    );
+    let cmd_explicit_same = post_and_get_cmd(format!(
+        "path={p}&owner_user={}&owner_group={}&owner_user_uid={rendered_uid}&owner_group_gid={rendered_gid}&owner_user_changed=1&owner_group_changed=0&mode=0750&recursive_scope=all",
+        urlencoding::encode(&rendered_user),
+        urlencoding::encode(&rendered_group),
+    ))
+    .await;
+    assert!(
+        cmd_explicit_same.contains(&format!("chown {rendered_uid}: ")),
+        "setting owner_user_changed=1 must explicitly chown even to the same owner, got: {cmd_explicit_same}"
+    );
+
     // 4) Directory modes normalize r-implies-x (an r-without-x dir lists
     //    as empty over NFS — round-4 users share at 0776): 0776 applies
     //    as 0777 to directories (files keep 0776), noted in the log.
@@ -3917,8 +3975,65 @@ collab_group = "teamc"
             .unwrap(),
         &token,
     );
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let cfg = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
     assert_eq!(cfg.ganesha.default_security, "krb5p");
+
+    // Resetting an explicit pseudo_path back to automatic (/{name}) works when
+    // share_pseudo_0 is submitted (editable), while omitting share_pseudo_0
+    // (disabled input) keeps the raw explicit pseudo_path intact.
+    std::fs::write(
+        &cp,
+        r#"ldap_uri = "ldaps://klldap.test:6360"
+[sssd]
+ldap_default_bind_dn = "uid=admin"
+ldap_default_authtok = "s"
+
+[[shares]]
+name = "photos"
+host_path = "/media/photos"
+container_path = "/export/photos"
+pseudo_path = "/custom-photos"
+"#,
+    )
+    .unwrap();
+    // 1) Disabled input (omitted share_pseudo_0): preserves /custom-photos.
+    let form_disabled = "share_orig_name_0=photos&share_name_0=photos&share_host_0=%2Fmedia%2Fphotos&share_container_path_0=%2Fexport%2Fphotos&share_rw_0=true";
+    let req = add_session_cookie(
+        Request::builder()
+            .method("POST")
+            .uri("/settings/save-shares")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form_disabled))
+            .unwrap(),
+        &token,
+    );
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    let cfg = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
+    assert_eq!(cfg.shares[0].pseudo_path.as_deref(), Some("/custom-photos"));
+
+    // 2) Editable input submitted as /{new_name}: clears old explicit pseudo_path.
+    let form_reset = "share_orig_name_0=photos&share_name_0=pics&share_pseudo_0=%2Fpics&share_host_0=%2Fmedia%2Fphotos&share_container_path_0=%2Fexport%2Fphotos&share_rw_0=true";
+    let req = add_session_cookie(
+        Request::builder()
+            .method("POST")
+            .uri("/settings/save-shares")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form_reset))
+            .unwrap(),
+        &token,
+    );
+    assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+    let raw_after = std::fs::read_to_string(&cp).unwrap();
+    assert!(
+        !raw_after.contains("pseudo_path"),
+        "submitting share_pseudo_0=/pics must clear explicit pseudo_path: {raw_after}"
+    );
+    let parsed_raw = nfs_klldap_config::NfsKlldapConfig::parse_str("test", &raw_after).unwrap();
+    assert_eq!(parsed_raw.shares[0].name, "pics");
+    assert_eq!(parsed_raw.shares[0].pseudo_path, None);
+    let cfg = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
+    assert_eq!(cfg.shares[0].name, "pics");
+    assert_eq!(cfg.shares[0].pseudo_path.as_deref(), Some("/pics"));
 }

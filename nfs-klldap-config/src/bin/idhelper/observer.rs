@@ -441,15 +441,9 @@ fn detect_my_getgrouplist_failure_and_heal(
         "[idhelper] INFO ganesha-seen getgrouplist (from running ganesha.nfsd log, not idhelper view): user={} ngroups={} errno={} ; triggering immediate re-seed + nss invalidate + recheck",
         user, ngroups, errno
     );
-    // Immediate re-seed: REBULK via Unix socket (same protocol as supervisor/daemon)
-    {
-        use std::io::Write;
-        use std::os::unix::net::UnixStream;
-        if let Ok(mut st) = UnixStream::connect(crate::common::socket_path()) {
-            let _ = st.write_all(b"REBULK\n");
-            let _ = st.flush();
-        }
-    }
+    // Immediate re-seed synchronously instead of firing a racing socket REBULK
+    // that contends with the direct cache lock below.
+    let _ = crate::daemon::sync_directory(cache, realm);
     let principal = if user.contains('@') {
         user.clone()
     } else {
@@ -560,16 +554,9 @@ fn detect_managed_gids_uid_failure_and_heal(
         heal_principal_immediately(&principal, cache, realm, variants, true);
         return;
     }
-    // No cache entry maps this uid: bulk re-seed, re-materialize, then clear
-    // the ganesha idmapper negative cache so a healed row gets retried.
-    {
-        use std::io::Write;
-        use std::os::unix::net::UnixStream;
-        if let Ok(mut st) = UnixStream::connect(crate::common::socket_path()) {
-            let _ = st.write_all(b"REBULK\n");
-            let _ = st.flush();
-        }
-    }
+    // No cache entry maps this uid: bulk re-seed synchronously, re-materialize,
+    // then clear the ganesha idmapper negative cache so a healed row gets retried.
+    let _ = crate::daemon::sync_directory(cache, realm);
     {
         let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
         let _ = crate::materialize::materialize_nss_wrappers_at(
@@ -583,12 +570,17 @@ fn detect_managed_gids_uid_failure_and_heal(
     }
 }
 
-/// Parse "user: foo" or "for user: foo" from getgrouplist log line.
-fn extract_user_from_getgrouplist_line(line: &str) -> Option<String> {
-    for pat in ["user:", "user ", "for user "] {
+/// Parse "uname: foo", "user: foo", or "for user foo" from a getgrouplist log line.
+pub(crate) fn extract_user_from_getgrouplist_line(line: &str) -> Option<String> {
+    for pat in ["uname:", "uname ", "user:", "user ", "for user "] {
         if let Some(idx) = line.find(pat) {
-            let rest = &line[idx + pat.len()..];
-            let tok = rest.split(|c: char| !c.is_alphanumeric() && c != '@' && c != '/' && c != '.' && c != '-').next().unwrap_or("");
+            let rest = line[idx + pat.len()..].trim_start();
+            let tok = rest
+                .split(|c: char| {
+                    !c.is_alphanumeric() && c != '_' && c != '@' && c != '/' && c != '.' && c != '-'
+                })
+                .next()
+                .unwrap_or("");
             if !tok.is_empty() {
                 return Some(tok.to_string());
             }
@@ -1142,6 +1134,22 @@ manage_gids = true
         assert_eq!(
             extract_candidate_principal(line, "MYREALM.ORG"),
             Some("host/worker3@MYREALM.ORG".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_user_from_getgrouplist_line_handles_spaces_uname_and_underscores() {
+        assert_eq!(
+            extract_user_from_getgrouplist_line("getgrouplist for user: root failed, ngroups: 1"),
+            Some("root".into())
+        );
+        assert_eq!(
+            extract_user_from_getgrouplist_line("my_getgrouplist_alloc : getgrouplist for uname: john_doe failed"),
+            Some("john_doe".into())
+        );
+        assert_eq!(
+            extract_user_from_getgrouplist_line("getgrouplist for user alice_1@TEST.COM failed"),
+            Some("alice_1@TEST.COM".into())
         );
     }
 }

@@ -91,6 +91,17 @@ struct FakeKlldap {
 
 impl FakeKlldap {
     fn start() -> Self {
+        Self::start_with_mode(false)
+    }
+
+    /// Simulates a non-reader KLLDAP account: bind succeeds, subtree user
+    /// search returns ONLY the bound DN itself, and reader-group search returns
+    /// zero entries.
+    fn start_self_only() -> Self {
+        Self::start_with_mode(true)
+    }
+
+    fn start_with_mode(self_only: bool) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
@@ -110,7 +121,7 @@ impl FakeKlldap {
             for socket in listener.incoming().flatten() {
                 let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(20)));
                 let tls = rustls::ServerConnection::new(config.clone()).unwrap();
-                answer_ldap(rustls::StreamOwned::new(tls, socket), &log);
+                answer_ldap(rustls::StreamOwned::new(tls, socket), &log, self_only);
             }
         });
         Self { address, binds }
@@ -121,10 +132,12 @@ impl FakeKlldap {
     }
 }
 
-/// Accepts a bind with SECRET, refuses any other, and finds nothing wrong
-/// with a search. Returns when the client is done.
-fn answer_ldap(mut stream: impl Read + Write, binds: &StdMutex<Vec<String>>) {
+/// Accepts a bind with SECRET, refuses any other, and answers searches. When
+/// `self_only` is true, `(objectClass=person)` subtree searches return only
+/// the bound DN so `check_bind_with_bases` sees a restricted non-reader account.
+fn answer_ldap(mut stream: impl Read + Write, binds: &StdMutex<Vec<String>>, self_only: bool) {
     let mut head = [0u8; 2];
+    let mut last_bind_dn = String::new();
     while stream.read_exact(&mut head).is_ok() {
         let mut len = usize::from(head[1]);
         if len > 127 {
@@ -140,19 +153,53 @@ fn answer_ldap(mut stream: impl Read + Write, binds: &StdMutex<Vec<String>>) {
         }
         // A message is: integer tag, length 1, the message id, the operation.
         let (id, operation) = (message[2], message[3]);
-        let (reply, code) = match operation {
+        match operation {
             0x60 => {
                 let text = String::from_utf8_lossy(&message).into_owned();
+                if let Some(pos) = text.find("uid=") {
+                    let end = text[pos..]
+                        .find(|c: char| c.is_control() || c == '\u{FFFD}')
+                        .map_or(text.len(), |off| pos + off);
+                    last_bind_dn = text[pos..end].to_string();
+                }
                 let code = if text.contains(SECRET) { 0 } else { 49 };
                 binds.lock().unwrap().push(text);
-                (0x61, code)
+                let answer = [0x30, 12, 2, 1, id, 0x61, 7, 10, 1, code, 4, 0, 4, 0];
+                if stream.write_all(&answer).is_err() || stream.flush().is_err() {
+                    return;
+                }
             }
-            0x63 => (0x65, 0),
+            0x63 => {
+                let text = String::from_utf8_lossy(&message).to_ascii_lowercase();
+                if self_only && text.contains("person") && !last_bind_dn.is_empty() {
+                    // Send a single SearchResultEntry (0x64) for last_bind_dn with empty attributes.
+                    let dn_bytes = last_bind_dn.as_bytes();
+                    let mut entry = Vec::with_capacity(dn_bytes.len() + 16);
+                    let entry_body_len = 2 + dn_bytes.len() + 2;
+                    let msg_body_len = 3 + 2 + entry_body_len;
+                    entry.extend_from_slice(&[
+                        0x30,
+                        msg_body_len as u8,
+                        2,
+                        1,
+                        id,
+                        0x64,
+                        entry_body_len as u8,
+                        0x04,
+                        dn_bytes.len() as u8,
+                    ]);
+                    entry.extend_from_slice(dn_bytes);
+                    entry.extend_from_slice(&[0x30, 0x00]);
+                    if stream.write_all(&entry).is_err() {
+                        return;
+                    }
+                }
+                let done = [0x30, 12, 2, 1, id, 0x65, 7, 10, 1, 0, 4, 0, 4, 0];
+                if stream.write_all(&done).is_err() || stream.flush().is_err() {
+                    return;
+                }
+            }
             _ => return,
-        };
-        let answer = [0x30, 12, 2, 1, id, reply, 7, 10, 1, code, 4, 0, 4, 0];
-        if stream.write_all(&answer).is_err() || stream.flush().is_err() {
-            return;
         }
     }
 }
@@ -684,6 +731,32 @@ async fn a_host_with_a_password_behaves_as_before() {
     let r = send(&app, "POST", "/setup-password", &[], form).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.body.contains("already been set"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn setup_with_klldap_refuses_account_that_can_only_see_itself() {
+    let klldap = FakeKlldap::start_self_only();
+    let (state, app, cookie, _tmp) = opened_host().await;
+    let before = std::fs::read_to_string(&state.config_path).unwrap();
+    let sha256 = fingerprint(&app, &cookie, &klldap.address).await;
+
+    let fields = form(&[
+        ("use_klldap", "yes"),
+        ("address", &klldap.address),
+        ("certificate_sha256", &sha256),
+        ("account", "plain-user"),
+        ("account_password", SECRET),
+        ("webui_password", PASSWORD),
+    ]);
+    let r = send(&app, "POST", "/setup", &[("cookie", &cookie)], &fields).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        r.body.contains("only see itself") && r.body.contains("lldap_strict_readonly"),
+        "must reject non-reader account on /setup: {}",
+        r.body
+    );
+    assert_eq!(std::fs::read_to_string(&state.config_path).unwrap(), before);
+    assert!(!state.setup.finished());
 }
 
 #[tokio::test]

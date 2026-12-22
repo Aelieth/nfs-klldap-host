@@ -170,7 +170,13 @@ pub(crate) fn in_container_layer(mountinfo: &str, dir: &Path) -> bool {
     }
     matches!(
         kind,
-        "overlay" | "overlayfs" | "fuse-overlayfs" | "aufs" | "tmpfs" | "rootfs"
+        "overlay"
+            | "overlayfs"
+            | "fuse-overlayfs"
+            | "fuse.fuse-overlayfs"
+            | "aufs"
+            | "tmpfs"
+            | "rootfs"
     ) || from.contains("/docker/")
         || from.contains("/containers/storage/")
         || from.contains("/containerd/")
@@ -512,50 +518,56 @@ pub(crate) async fn create_share(
         return refusal;
     }
     let group = form.group.trim().to_string();
-    let _one_at_a_time = state.config_write_lock.lock().await;
-    let made = match group_number(&state, &group).await {
-        Ok(gid) => {
-            let st = state.clone();
-            let group_owned = group.clone();
-            let host_folder = form.host_folder.clone();
-            tokio::task::spawn_blocking(move || {
-                create(&st.config_path, &mountinfo(&st), gid, &group_owned, &host_folder)
-            })
-            .await
-            .unwrap_or_else(|_| Err("Something went wrong creating the share.".into()))
+    let host_folder = form.host_folder.clone();
+    let st = state.clone();
+    let outcome = tokio::spawn(async move {
+        let _one_at_a_time = st.config_write_lock.clone().lock_owned().await;
+        let made = match group_number(&st, &group).await {
+            Ok(gid) => {
+                let st2 = st.clone();
+                let group_owned = group.clone();
+                tokio::task::spawn_blocking(move || {
+                    create(&st2.config_path, &mountinfo(&st2), gid, &group_owned, &host_folder)
+                })
+                .await
+                .unwrap_or_else(|_| Err("Something went wrong creating the share.".into()))
+            }
+            Err(e) => Err(e),
+        }?;
+        let mut message = format!("Share {} created.", made.name);
+        if made.folder_existed {
+            message = format!("{message} {NOT_CHANGED}");
         }
-        Err(e) => Err(e),
-    };
-    let made = match made {
-        Ok(made) => made,
+        message.push_str(&notes_text(&made.notes));
+        let reload_state = st.clone();
+        let reload_res = tokio::task::spawn_blocking(move || reload_state.reload_config_and_fs())
+            .await
+            .unwrap_or_else(|_| Err("reload task failed".into()));
+        if let Err(e) = reload_res {
+            message = format!("{message} (in-memory reload failed: {e})");
+        }
+        let log = format!("Share '{}' created from a group", made.name);
+        let _ = try_schedule_service_recycle(&st, super::RecycleKind::SharesApply, &log).await;
+        Ok::<_, String>((made.name, message))
+    })
+    .await
+    .unwrap_or_else(|_| Err("Something went wrong creating the share.".into()));
+
+    let (name, message) = match outcome {
+        Ok(v) => v,
         Err(message) => {
-            let answer = Answer {
+            return Json(Answer {
                 ok: false,
                 message,
                 name: String::new(),
-            };
-            return Json(answer).into_response();
+            })
+            .into_response();
         }
     };
-
-    let mut message = format!("Share {} created.", made.name);
-    if made.folder_existed {
-        message = format!("{message} {NOT_CHANGED}");
-    }
-    message.push_str(&notes_text(&made.notes));
-    let reload_state = state.clone();
-    let reload_res = tokio::task::spawn_blocking(move || reload_state.reload_config_and_fs())
-        .await
-        .unwrap_or_else(|_| Err("reload task failed".into()));
-    if let Err(e) = reload_res {
-        message = format!("{message} (in-memory reload failed: {e})");
-    }
-    let log = format!("Share '{}' created from a group", made.name);
-    let _ = try_schedule_service_recycle(&state, super::RecycleKind::SharesApply, &log).await;
     Json(Answer {
         ok: true,
         message,
-        name: made.name,
+        name,
     })
     .into_response()
 }

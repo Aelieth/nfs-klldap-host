@@ -537,9 +537,10 @@ fn check_with_klldap(
     // validation (useful when ldap_uri is a single-label host with no explicit
     // [kerberos] realm).
     let (host, _) = keytab::server_names(&state.config_path);
-    let explicit_realm = keytab::explicit_realm(&state.config_path);
+    let explicit_realm = keytab::explicit_realm_with_source(&state.config_path);
     let hint_realm = explicit_realm
-        .clone()
+        .as_ref()
+        .map(|(r, _)| r.clone())
         .or_else(|| derive_realm_from_uri(&page.address))
         .unwrap_or_default();
     let mut keytab = None;
@@ -548,7 +549,7 @@ fn check_with_klldap(
             &form.keytab,
             &host,
             &hint_realm,
-            explicit_realm.as_deref(),
+            explicit_realm.as_ref().map(|(r, s)| (r.as_str(), *s)),
         ) {
             Ok(checked) => keytab = Some(checked),
             Err(why) => page.problems.keytab = Some(why),
@@ -592,13 +593,19 @@ fn check_with_klldap(
         }
         Err(why) => Err(why),
     };
-    let cfg = match checked {
+    let mut cfg = match checked {
         Ok(cfg) => cfg,
         Err(why) => {
             page.problems.form = Some(why);
             return None;
         }
     };
+    if cfg.sssd.ldap_user_search_base.is_none() {
+        cfg.sssd.ldap_user_search_base = derived.sssd.ldap_user_search_base.clone();
+    }
+    if cfg.sssd.ldap_group_search_base.is_none() {
+        cfg.sssd.ldap_group_search_base = derived.sssd.ldap_group_search_base.clone();
+    }
     if !checks_certificate(&cfg) {
         page.problems.address =
             Some("KLLDAP's certificate could not be checked, so the password was not sent.".into());

@@ -708,6 +708,13 @@ pub(crate) struct ApplyForm {
     owner_user_uid: String,
     #[serde(default)]
     owner_group_gid: String,
+    /// Explicit panel flags: "0" means the admin did not touch Owner/Group
+    /// (keep current ownership even on recursive applies); "1" or omitted
+    /// applies the submitted owner/group.
+    #[serde(default)]
+    owner_user_changed: String,
+    #[serde(default)]
+    owner_group_changed: String,
     /// Staged ACL batch from the panel: a JSON array of AclOpSpec, committed
     /// after the chown/chmod pass under the same recursive_scope. Empty means
     /// a plain POSIX apply.
@@ -1260,33 +1267,43 @@ pub(crate) async fn apply_permissions(
     // to silently rewrite 0:0 and unresolved names to 1000:1000).
     let mut owner_uid: Option<u32> = None;
     let mut group_gid: Option<u32> = None;
+    let user_changed = form.owner_user_changed.trim() != "0";
+    let group_changed = form.owner_group_changed.trim() != "0";
     // Typed values may arrive as "Display (3002)" / "nobody (0)" fragments;
     // normalize to the numeric part (or bare name) before interpreting.
-    let typed_user = crate::ldap::LdapClient::normalize_editor_search_query(Some(&form.owner_user));
-    let typed_group = crate::ldap::LdapClient::normalize_editor_search_query(Some(&form.owner_group));
+    let typed_user = user_changed
+        .then(|| crate::ldap::LdapClient::normalize_editor_search_query(Some(&form.owner_user)))
+        .flatten();
+    let typed_group = group_changed
+        .then(|| crate::ldap::LdapClient::normalize_editor_search_query(Some(&form.owner_group)))
+        .flatten();
     let name_is_zero = |s: &str| s.eq_ignore_ascii_case("nobody") || s.eq_ignore_ascii_case("root");
 
     let mut needs_lock = false;
-    if let Ok(n) = form.owner_user_uid.trim().parse::<u32>() {
-        owner_uid = Some(n);
-    } else if let Some(t) = typed_user.as_deref() {
-        if let Ok(n) = t.parse::<u32>() {
+    if user_changed {
+        if let Ok(n) = form.owner_user_uid.trim().parse::<u32>() {
             owner_uid = Some(n);
-        } else if name_is_zero(t) {
-            owner_uid = Some(0);
-        } else {
-            needs_lock = true;
+        } else if let Some(t) = typed_user.as_deref() {
+            if let Ok(n) = t.parse::<u32>() {
+                owner_uid = Some(n);
+            } else if name_is_zero(t) {
+                owner_uid = Some(0);
+            } else {
+                needs_lock = true;
+            }
         }
     }
-    if let Ok(n) = form.owner_group_gid.trim().parse::<u32>() {
-        group_gid = Some(n);
-    } else if let Some(t) = typed_group.as_deref() {
-        if let Ok(n) = t.parse::<u32>() {
+    if group_changed {
+        if let Ok(n) = form.owner_group_gid.trim().parse::<u32>() {
             group_gid = Some(n);
-        } else if name_is_zero(t) {
-            group_gid = Some(0);
-        } else {
-            needs_lock = true;
+        } else if let Some(t) = typed_group.as_deref() {
+            if let Ok(n) = t.parse::<u32>() {
+                group_gid = Some(n);
+            } else if name_is_zero(t) {
+                group_gid = Some(0);
+            } else {
+                needs_lock = true;
+            }
         }
     }
     if needs_lock && !state.directory_in_use() {

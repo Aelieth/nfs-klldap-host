@@ -385,14 +385,64 @@ pub fn check_ldap_bind(cfg: &NfsKlldapConfig) -> Result<(), BindProblem> {
         ldap_conn_settings_trusting(start_tls, &confirmed)
             .map_err(|e| BindProblem::Certificate(CertRefusal::Other(e)))?
     };
+    let fallback_dc = fallback_domain_base(cfg);
+    let user_base = s
+        .ldap_user_search_base
+        .as_deref()
+        .or(s.ldap_search_base.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| fallback_dc.as_deref().map(|dc| format!("ou=people,{dc}")));
+    let group_base = s
+        .ldap_group_search_base
+        .as_deref()
+        .or(s.ldap_search_base.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| fallback_dc.as_deref().map(|dc| format!("ou=groups,{dc}")));
     check_bind_with_bases(
         cfg.ldap_uri.trim(),
         settings,
         s.ldap_default_bind_dn.trim(),
         &s.ldap_default_authtok,
-        s.ldap_user_search_base.as_deref().or(s.ldap_search_base.as_deref()),
-        s.ldap_group_search_base.as_deref().or(s.ldap_search_base.as_deref()),
+        user_base.as_deref(),
+        group_base.as_deref(),
     )
+}
+
+/// Derives a `dc=...` base for lenient/unvalidated configs (such as first-run
+/// setup or Settings bind tests) so the reader-permission check still runs
+/// even when `[sssd] ldap_user_search_base` was not written explicitly.
+fn fallback_domain_base(cfg: &NfsKlldapConfig) -> Option<String> {
+    let bind_dn = cfg.sssd.ldap_default_bind_dn.trim();
+    if let Some(pos) = bind_dn.to_ascii_lowercase().find("dc=") {
+        let suffix = bind_dn[pos..].trim();
+        if !suffix.is_empty() {
+            return Some(suffix.to_string());
+        }
+    }
+    let realm = cfg
+        .kerberos
+        .realm
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("YOUR.REALM"))
+        .map(str::to_string)
+        .or_else(|| nfs_klldap_identity::derive_realm_from_uri(&cfg.ldap_uri))
+        .or_else(|| {
+            let host = extract_host_from_uri(&cfg.ldap_uri);
+            (!host.is_empty() && !host_is_ip(&host)).then_some(host)
+        });
+    realm.map(|r| {
+        r.to_ascii_lowercase()
+            .split('.')
+            .filter(|part| !part.is_empty())
+            .map(|part| format!("dc={part}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    })
 }
 
 /// Wizard step from on-disk structure only (no live LDAP probes).

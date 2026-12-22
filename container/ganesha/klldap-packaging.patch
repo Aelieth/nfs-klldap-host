@@ -1,10 +1,12 @@
 diff -Naur a/debian/changelog b/debian/changelog
 --- a/debian/changelog	2026-06-25 11:47:11.000000000 -0500
-+++ b/debian/changelog	2026-12-21 16:22:21.124203890 -0600
-@@ -1,3 +1,65 @@
++++ b/debian/changelog	2026-12-21 16:22:21.174861115 -0600
+@@ -1,3 +1,67 @@
 +nfs-ganesha (9.13-1+klldap4) unstable; urgency=high
 +
 +  * NFSv4.1 slot reply cache no longer keeps READ/READDIR data (klldap-nfs4-reply-cache.patch).
++  * klldap-nfs4-dupreq.patch: keep READ and READDIR replies out of the
++    NFSv4.0 duplicate request cache.
 +  * Built with the NFSv3 ACL side protocol disabled (USE_NFSACL3=OFF).
 +  * Backport upstream fixes for RESTOREFH credentials, CREATE owner
 +    squashing and the NFSv4 attribute index bounds check.
@@ -288,6 +290,46 @@ diff -Naur a/debian/patches/klldap-nfs4-create-owner-squash.patch b/debian/patch
 + 	}
 + 
 + 	/* Create either a symbolic link or a directory */
+diff -Naur a/debian/patches/klldap-nfs4-dupreq.patch b/debian/patches/klldap-nfs4-dupreq.patch
+--- a/debian/patches/klldap-nfs4-dupreq.patch	1969-12-31 18:00:00.000000000 -0600
++++ b/debian/patches/klldap-nfs4-dupreq.patch	2026-12-21 16:22:21.169624883 -0600
+@@ -0,0 +1,36 @@
++Description: keep READ and READDIR replies out of the NFSv4.0 duplicate
++ request cache
++ The rule of klldap-nfs4-reply-cache.patch, for NFSv4.0.
++ .
++ Written for nfs-klldap-host, not from upstream. It checks the decoded
++ operations rather than the lookahead flags, which are not filled on every
++ decode path.
++Author: Aelieth <shaiaelieth@gmail.com>
++Forwarded: no
++Last-Update: 2026-12-21
++--- a/src/RPCAL/nfs_dupreq.c
+++++ b/src/RPCAL/nfs_dupreq.c
++@@ -1009,9 +1009,23 @@ static inline bool drc_should_retire(drc
++ static inline bool nfs_dupreq_v4_cacheable(nfs_request_t *reqnfs)
++ {
++ 	COMPOUND4args *arg_c4 = (COMPOUND4args *)&reqnfs->arg_nfs;
+++	u_int i;
++ 
++ 	if (arg_c4->minorversion > 0)
++ 		return false;
+++	/* Replies holding READ or READDIR data are never cached. Check the
+++	 * decoded operations; this comes before the CREATE override.
+++	 */
+++	for (i = 0; i < arg_c4->argarray.argarray_len; i++) {
+++		switch (arg_c4->argarray.argarray_val[i].argop) {
+++		case NFS4_OP_READ:
+++		case NFS4_OP_READ_PLUS:
+++		case NFS4_OP_READDIR:
+++			return false;
+++		default:
+++			break;
+++		}
+++	}
++ 	if ((reqnfs->lookahead.flags & (NFS_LOOKAHEAD_CREATE)))
++ 		/* override OPEN4_CREATE */
++ 		return true;
 diff -Naur a/debian/patches/klldap-nfs4-reply-cache.patch b/debian/patches/klldap-nfs4-reply-cache.patch
 --- a/debian/patches/klldap-nfs4-reply-cache.patch	1969-12-31 18:00:00.000000000 -0600
 +++ b/debian/patches/klldap-nfs4-reply-cache.patch	2026-12-21 16:22:21.118767055 -0600
@@ -616,14 +658,15 @@ diff -Naur a/debian/patches/klldap-uid2grp-serialize-fetch.patch b/debian/patche
 + 
 diff -Naur a/debian/patches/series b/debian/patches/series
 --- a/debian/patches/series	2026-06-25 08:10:07.000000000 -0500
-+++ b/debian/patches/series	2026-12-21 16:22:21.123979426 -0600
-@@ -7,3 +7,9 @@
++++ b/debian/patches/series	2026-12-21 16:22:21.174667058 -0600
+@@ -7,3 +7,10 @@
  #0004-vfs-referral-ioerror.patch
  0004-RREADDIR-handle-error-conditions-and-fslocations-better.patch
  0008-Fix-ganesha-top-installation.patch
 +klldap-nsswitch-getgrouplist-return.patch
 +klldap-uid2grp-serialize-fetch.patch
 +klldap-nfs4-reply-cache.patch
++klldap-nfs4-dupreq.patch
 +klldap-nfs4-restorefh-creds.patch
 +klldap-nfs4-create-owner-squash.patch
 +klldap-nfs4-attr-index-bound.patch

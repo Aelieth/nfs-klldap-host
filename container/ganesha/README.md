@@ -17,6 +17,7 @@ Patch touches:
 - `debian/patches/klldap-nsswitch-getgrouplist-return.patch` — nsswitch `getgrouplist` returns group count on success; normalize to 0-on-success so supplemental groups are not dropped (**klldap2**)
 - `debian/patches/klldap-uid2grp-serialize-fetch.patch` — single-flight concurrent uid2grp cache misses so partial NSS results are not cached (**klldap3**)
 - `debian/patches/klldap-nfs4-reply-cache.patch` — the NFSv4.1 slot reply cache does not keep READ and READDIR data (**klldap4**)
+- `debian/patches/klldap-nfs4-dupreq.patch` — READ and READDIR replies are not kept in the NFSv4.0 duplicate request cache; written for this project, not from upstream (**klldap4**)
 - `debian/patches/klldap-nfs4-restorefh-creds.patch` — upstream 44c1346411c2: RESTOREFH recomputes the caller's credentials (**klldap4**)
 - `debian/patches/klldap-nfs4-create-owner-squash.patch` — upstream 8120e5879d86: CREATE squashes an explicit owner or group (**klldap4**)
 - `debian/patches/klldap-nfs4-attr-index-bound.patch` — upstream 9f74a34831: attribute index bounds check (**klldap4**)

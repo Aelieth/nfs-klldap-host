@@ -416,4 +416,19 @@ mod tests {
         assert!(render_card(Finding::Checked, false).is_empty());
         assert!(render_card(Finding::NotEncrypted, false).contains("not encrypted"));
     }
+
+    #[test]
+    fn the_needs_ca_card_names_the_ca_that_signed_klldaps_certificate() {
+        // The stable phrase survives any later tweak to the sentence lead-in.
+        let html = render_card(Finding::NeedsCaFile, false);
+        assert!(
+            html.contains("signed KLLDAP's certificate"),
+            "the needs-CA card must tell the admin where the authority comes from: {html}"
+        );
+        // Control: an unrelated finding must not carry the CA sentence.
+        assert!(
+            !render_card(Finding::NotEncrypted, false).contains("signed KLLDAP's certificate"),
+            "only the needs-CA card may mention KLLDAP's certificate signer"
+        );
+    }
 }

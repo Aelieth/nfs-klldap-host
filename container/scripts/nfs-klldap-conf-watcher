@@ -1,18 +1,24 @@
 #!/bin/bash
 # inotify watcher on nfs-klldap.conf; SIGHUPs pid 1 for the graceful scoped
 # apply (Ganesha export reread + WebUI in-place refresh; identity changes are
-# staged until a forced full recycle). Signaling pid 1 also guarantees the
-# privileged 0600 sssd.conf regeneration. See container/README.md.
+# staged until a forced full recycle). Watches the parent directory so atomic
+# rename(2) saves trigger reliably, and deduplicates against WebUI SharesApply
+# SIGHUPs so a single share save never runs generate/hooks twice.
 set -euo pipefail
 
 CONFIG_PATH="${1:-${NFS_CONFIG:-/config/nfs-klldap.conf}}"
+CONFIG_DIR="$(dirname "$CONFIG_PATH")"
+CONFIG_BASE="$(basename "$CONFIG_PATH")"
 DEBOUNCE="${WATCHER_DEBOUNCE_SECONDS:-2}"
 CONFIG_BIN="/usr/local/bin/nfs-klldap-config"
+RECYCLE_MARKER="${NFS_KLLDAP_RECYCLE_MARKER:-/var/run/nfs-klldap/last_recycle}"
+WEBUI_SIG_FILE="${NFS_KLLDAP_WEBUI_SIGHUP_SIG:-/var/run/nfs-klldap/webui_sighup_sig}"
+SUPERVISOR_PID="${NFS_KLLDAP_SUPERVISOR_PID:-1}"
 
 log() { echo "[nfs-klldap-conf-watcher] $*"; }
 
 if [ ! -f "$CONFIG_PATH" ]; then
-    log "WARNING: Config file $CONFIG_PATH does not exist yet. Watching anyway..."
+    log "WARNING: Config file $CONFIG_PATH does not exist yet. Watching $CONFIG_DIR anyway..."
 fi
 
 if ! command -v inotifywait >/dev/null 2>&1; then
@@ -25,31 +31,62 @@ if [ ! -x "$CONFIG_BIN" ]; then
     exit 1
 fi
 
-log "Watching $CONFIG_PATH for changes (debounce ${DEBOUNCE}s)"
+config_sig() {
+    stat -c '%i:%Y:%s' "$CONFIG_PATH" 2>/dev/null || true
+}
+
+LAST_SIGNALED_SIG="$(config_sig)"
+log "Watching $CONFIG_PATH via $CONFIG_DIR for changes (debounce ${DEBOUNCE}s)"
 
 while true; do
-    if inotifywait -q -e modify,move,create,delete "$CONFIG_PATH" 2>/dev/null; then
+    if [ ! -d "$CONFIG_DIR" ]; then
+        log "WARNING: Config directory $CONFIG_DIR missing, retrying in 3s..."
+        sleep 3
+        continue
+    fi
+
+    # Monitor the parent directory persistently so atomic rename(2) saves
+    # (moved_to) and in-place edits (close_write) are never missed between watches.
+    while IFS= read -r changed; do
+        [ "$changed" = "$CONFIG_BASE" ] || continue
+
         log "Change detected on $CONFIG_PATH"
         sleep "$DEBOUNCE"
+        # Drain any queued burst events from the same save.
+        while IFS= read -r -t 0.05 _extra; do :; done
+
+        CUR_SIG="$(config_sig)"
+        if [ -n "$CUR_SIG" ] && [ "$CUR_SIG" = "$LAST_SIGNALED_SIG" ]; then
+            continue
+        fi
+        if [ -n "$CUR_SIG" ] && [ -f "$WEBUI_SIG_FILE" ] && [ "$(cat "$WEBUI_SIG_FILE" 2>/dev/null || true)" = "$CUR_SIG" ]; then
+            LAST_SIGNALED_SIG="$CUR_SIG"
+            log "WebUI already scheduled SIGHUP for this save; skipping duplicate"
+            continue
+        fi
+        if [ -f "$RECYCLE_MARKER" ] && [ -f "$CONFIG_PATH" ] && [ "$RECYCLE_MARKER" -nt "$CONFIG_PATH" ]; then
+            LAST_SIGNALED_SIG="$CUR_SIG"
+            log "Supervisor already recycled after this save; skipping duplicate SIGHUP"
+            continue
+        fi
 
         # Ask the root supervisor (pid 1) to perform the privileged regeneration.
         # This guarantees that /etc/sssd/sssd.conf is always written as root:root 0600,
         # satisfying SSSD's strict internal access_check_file() ownership requirement.
-        # The supervisor then applies a scoped graceful reload: Ganesha rereads
-        # exports, the WebUI refreshes in place, and identity changes stay
-        # staged until 'Restart and apply' runs the forced full recycle.
-        if kill -HUP 1 2>/dev/null; then
-            log "Signaled supervisor (pid 1) for privileged regeneration + reload"
+        if kill -HUP "$SUPERVISOR_PID" 2>/dev/null; then
+            LAST_SIGNALED_SIG="$CUR_SIG"
+            log "Signaled supervisor (pid $SUPERVISOR_PID) for privileged regeneration + reload"
         else
-            log "WARNING: Could not signal pid 1; falling back to direct (may fail for sssd.conf ownership)"
+            log "WARNING: Could not signal pid $SUPERVISOR_PID; falling back to direct (may fail for sssd.conf ownership)"
             if "$CONFIG_BIN" generate --config "$CONFIG_PATH"; then
+                LAST_SIGNALED_SIG="$CUR_SIG"
                 log "Regenerated configs (direct, as current user)"
             else
                 log "ERROR: Generator failed for $CONFIG_PATH (see above for details from the binary)"
             fi
         fi
-    else
-        log "inotifywait error, retrying in 3s..."
-        sleep 3
-    fi
+    done < <(inotifywait -m -q -e close_write,moved_to,create --format '%f' "$CONFIG_DIR" 2>/dev/null)
+
+    log "inotifywait exited, retrying in 3s..."
+    sleep 3
 done

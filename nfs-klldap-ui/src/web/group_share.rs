@@ -15,7 +15,9 @@ use nfs_klldap_config::NfsKlldapConfig;
 use serde::{Deserialize, Serialize};
 
 use super::auth::require_auth;
-use super::settings::{notes_text, save_config_text, try_schedule_service_recycle};
+use super::settings::{
+    notes_text, record_webui_sighup_sig, save_config_text, try_schedule_service_recycle,
+};
 use super::AppState;
 use crate::share_handle::ShareHandle;
 
@@ -527,7 +529,9 @@ pub(crate) async fn create_share(
                 let st2 = st.clone();
                 let group_owned = group.clone();
                 tokio::task::spawn_blocking(move || {
-                    create(&st2.config_path, &mountinfo(&st2), gid, &group_owned, &host_folder)
+                    let made = create(&st2.config_path, &mountinfo(&st2), gid, &group_owned, &host_folder)?;
+                    record_webui_sighup_sig(&st2.config_path);
+                    Ok(made)
                 })
                 .await
                 .unwrap_or_else(|_| Err("Something went wrong creating the share.".into()))

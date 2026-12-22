@@ -33,7 +33,8 @@ services:
 
     volumes:
       # Bind host parent dir(s) to container_root; see docs/ganesha-architecture.md for host_path mapping.
-      - /media/:/export:rw,z
+      # Use a dedicated data directory (not a system path like /media) so SELinux :z relabeling succeeds.
+      - /srv/nfs:/export:rw,z
       - ./config:/config:rw,z
       # Keytab. If you have no file yet, or do not use KLLDAP, remove the next line:
       # Docker creates a folder in place of a missing file.
@@ -62,7 +63,7 @@ services:
 # Example volume addition for HOST_NFS (add alongside the existing ones):
 #    volumes:
 #      - /etc/ganesha:/etc/ganesha:rw   # host Ganesha reads our exports.d fragments; SELinux label host-managed (no :z)
-#      - /media/SSD-01:/export:rw,z
+#      - /srv/nfs:/export:rw,z
 #      - ./config:/config:rw,z
 #      - ./secrets/krb5.keytab:/etc/krb5.keytab:ro
 #

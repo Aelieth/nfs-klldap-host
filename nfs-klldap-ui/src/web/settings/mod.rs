@@ -796,6 +796,23 @@ pub(crate) async fn settings_save_structured(
     let tpl = build_settings_template_async(&state, Some(user.0), Some(msg)).await;
     Ok(Html(tpl.render().unwrap()))
 }
+/// Records the saved config file's `(inode, mtime_sec, size)` so
+/// `nfs-klldap-conf-watcher` skips sending a duplicate SIGHUP when the WebUI
+/// has already scheduled `SharesApply` for this exact write.
+pub(crate) fn record_webui_sighup_sig(config_path: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(config_path) else {
+        return;
+    };
+    let sig_path = std::env::var("NFS_KLLDAP_WEBUI_SIGHUP_SIG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/var/run/nfs-klldap/webui_sighup_sig"));
+    if sig_path.parent().is_some_and(|p| p.is_dir()) {
+        let sig = format!("{}:{}:{}\n", meta.ino(), meta.mtime(), meta.size());
+        let _ = std::fs::write(&sig_path, sig);
+    }
+}
+
 /// Saves the shares editor form and mutates only [[shares]] in on-disk TOML.
 pub(crate) async fn settings_save_shares(
     State(state): State<AppState>,
@@ -936,6 +953,7 @@ pub(crate) async fn settings_save_shares(
             apply_shares_to_toml_doc(&mut doc, &cfg.shares);
             let text = doc.to_string();
             let notes = save_config_text(&st2.config_path, &text)?;
+            record_webui_sighup_sig(&st2.config_path);
             let reload_msg = match st2.reload_config_and_fs() {
                 Ok(()) => String::new(),
                 Err(e) => format!(" (in-memory reload failed: {e})"),

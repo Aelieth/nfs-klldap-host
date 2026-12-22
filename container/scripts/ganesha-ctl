@@ -101,20 +101,29 @@ resolve_fragment() {
         fi
     done
 
-    # Try with numeric prefix stripped (common pattern: 10-myshare.conf)
+    # Try exact base name or <numeric-prefix>-<name> (e.g. 10-myshare.conf).
+    # Never match arbitrary substrings so short names cannot delete another export.
     for f in "${EXPORTS_DIR}"/*.conf "${EXPORTS_DIR}"/*.cfg; do
         [ -f "$f" ] || continue
         base=$(basename "$f" | sed 's/\.[^.]*$//')
-        if [ "$base" = "$name" ] || [[ "$base" == *"-${name}" ]] || [[ "$base" == *"${name}" ]]; then
+        if [ "$base" = "$name" ] || { [[ "$base" =~ ^[0-9]+- ]] && [ "${base#*-}" = "$name" ]; }; then
             echo "$f"
             return 0
         fi
     done
 
-    # Last resort: try to find any file whose content mentions the name as Path or Pseudo
+    # Last resort: exact Path or Pseudo match inside a fragment.
     for f in "${EXPORTS_DIR}"/*.conf "${EXPORTS_DIR}"/*.cfg; do
         [ -f "$f" ] || continue
-        if grep -qE "(Path|Pseudo)\s*=\s*[^;]*${name}" "$f" 2>/dev/null; then
+        if awk -v target="$name" '
+            /^[[:space:]]*(Path|Pseudo)[[:space:]]*=/ {
+                sub(/^[^=]*=[[:space:]]*/, "")
+                sub(/[[:space:]]*;.*$/, "")
+                gsub(/^"|"$/, "")
+                if ($0 == target) { found = 1; exit }
+            }
+            END { exit(found ? 0 : 1) }
+        ' "$f" 2>/dev/null; then
             echo "$f"
             return 0
         fi
@@ -226,7 +235,7 @@ case "$CMD" in
         # 2) idhelper: re-read LDAP fresh + re-materialize nss_wrapper/extrausers.
         SOCK="${NFS_KLLDAP_IDHELPER_SOCKET:-/var/run/nfs-klldap/idhelper.sock}"
         if [ -S "$SOCK" ]; then
-            RESP="$(printf 'REBULK\n' | nc -U "$SOCK" 2>/dev/null || true)"
+            RESP="$(printf 'REBULK\n' | nc -U -w 10 "$SOCK" 2>/dev/null || true)"
             log "  idhelper REBULK: ${RESP:-<no response>}"
             # The daemon answers "OK <n>" or "ERR rebulk failed" — an ERR
             # reply is a failed flush, not a flushed layer.

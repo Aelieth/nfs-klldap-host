@@ -16,7 +16,9 @@ See [examples/docker-compose.yml](../../examples/docker-compose.yml).
 | `SYS_ADMIN` | Serving your folders |
 | `DAC_READ_SEARCH` | Walking folders with strict permissions |
 
-Do not set `user:`. Do not use user namespace remapping: the numbers on disk must be the same inside and outside. On SELinux, add `:z` to the persistent volumes (`/config`, `/export`, the Ganesha recovery dir) so a recreated container can read a volume an earlier one wrote (needed for upgrades); the keytab stays `:ro`. If another host service (for example Samba) also serves the `/export` folder, `:z` relabels its files on disk and can break that service; keep `:z` as the default, but in that case drop `:z` on that mount and give the volume a shared SELinux label host-side instead (a `context=` mount option, or a label you manage yourself).
+Do not set `user:`. Do not use user namespace remapping: the numbers on disk must be the same inside and outside. On SELinux, add `:z` to the persistent volumes (`/config`, `/export`, the Ganesha recovery dir) so a recreated container can read a volume an earlier one wrote (needed for upgrades); the keytab stays `:ro`. If you previously used `:Z` on 1.0, switch those mounts to `:z` before recreating the container so the new container is not locked out of its own volumes. Avoid mounting system directories such as `/media` with `:z` (prefer a dedicated data directory like `/srv/nfs`). If another host service (for example Samba) also serves the `/export` folder, `:z` relabels its files on disk and can break that service; keep `:z` as the default, but in that case drop `:z` on that mount and give the volume a shared SELinux label host-side instead (a `context=` mount option, or a label you manage yourself).
+
+**Staging hooks (`source_path`):** the container image is kept minimal and does not bundle `rsync`. If you use a `post_generate_hook` to stage ACL shares from a `source_path`, run sync tooling from the host or mount/install the tool your hook calls.
 
 ## First run
 

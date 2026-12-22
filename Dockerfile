@@ -62,7 +62,13 @@ RUN mkdir -p nfs-klldap-identity/src \
     printf '%s\n' 'fn main() {}' > nfs-klldap-config/src/bin/nfs_klldap_startup.rs && \
     printf '%s\n' 'fn main() {}' > nfs-klldap-config/src/bin/idhelper/main.rs && \
     printf '%s\n' 'fn main() {}' > nfs-klldap-ui/src/main.rs
-RUN cargo chef cook --release --recipe-path recipe.json
+RUN set -euxo pipefail && \
+    case "$(uname -m)" in \
+        x86_64)  TARGET="x86_64-unknown-linux-gnu" ;; \
+        aarch64) TARGET="aarch64-unknown-linux-gnu" ;; \
+        *)       echo "Unsupported architecture: $(uname -m)" && exit 1 ;; \
+    esac && \
+    cargo chef cook --release --target "$TARGET" --recipe-path recipe.json
 
 COPY --chown=nfs:nfs nfs-klldap-identity /build/nfs-klldap-identity
 COPY --chown=nfs:nfs nfs-klldap-config /build/nfs-klldap-config
@@ -80,7 +86,6 @@ RUN set -euxo pipefail && \
         aarch64) TARGET="aarch64-unknown-linux-gnu" ;; \
         *)       echo "Unsupported architecture: $(uname -m)" && exit 1 ;; \
     esac && \
-    rm -rf target && \
     cargo build --release --target "$TARGET" -p nfs-klldap-config --bin nfs-klldap-config --bin nfs-klldap-startup --bin nfs-klldap-idhelper && \
     cargo build --release --target "$TARGET" -p nfs-klldap-ui --bin nfs-klldap-ui && \
     cp "target/$TARGET/release/nfs-klldap-config" "target/$TARGET/release/nfs-klldap-startup" "target/$TARGET/release/nfs-klldap-idhelper" "target/$TARGET/release/nfs-klldap-ui" /output/ && \

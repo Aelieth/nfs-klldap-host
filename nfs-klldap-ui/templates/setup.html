@@ -58,6 +58,7 @@ folder on the host. Then start the container again and open the new setup link f
     <label for="account">Its name</label>
     <input id="account" type="text" name="account" value="{{ account }}" placeholder="nfs-server"
            autocapitalize="none" spellcheck="false" style="width:100%; box-sizing:border-box; padding:8px;">
+    <p style="margin:0.35rem 0 0; font-size:0.9em; color:var(--text-light);">A plain name is looked up under KLLDAP's people unit. For an account in another unit, type its full name (<code>uid=...,ou=...,dc=...</code>).</p>
     {% if let Some(why) = problems.account %}<p class="alert alert-danger" id="error-account">{{ why }}</p>{% endif %}
     <label for="account_password" style="margin-top:0.5rem;">Its password</label>
     <input id="account_password" type="password" name="account_password" autocomplete="off"

@@ -640,7 +640,7 @@ fn note_bind_problem(problem: &BindProblem, page: &mut SetupPage, account: &str,
     match problem {
         BindProblem::NoPassword => page.problems.account_password = Some(text),
         BindProblem::NotAccepted if dn != account => {
-            page.problems.account = Some(format!("{text} This server tried it as {dn}."));
+            page.problems.account = Some(format!("{text} This server tried it as {dn}. If the account is in another part of KLLDAP, enter its full name, like uid=nfs_bind,ou=service,dc=example,dc=com."));
         }
         BindProblem::NotAccepted | BindProblem::Refused { .. } => {
             page.problems.account = Some(text);

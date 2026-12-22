@@ -1,9 +1,9 @@
 //! Sync LDAP-backed ID resolution (idhelper + shared UI fallback path).
 
-use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry};
+use ldap3::{LdapConnSettings, Scope, SearchEntry};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::constants::IDENTITY_CACHE_TTL_SECS;
@@ -12,11 +12,18 @@ use crate::constants::MACHINE_GID;
 use crate::krb5::{
     classify_principal, machine_short_name, principal_local_part,
 };
+use crate::ldap::conn::{
+    creds_key, run_search, BindRefusal, Conn, Outcome, SearchError, SearchRequest, Start,
+};
+#[cfg(any(test, feature = "test-support"))]
+use crate::ldap::fake::FakeDirectory;
 use crate::ldap::filter::escape_ldap_filter;
+use crate::ldap::held::{HeldGroup, HeldSet, HeldUser};
 use crate::ldap::posix::{
     effective_ldap_search_bases, resolve_posix_attribute_mapping, LdapSearchBasesInput,
     PosixAttributeMapping, PosixMappingInput,
 };
+use crate::ldap::revision::{HeldRevision, DIRECTORY_REVISION_ATTR};
 
 const IDENTITY_CACHE_TTL: Duration = Duration::from_secs(IDENTITY_CACHE_TTL_SECS);
 /// Misses are remembered briefly so unknown names cannot generate an LDAP
@@ -45,6 +52,13 @@ pub struct IdLdapResolver {
     start_tls: bool,
     tls_cacert: Option<String>,
 
+    /// The last good full load. The caches below hold only what was looked up
+    /// one by one since then.
+    held: Mutex<HeldState>,
+    /// One full load at a time, so an older answer cannot replace a newer one.
+    load_gate: Mutex<()>,
+    last_load_try: Mutex<Option<Instant>>,
+
     user_cache: Mutex<HashMap<String, CachedUser>>,
     group_cache: Mutex<HashMap<String, CachedGroup>>,
     user_by_uid_cache: Mutex<HashMap<i32, CachedUser>>,
@@ -60,6 +74,10 @@ pub struct IdLdapResolver {
     /// 2026-07-17 audit); an entry is dropped when its bind DN differs, it
     /// idles past POOL_IDLE_MAX, or an operation on it fails.
     conn_pool: Mutex<Vec<PooledConn>>,
+    /// Set while the server refuses our credentials; see conn::BindRefusal.
+    bind_refusal: Mutex<Option<BindRefusal>>,
+    #[cfg(any(test, feature = "test-support"))]
+    fake: Option<Arc<FakeDirectory>>,
     /// Last full evict sweep; gates the O(n) 7-map retain to once per 5s.
     last_evict: Mutex<Option<Instant>>,
 
@@ -68,10 +86,30 @@ pub struct IdLdapResolver {
     bind_count: AtomicU64,
 }
 
-/// A live bound LdapConn plus the DN it authenticated as and when it was last
+/// The held identities, how far they can be trusted, and their revision.
+#[derive(Default)]
+struct HeldState {
+    set: Arc<HeldSet>,
+    /// When the set was loaded, or last shown to be current by the revision.
+    confirmed_at: Option<Instant>,
+    /// Rises each time a load brings different identities.
+    changes: u64,
+    revision: HeldRevision,
+    /// Whether the server has a directoryRevision. None until it was asked.
+    offers_revision: Option<bool>,
+}
+
+/// What a full load brought.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentityCounts {
+    pub users: usize,
+    pub groups: usize,
+}
+
+/// A live bound connection plus the DN it authenticated as and when it was last
 /// used, so an idle connection can be dropped before the server times it out.
 struct PooledConn {
-    ldap: LdapConn,
+    conn: Conn,
     bound_as: String,
     last_used: Instant,
 }
@@ -202,6 +240,9 @@ impl IdLdapResolver {
             no_tls_verify,
             start_tls,
             tls_cacert,
+            held: Mutex::new(HeldState::default()),
+            load_gate: Mutex::new(()),
+            last_load_try: Mutex::new(None),
             user_cache: Mutex::new(HashMap::new()),
             group_cache: Mutex::new(HashMap::new()),
             user_by_uid_cache: Mutex::new(HashMap::new()),
@@ -210,11 +251,52 @@ impl IdLdapResolver {
             memberof_cache: Mutex::new(HashMap::new()),
             negative_cache: Mutex::new(HashMap::new()),
             conn_pool: Mutex::new(Vec::new()),
+            bind_refusal: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            fake: None,
             last_evict: Mutex::new(None),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             bind_count: AtomicU64::new(0),
         }
+    }
+
+    /// A resolver that asks `directory` instead of a server.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn over_fake(directory: Arc<FakeDirectory>) -> Self {
+        let root = directory.root();
+        let mut resolver = Self::new(
+            "ldap://fake",
+            &format!("ou=people,{root}"),
+            &format!("ou=groups,{root}"),
+            resolve_posix_attribute_mapping(&PosixMappingInput::default()),
+            true,
+            false,
+            None,
+        );
+        resolver.fake = Some(directory);
+        resolver
+    }
+
+    /// The TEST_REBULK_POPULATE stub, unless a FakeDirectory is there to ask.
+    #[cfg(feature = "test-support")]
+    fn test_spec(&self) -> Option<String> {
+        match self.fake {
+            Some(_) => None,
+            None => std::env::var("TEST_REBULK_POPULATE").ok(),
+        }
+    }
+
+    fn held(&self) -> MutexGuard<'_, HeldState> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The held set, and whether it is recent enough to answer without asking
+    /// the server. An older one is still the answer when the server has none.
+    fn held_set(&self) -> (Arc<HeldSet>, bool) {
+        let held = self.held();
+        let fresh = held.confirmed_at.is_some_and(|t| t.elapsed() < IDENTITY_CACHE_TTL);
+        (Arc::clone(&held.set), fresh)
     }
 
     /// True when `key` was marked as an authoritative miss within NEGATIVE_TTL.
@@ -268,8 +350,15 @@ impl IdLdapResolver {
         &self.posix_attributes
     }
 
-    /// Clear all caches (UI + idhelper reuse). 1-2 sentences.
+    /// Makes the next lookups ask the server. The held set stays as the answer
+    /// for when the server has none.
     pub fn clear_caches(&self) {
+        self.held().confirmed_at = None;
+        self.clear_lookups();
+    }
+
+    /// Drops what was looked up one by one, misses included.
+    fn clear_lookups(&self) {
         self.user_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.group_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.user_by_uid_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
@@ -395,33 +484,41 @@ impl IdLdapResolver {
     /// gone idle; a conn bound as someone else, or one that has sat idle past
     /// POOL_IDLE_MAX, is discarded so the pool never mixes identities or hands
     /// back a connection the server has likely already closed.
-    fn take_pooled_conn(&self, bind_dn: &str) -> Option<LdapConn> {
-        let mut pool = self.conn_pool.lock().unwrap_or_else(|p| p.into_inner());
+    fn take_pooled_conn(&self, bind_dn: &str) -> Option<Conn> {
         let now = Instant::now();
+        let mut pool = self.conn_pool.lock().unwrap_or_else(|p| p.into_inner());
         // Stale or foreign-identity entries never survive a take pass.
-        pool.retain_mut(|p| {
-            let keep = p.bound_as == bind_dn && !pool_entry_stale(p.last_used, now);
-            if !keep {
-                let _ = p.ldap.unbind();
-            }
-            keep
-        });
-        pool.pop().map(|p| p.ldap)
+        let (mut keep, stale): (Vec<_>, Vec<_>) = pool
+            .drain(..)
+            .partition(|p| p.bound_as == bind_dn && !pool_entry_stale(p.last_used, now));
+        let taken = keep.pop();
+        *pool = keep;
+        for p in stale {
+            p.conn.close();
+        }
+        taken.map(|p| p.conn)
     }
 
-    fn store_pooled_conn(&self, ldap: LdapConn, bind_dn: &str) {
+    fn store_pooled_conn(&self, conn: Conn, bind_dn: &str) {
         let mut pool = self.conn_pool.lock().unwrap_or_else(|p| p.into_inner());
         if pool.len() >= POOL_MAX_CONNS {
             // Full pool: the surplus connection is simply closed.
-            let mut surplus = ldap;
-            let _ = surplus.unbind();
+            conn.close();
             return;
         }
-        pool.push(PooledConn {
-            ldap,
-            bound_as: bind_dn.to_string(),
-            last_used: Instant::now(),
-        });
+        pool.push(PooledConn { conn, bound_as: bind_dn.to_string(), last_used: Instant::now() });
+    }
+
+    /// One dead pooled connection means the server closed them all, and each
+    /// one left would cost a search one of its tries.
+    fn close_pooled_conns(&self) {
+        for p in self.conn_pool.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+            p.conn.close();
+        }
+    }
+
+    fn bind_refusal(&self) -> MutexGuard<'_, Option<BindRefusal>> {
+        self.bind_refusal.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// True when a bound connection is currently pooled (surfaced in stats).
@@ -429,10 +526,7 @@ impl IdLdapResolver {
         self.conn_pool.lock().map(|s| !s.is_empty()).unwrap_or(false)
     }
 
-    /// Performs sync LDAP in a worker thread (callers may sit on an async
-    /// runtime). The bound connection is pooled and reused across searches —
-    /// a bind happens only on first use, DN change, or after an op failure —
-    /// so identity resolution no longer produces one KLLDAP login per query.
+    /// Whole-tree search below `base`.
     fn service_search(
         &self,
         base: &str,
@@ -441,109 +535,144 @@ impl IdLdapResolver {
         bind_dn: &str,
         bind_pw: &str,
     ) -> Result<Vec<SearchEntry>, String> {
-        let uri = self.ldap_uri.clone();
-        let settings = self.build_conn_settings();
-        let base = base.to_string();
-        let filter = filter.to_string();
-        let attrs = attrs.clone();
-        let dn = bind_dn.to_string();
-        let pw = bind_pw.to_string();
-        let op_timeout = ldap_op_timeout();
+        let request =
+            SearchRequest { base: base.into(), scope: Scope::Subtree, filter: filter.into(), attrs };
+        self.search(&request, bind_dn, bind_pw).map_err(|e| e.message)
+    }
 
-        for attempt in 0..3 {
-            let pooled = self.take_pooled_conn(&dn);
+    /// Searches over a pooled bound connection. A bind happens only on first
+    /// use, DN change, or after a connection failed, so identity resolution
+    /// does not produce one KLLDAP login per query. A refused bind is not
+    /// repeated here, and holds back later ones for a while.
+    fn search(
+        &self,
+        request: &SearchRequest,
+        bind_dn: &str,
+        bind_pw: &str,
+    ) -> Result<Vec<SearchEntry>, SearchError> {
+        let creds = creds_key(bind_dn, bind_pw);
+        let unanswered = |message: String| SearchError { message, rejected: false };
+        let mut last = String::new();
+        for attempt in 0..3u64 {
+            let pooled = self.take_pooled_conn(bind_dn);
             let reused = pooled.is_some();
-            let uri2 = uri.clone();
-            let settings2 = settings.clone();
-            let base2 = base.clone();
-            let filter2 = filter.clone();
-            let attrs2 = attrs.clone();
-            let dn2 = dn.clone();
-            let pw2 = pw.clone();
-            let did_bind = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let did_bind2 = std::sync::Arc::clone(&did_bind);
-
-            // The worker sends its result over a channel so a post-connect
-            // stall (server accepts, then never answers the search) can't wedge
-            // the caller forever on join(). A timed-out worker is left detached;
-            // it is bounded work and drops its connection when it unblocks.
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let result = (|| {
-                    let mut ldap = match pooled {
-                        Some(c) => c,
-                        None => {
-                            let mut fresh = LdapConn::with_settings(settings2, &uri2)
-                                .map_err(|e| format!("connect: {}", e))?;
-                            did_bind2.store(true, Ordering::Relaxed);
-                            fresh
-                                .simple_bind(&dn2, &pw2)
-                                .map_err(|e| format!("bind: {}", e))?
-                                .success()
-                                .map_err(|e| format!("bind success: {:?}", e))?;
-                            fresh
-                        }
-                    };
-
-                    match ldap
-                        .search(&base2, Scope::Subtree, &filter2, attrs2)
-                        .map_err(|e| format!("search: {}", e))
-                        .and_then(|r| r.success().map_err(|e| format!("search success: {:?}", e)))
-                    {
-                        Ok((rs, _res)) => Ok((
-                            rs.into_iter().map(SearchEntry::construct).collect::<Vec<_>>(),
-                            ldap,
-                        )),
-                        Err(e) => {
-                            // A failed conn is never pooled again.
-                            let _ = ldap.unbind();
-                            Err(e)
-                        }
+            let start = match pooled {
+                Some(conn) => Start::Pooled(conn),
+                None => {
+                    let now = Instant::now();
+                    let wait = self.bind_refusal().as_mut().and_then(|r| r.hold_back(creds, now));
+                    if let Some(why) = wait {
+                        return Err(unanswered(why));
                     }
-                })();
-                let _ = tx.send(result);
-            });
-            let res = rx.recv_timeout(op_timeout);
-
-            if did_bind.load(Ordering::Relaxed) {
-                self.bind_count.fetch_add(1, Ordering::Relaxed);
+                    Start::Fresh(self.build_conn_settings())
+                }
+            };
+            let outcome = self.attempt(start, request, bind_dn, bind_pw);
+            if !reused && matches!(outcome, Outcome::Answered(..) | Outcome::Rejected(..)) {
+                *self.bind_refusal() = None;
             }
-            match res {
-                Ok(Ok((entries, ldap))) => {
-                    self.store_pooled_conn(ldap, &dn);
+            match outcome {
+                Outcome::Answered(entries, conn) => {
+                    self.store_pooled_conn(conn, bind_dn);
                     return Ok(entries);
                 }
-                Ok(Err(e)) => {
-                    // A reused conn may simply be stale (server restart):
-                    // retry immediately on a fresh bind before backing off.
-                    if reused {
-                        continue;
-                    }
-                    if attempt == 2 {
-                        return Err(e);
-                    }
-                    std::thread::sleep(Duration::from_millis(200 * (attempt + 1) as u64));
+                Outcome::Rejected(message, conn) => {
+                    self.store_pooled_conn(conn, bind_dn);
+                    return Err(SearchError { message, rejected: true });
                 }
-                Err(_timeout) => {
-                    // Hung post-connect: don't retry (a wedged socket won't
-                    // recover in 200ms and each retry leaks another worker).
-                    return Err(format!(
-                        "ldap operation timed out after {}s",
-                        op_timeout.as_secs()
-                    ));
+                Outcome::BindRefused(message) => {
+                    let mut refusal = self.bind_refusal();
+                    let next =
+                        BindRefusal::after(refusal.as_ref(), creds, &message, Instant::now());
+                    *refusal = Some(next);
+                    return Err(unanswered(message));
+                }
+                // Hung post-connect: don't retry (a wedged socket won't
+                // recover in 200ms and each retry leaks another worker).
+                Outcome::Stalled(message) => return Err(unanswered(message)),
+                // The connection was old. Try a new one at once.
+                Outcome::Broken(message) if reused => {
+                    self.close_pooled_conns();
+                    last = message;
+                }
+                Outcome::Broken(message) => {
+                    last = message;
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(200 * (attempt + 1)));
+                    }
                 }
             }
         }
-        Err("exhausted retries".into())
+        Err(unanswered(last))
     }
 
+    /// Runs one try on a worker thread, because callers may sit on an async
+    /// runtime. The result comes over a channel, so a server that accepts and
+    /// then never answers cannot hold the caller past the timeout. A timed-out
+    /// worker is left detached; it is bounded work and drops its connection
+    /// when it unblocks.
+    fn attempt(
+        &self,
+        start: Start,
+        request: &SearchRequest,
+        bind_dn: &str,
+        bind_pw: &str,
+    ) -> Outcome {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(fake) = &self.fake {
+            return fake.answer(start, request);
+        }
+        let op_timeout = ldap_op_timeout();
+        let did_bind = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (uri, dn, pw) = (self.ldap_uri.clone(), bind_dn.to_string(), bind_pw.to_string());
+        let (request, did_bind2) = (request.clone(), Arc::clone(&did_bind));
+        std::thread::spawn(move || {
+            let _ = tx.send(run_search(start, &uri, &dn, &pw, request, &did_bind2));
+        });
+        let outcome = rx.recv_timeout(op_timeout).unwrap_or_else(|_| {
+            Outcome::Stalled(format!("ldap operation timed out after {}s", op_timeout.as_secs()))
+        });
+        if did_bind.load(Ordering::Relaxed) {
+            self.bind_count.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    /// Finds a user by login name or Kerberos principal.
     pub fn resolve_user(
         &self,
         name: &str,
         bind_dn: &str,
         bind_pw: &str,
     ) -> Option<(i32, Option<i32>, String)> {
+        let (held, fresh) = self.held_set();
+        let known = held.user(name).map(|(_, u)| (u.uid, Some(u.gid), u.display.clone()));
+        self.held_or(known, fresh, || self.find_user(name, bind_dn, bind_pw))
+    }
+
+    /// Answers from the held set when that is fresh. Otherwise asks, and falls
+    /// back on the held answer: no answer is never "this identity is gone".
+    fn held_or<T>(
+        &self,
+        known: Option<T>,
+        fresh: bool,
+        find: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        if fresh && known.is_some() {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return known;
+        }
         self.evict_expired();
+        find().or(known)
+    }
+
+    fn find_user(
+        &self,
+        name: &str,
+        bind_dn: &str,
+        bind_pw: &str,
+    ) -> Option<(i32, Option<i32>, String)> {
         if let Some(hit) = self.user_cache.lock().unwrap_or_else(|p| p.into_inner()).get(name).cloned() {
             if let Some(uid) = hit.uid_number {
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -554,7 +683,7 @@ impl IdLdapResolver {
 
         // test-support: seeded snapshot is authoritative; cache miss = LDAP miss.
         #[cfg(feature = "test-support")]
-        if std::env::var("TEST_REBULK_POPULATE").is_ok() {
+        if self.test_spec().is_some() {
             return None;
         }
 
@@ -678,7 +807,12 @@ impl IdLdapResolver {
     }
 
     pub fn resolve_group(&self, name: &str, bind_dn: &str, bind_pw: &str) -> Option<(i32, String)> {
-        self.evict_expired();
+        let (held, fresh) = self.held_set();
+        let known = held.groups.get(name).map(|g| (g.gid, g.display.clone()));
+        self.held_or(known, fresh, || self.find_group(name, bind_dn, bind_pw))
+    }
+
+    fn find_group(&self, name: &str, bind_dn: &str, bind_pw: &str) -> Option<(i32, String)> {
         if let Some(hit) = self.group_cache.lock().unwrap_or_else(|p| p.into_inner()).get(name).cloned() {
             if let Some(gid) = hit.gid_number {
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -754,7 +888,21 @@ impl IdLdapResolver {
         bind_dn: &str,
         bind_pw: &str,
     ) -> Option<(String, String)> {
-        self.evict_expired();
+        let (held, fresh) = self.held_set();
+        let known = held
+            .user_by_uid
+            .get(&uid)
+            .and_then(|id| held.users.get_key_value(id))
+            .map(|(id, u)| (id.clone(), u.display.clone()));
+        self.held_or(known, fresh, || self.find_user_by_uid(uid, bind_dn, bind_pw))
+    }
+
+    fn find_user_by_uid(
+        &self,
+        uid: i32,
+        bind_dn: &str,
+        bind_pw: &str,
+    ) -> Option<(String, String)> {
         if let Some(hit) = self.user_by_uid_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&uid).cloned() {
             if hit.uid_number.is_some() {
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -822,7 +970,30 @@ impl IdLdapResolver {
         bind_dn: &str,
         bind_pw: &str,
     ) -> Option<(String, String)> {
-        self.evict_expired();
+        let (held, fresh) = self.held_set();
+        let known = held
+            .group_by_gid
+            .get(&gid)
+            .and_then(|id| held.groups.get_key_value(id))
+            .map(|(id, g)| (id.clone(), g.display.clone()));
+        self.held_or(known, fresh, || self.find_group_by_gid(gid, bind_dn, bind_pw))
+    }
+
+    /// Looks a group up so that the next snapshot has its name. A fresh full
+    /// load has every group already, so then nothing is asked: a user's
+    /// private gid, which has no group, would cost a search each time.
+    pub fn warm_group(&self, gid: i32, bind_dn: &str, bind_pw: &str) {
+        if !self.held_set().1 {
+            let _ = self.resolve_group_by_gid(gid, bind_dn, bind_pw);
+        }
+    }
+
+    fn find_group_by_gid(
+        &self,
+        gid: i32,
+        bind_dn: &str,
+        bind_pw: &str,
+    ) -> Option<(String, String)> {
         if let Some(hit) = self.group_by_gid_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&gid).cloned() {
             if hit.gid_number.is_some() {
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -833,7 +1004,7 @@ impl IdLdapResolver {
 
         // test-support: seed primary-gid groups for the rebulk loop without live LDAP.
         #[cfg(feature = "test-support")]
-        if std::env::var("TEST_REBULK_POPULATE").is_ok() {
+        if self.test_spec().is_some() {
             let (name, disp) = if gid == 1001 { ("staff", "staff") } else if gid == 600 { ("oldgrp", "oldgrp") } else if gid == 500 { ("devs", "devs") } else { ("g", "g") };
             if name != "g" {
                 let cg = CachedGroup { id: name.to_string(), gid_number: Some(gid), display_name: disp.to_string(), members: vec![], fetched_at: Instant::now() };
@@ -897,10 +1068,16 @@ impl IdLdapResolver {
     }
 
     fn group_gid_from_dn(&self, group_dn: &str, bind_dn: &str, bind_pw: &str) -> Option<i32> {
+        let (held, fresh) = self.held_set();
+        let known = held.gid_of_group_dn(group_dn);
+        self.held_or(known, fresh, || self.find_gid_of_group_dn(group_dn, bind_dn, bind_pw))
+    }
+
+    fn find_gid_of_group_dn(&self, group_dn: &str, bind_dn: &str, bind_pw: &str) -> Option<i32> {
         // test-support: gid from the TEST spec for the GRPS memberOf path.
         // Unmatched DNs fall through to the cache-backed path (spec-driven).
         #[cfg(feature = "test-support")]
-        if let Ok(spec) = std::env::var("TEST_REBULK_POPULATE") {
+        if let Some(spec) = self.test_spec() {
             for tok in spec.split(';') {
                 let f: Vec<&str> = tok.split(':').collect();
                 if f.len() >= 3 && f[0] == "g" && group_dn.contains(f[1]) {
@@ -942,24 +1119,49 @@ impl IdLdapResolver {
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
         let gid_attr = self.posix_attributes.group_gid_number.clone();
         // Errors cache as a short-TTL miss too (outage back-off, see above).
-        let mut found = None;
-        if let Ok(entries) =
-            self.service_search(group_dn, "(objectClass=*)", vec![gid_attr.clone()], bind_dn, bind_pw)
-        {
-            for se in entries {
-                if let Some(gs) = Self::extract_first_attr(&se, &gid_attr) {
-                    if let Ok(g) = gs.trim().parse::<i32>() {
-                        found = Some(g);
-                        break;
-                    }
-                }
-            }
-        }
+        let found = self
+            .read_group_entry(group_dn, bind_dn, bind_pw)
+            .ok()
+            .and_then(|entries| Self::first_number(entries.first()?, &gid_attr));
         self.group_gid_by_dn_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
             group_dn.to_string(),
             CachedDnGid { gid: found, fetched_at: Instant::now() },
         );
         found
+    }
+
+    /// Reads one group by its DN: base scope, so exactly one entry.
+    fn read_group_entry(
+        &self,
+        group_dn: &str,
+        bind_dn: &str,
+        bind_pw: &str,
+    ) -> Result<Vec<SearchEntry>, SearchError> {
+        let request = SearchRequest {
+            base: group_dn.into(),
+            scope: Scope::Base,
+            filter: "(objectClass=*)".into(),
+            attrs: vec![self.posix_attributes.group_gid_number.clone()],
+        };
+        self.search(&request, bind_dn, bind_pw)
+    }
+
+    fn first_number(se: &SearchEntry, attr: &str) -> Option<i32> {
+        Self::extract_first_attr(se, attr)?.trim().parse().ok()
+    }
+
+    /// Every gid of a principal by the held set alone, primary first.
+    fn held_gids(held: &HeldSet, name_or_principal: &str) -> Option<Vec<i32>> {
+        let (id, user) = held
+            .user(name_or_principal)
+            .or_else(|| held.user(principal_local_part(name_or_principal)))?;
+        Some(held.gids_of(user, &[id, name_or_principal]))
+    }
+
+    /// Every held user's gids, primary first, by login name. Never searches.
+    pub fn held_group_gids(&self) -> HashMap<String, Vec<i32>> {
+        let (held, _) = self.held_set();
+        held.users.iter().map(|(id, u)| (id.clone(), held.gids_of(u, &[id.as_str()]))).collect()
     }
 
     /// Resolve gids for principal (primary + supp) via memberOf + member/gidNumber after RESOLVE uid.
@@ -969,6 +1171,26 @@ impl IdLdapResolver {
             let snap = self.snapshot();
             return machine_group_gids_for_principal(name_or_principal, &snap);
         }
+        let (held, fresh) = self.held_set();
+        let known = Self::held_gids(&held, name_or_principal);
+        if let (true, Some(gids)) = (fresh, &known) {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return gids.clone();
+        }
+        let (found, complete) = self.find_groups(name_or_principal, bind_dn, bind_pw);
+        match known {
+            Some(gids) if !complete => gids,
+            _ => found,
+        }
+    }
+
+    /// The gids, and whether the memberOf list was there to complete them.
+    fn find_groups(
+        &self,
+        name_or_principal: &str,
+        bind_dn: &str,
+        bind_pw: &str,
+    ) -> (Vec<i32>, bool) {
         let mut gids: Vec<i32> = vec![];
         if let Some((_, Some(g), _)) = self.resolve_user(name_or_principal, bind_dn, bind_pw) {
             if !gids.contains(&g) {
@@ -985,6 +1207,7 @@ impl IdLdapResolver {
                 memberofs = try_memberof(short);
             }
         }
+        let complete = memberofs.is_some();
         if let Some(mofs) = memberofs {
             for gdn in mofs {
                 if let Some(g) = self.group_gid_from_dn(&gdn, bind_dn, bind_pw) {
@@ -1003,7 +1226,7 @@ impl IdLdapResolver {
                 gids.push(ge.gid);
             }
         }
-        gids
+        (gids, complete)
     }
 
     /// Filter for exact user name lookup (permission editor resolve paths).
@@ -1110,7 +1333,7 @@ impl IdLdapResolver {
     ) -> Option<(String, Vec<String>)> {
         // test-support: fixed memberOf answer for GRPS tests.
         #[cfg(feature = "test-support")]
-        if std::env::var("TEST_REBULK_POPULATE").is_ok() {
+        if self.test_spec().is_some() {
             return Some(("uid=test,ou=people".into(), vec!["cn=staff,ou=groups".into()]));
         }
         if let Some(hit) = self.memberof_cache.lock().unwrap_or_else(|p| p.into_inner()).get(username) {
@@ -1165,36 +1388,25 @@ impl IdLdapResolver {
         self.lookup_first_dn(&self.group_base, &filter, bind_dn, bind_pw)
     }
 
-    /// True when a user DN is returned by memberOf filter under user_base.
-    pub fn user_dn_has_memberof(
+    /// Is this user, by name, a member of the group with this DN? One search
+    /// that distinguishes an LDAP failure (Err) from a definitive miss, so
+    /// privileged callers can fail closed with an accurate reason. Uncached:
+    /// every call is a live directory query.
+    pub fn user_memberof_check(
         &self,
-        user_dn: &str,
-        group_dn: &str,
-        bind_dn: &str,
-        bind_pw: &str,
-    ) -> bool {
-        self.user_dn_memberof_check(user_dn, group_dn, bind_dn, bind_pw)
-            .unwrap_or(false)
-    }
-
-    /// memberOf-filter search that distinguishes an LDAP failure from a
-    /// definitive miss, so privileged callers can fail closed with an accurate
-    /// reason. Uncached: every call is a live directory query.
-    pub fn user_dn_memberof_check(
-        &self,
-        user_dn: &str,
+        username: &str,
         group_dn: &str,
         bind_dn: &str,
         bind_pw: &str,
     ) -> Result<bool, String> {
         let filter = format!(
-            "(&(objectClass={})(memberOf={}))",
-            self.posix_attributes.user_object_class,
+            "(&{}(memberOf={}))",
+            self.user_filter_by_name(username),
             escape_ldap_filter(group_dn)
         );
         let entries =
             self.service_search(&self.user_base, &filter, vec!["1.1".into()], bind_dn, bind_pw)?;
-        Ok(entries.iter().any(|e| e.dn.eq_ignore_ascii_case(user_dn)))
+        Ok(!entries.is_empty())
     }
 
     /// Full group list (up to `limit`) for permission-editor autocomplete; the
@@ -1232,209 +1444,362 @@ impl IdLdapResolver {
         self.bind_count.load(Ordering::Relaxed)
     }
 
-    /// (user, group) cache entry counts for UI stats display.
+    /// (user, group) entry counts for UI stats display.
     pub fn cache_entry_counts(&self) -> (usize, usize) {
+        let (held, _) = self.held_set();
+        let users = self.user_cache.lock().unwrap_or_else(|p| p.into_inner());
+        let groups = self.group_cache.lock().unwrap_or_else(|p| p.into_inner());
         (
-            self.user_cache.lock().unwrap_or_else(|p| p.into_inner()).len(),
-            self.group_cache.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            held.users.len() + users.keys().filter(|k| !held.users.contains_key(*k)).count(),
+            held.groups.len() + groups.keys().filter(|k| !held.groups.contains_key(*k)).count(),
         )
     }
 
-    /// Preloads posix users and groups and indexes UPN aliases in caches.
+    /// Loads every user and group, and returns the number of users, or 0 when
+    /// the load failed and the held identities stay. Group numbers that the
+    /// group list leaves out are not looked up; see `reload_identities`.
     pub fn load_full_identities(&self, bind_dn: &str, bind_pw: &str) -> usize {
-        // Clear ALL caches (incl. memberOf / DN->gid / negative) so a rebulk is
-        // fully fresh — a group-membership change must not be masked by a stale
-        // memberof_cache entry (10-min TTL). This is the load-bearing prune for
-        // propagation: partial clears here let a rebulk serve old membership.
-        self.clear_caches();
+        let _gate = self.load_gate.lock().unwrap_or_else(|p| p.into_inner());
+        self.load(bind_dn, bind_pw, false).map_or(0, |c| c.users)
+    }
 
+    /// Loads every user and group in two searches and replaces the held set.
+    /// On any failure, or an answer that cannot be right, nothing changes.
+    ///
+    /// A server without directoryRevision may leave numbered groups out of its
+    /// group list. Those that a memberOf names are then read once each.
+    pub fn reload_identities(
+        &self,
+        bind_dn: &str,
+        bind_pw: &str,
+    ) -> Result<IdentityCounts, String> {
+        let _gate = self.load_gate.lock().unwrap_or_else(|p| p.into_inner());
+        self.load(bind_dn, bind_pw, true)
+    }
+
+    /// Loads when no fresh set is held, but not again within NEGATIVE_TTL of
+    /// the last try. True when it loaded.
+    pub fn load_if_missing(&self, bind_dn: &str, bind_pw: &str) -> bool {
+        let _gate = self.load_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let tried = *self.last_load_try.lock().unwrap_or_else(|p| p.into_inner());
+        if self.held_set().1 || tried.is_some_and(|t| t.elapsed() < NEGATIVE_TTL) {
+            return false;
+        }
+        self.load(bind_dn, bind_pw, true).is_ok()
+    }
+
+    /// The caller holds `load_gate`.
+    fn load(
+        &self,
+        bind_dn: &str,
+        bind_pw: &str,
+        read_unlisted: bool,
+    ) -> Result<IdentityCounts, String> {
+        *self.last_load_try.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        let result = self
+            .fetch_identities(bind_dn, bind_pw, read_unlisted)
+            .and_then(|set| self.hold(set));
+        if result.is_err() {
+            // A session keeps the rights it had when it was bound. If those are
+            // what is wrong, only a new one shows that they were given back.
+            self.close_pooled_conns();
+        }
+        result
+    }
+
+    fn fetch_identities(
+        &self,
+        bind_dn: &str,
+        bind_pw: &str,
+        read_unlisted: bool,
+    ) -> Result<HeldSet, String> {
         // test-support: drive rebulk + primary loop without live LDAP.
         #[cfg(feature = "test-support")]
-        if let Ok(spec) = std::env::var("TEST_REBULK_POPULATE") {
-            let mut cnt = 0usize;
-            for tok in spec.split(';') {
-                let f: Vec<&str> = tok.split(':').collect();
-                if f.len() == 4 && f[0] == "u" {
-                    if let (Ok(u), Ok(g)) = (f[2].parse::<i32>(), f[3].parse::<i32>()) {
-                        let cu = CachedUser { id: f[1].to_string(), uid_number: Some(u), primary_gid: Some(g), display_name: f[1].to_string(), fetched_at: Instant::now() };
-                        self.user_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(f[1].to_string(), cu.clone());
-                        self.user_by_uid_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(u, cu);
-                        cnt += 1;
-                    }
-                } else if f.len() >= 3 && f[0] == "g" {
-                    if let Ok(g) = f[2].parse::<i32>() {
-                        let members: Vec<String> = if f.len() > 3 {
-                            f[3].split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect()
-                        } else {
-                            vec![]
-                        };
-                        let cg = CachedGroup { id: f[1].to_string(), gid_number: Some(g), display_name: f[1].to_string(), members, fetched_at: Instant::now() };
-                        self.group_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(f[1].to_string(), cg.clone());
-                        self.group_by_gid_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(g, cg);
-                    }
-                }
-            }
-            return cnt;
+        if let Some(spec) = self.test_spec() {
+            return Ok(HeldSet::from_test_spec(&spec));
         }
 
-        let uid_attr = self.posix_attributes.user_uid_number.clone();
-        let gid_attr = self.posix_attributes.user_gid_number.clone();
-        let name_attr = self.posix_attributes.user_name.clone();
-        let user_obj = self.posix_attributes.user_object_class.clone();
-        let full_attr = self.posix_attributes.user_full_name.clone();
-        let group_gid_attr = self.posix_attributes.group_gid_number.clone();
-        let group_name_attr = self.posix_attributes.group_name.clone();
-        let group_obj = self.posix_attributes.group_object_class.clone();
-        let principal_attr = self.posix_attributes.user_principal_name.clone();
+        let (before, _) = self.held_set();
+        let mut set = HeldSet::default();
+        let pa = &self.posix_attributes;
 
-        let user_filter = format!("(objectClass={})", user_obj);
-        let group_filter = format!("(objectClass={})", group_obj);
-
-        let user_attrs: Vec<String> = vec![
-            name_attr.clone(),
-            uid_attr.clone(),
-            gid_attr.clone(),
+        let attrs: Vec<String> = vec![
+            pa.user_name.clone(),
+            pa.user_uid_number.clone(),
+            pa.user_gid_number.clone(),
             "cn".into(),
             "displayName".into(),
-            full_attr.clone(),
+            pa.user_full_name.clone(),
+            "memberOf".into(),
+            pa.user_principal_name.clone(),
         ];
-        let group_member_attr = self.posix_attributes.group_member.clone();
-        let group_attrs: Vec<String> = vec![
-            group_name_attr.clone(),
-            group_gid_attr.clone(),
-            group_member_attr.clone(),
+        let filter = format!("(objectClass={})", pa.user_object_class);
+        let (entries, from_root) = self
+            .list_all(&self.user_base, &filter, attrs, before.users_from_root, bind_dn, bind_pw)
+            .map_err(|e| format!("users: {e}"))?;
+        // A service account that lost its reader group still sees itself.
+        let only_self = !entries.is_empty()
+            && entries.iter().all(|se| se.dn.eq_ignore_ascii_case(bind_dn));
+        if only_self && before.users.len() > 1 {
+            return Err("users: the service account sees only itself".into());
+        }
+        set.users_from_root = from_root;
+        for se in &entries {
+            self.hold_user(&mut set, se);
+        }
+
+        let attrs: Vec<String> = vec![
+            pa.group_name.clone(),
+            pa.group_gid_number.clone(),
+            pa.group_member.clone(),
             "uniqueMember".into(),
             "memberUid".into(),
             "cn".into(),
             "displayName".into(),
         ];
-
-        let mut loaded = 0usize;
-
-        let user_bases = {
-            let mut v = vec![self.user_base.clone()];
-            let dc = self.dc_base_from(&self.user_base);
-            if dc != self.user_base {
-                v.push(dc);
-            }
-            v
-        };
-        for base in &user_bases {
-            if let Ok(entries) =
-                self.service_search(base, &user_filter, user_attrs.clone(), bind_dn, bind_pw)
-            {
-                for se in entries {
-                    let id = Self::extract_first_attr(&se, &name_attr).unwrap_or_default();
-                    if id.is_empty() {
-                        continue;
-                    }
-                    if let Some(uid_str) = Self::extract_first_attr(&se, &uid_attr) {
-                        if let Ok(u) = uid_str.parse::<i32>() {
-                            let g = Self::extract_first_attr(&se, &gid_attr)
-                                .and_then(|s| s.trim().parse::<i32>().ok())
-                                .unwrap_or(u);
-                            let display = Self::extract_display_name(&se, &full_attr, &id);
-                            let cu = CachedUser {
-                                id: id.clone(),
-                                uid_number: Some(u),
-                                primary_gid: Some(g),
-                                display_name: display.clone(),
-                                fetched_at: Instant::now(),
-                            };
-                            self.user_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone(), cu.clone());
-                            self.user_by_uid_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(u, cu);
-                            loaded += 1;
-
-                            if let Some(pval) = Self::extract_first_attr(&se, &principal_attr) {
-                                if !pval.is_empty() && pval != id {
-                                    let cu2 = CachedUser {
-                                        id: pval.clone(),
-                                        uid_number: Some(u),
-                                        primary_gid: Some(g),
-                                        display_name: display.clone(),
-                                        fetched_at: Instant::now(),
-                                    };
-                                    self.user_cache
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .insert(pval.clone(), cu2);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        let filter = format!("(objectClass={})", pa.group_object_class);
+        let (entries, from_root) = self
+            .list_all(&self.group_base, &filter, attrs, before.groups_from_root, bind_dn, bind_pw)
+            .map_err(|e| format!("groups: {e}"))?;
+        set.groups_from_root = from_root;
+        for se in &entries {
+            self.hold_group(&mut set, se);
         }
 
-        let group_bases = {
-            let mut v = vec![self.group_base.clone()];
-            let dc = self.dc_base_from(&self.group_base);
-            if dc != self.group_base {
-                v.push(dc);
-            }
-            v
-        };
-        for base in &group_bases {
-            if let Ok(entries) =
-                self.service_search(base, &group_filter, group_attrs.clone(), bind_dn, bind_pw)
-            {
-                for se in entries {
-                    let id = Self::extract_first_attr(&se, &group_name_attr).unwrap_or_default();
-                    if id.is_empty() {
-                        continue;
+        if read_unlisted && self.held().offers_revision != Some(true) {
+            for dn in set.unlisted_group_dns() {
+                let gid = match self.read_group_entry(&dn, bind_dn, bind_pw) {
+                    Ok(entries) if !entries.is_empty() => {
+                        Self::first_number(&entries[0], &pa.group_gid_number)
                     }
-                    if let Some(g_str) = Self::extract_first_attr(&se, &group_gid_attr) {
-                        if let Ok(g) = g_str.parse::<i32>() {
-                            let display = Self::extract_display_name(&se, &group_name_attr, &id);
-                            let members =
-                                Self::extract_group_members(&se, &group_member_attr);
-                            let cg = CachedGroup {
-                                id: id.clone(),
-                                gid_number: Some(g),
-                                display_name: display.clone(),
-                                members,
-                                fetched_at: Instant::now(),
-                            };
-                            self.group_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone(), cg.clone());
-                            self.group_by_gid_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(g, cg);
-                        }
-                    }
-                }
+                    // Not shown to us, which is not the same as gone.
+                    Ok(_) => before.gid_of_group_dn(&dn),
+                    Err(e) if e.rejected => before.gid_of_group_dn(&dn),
+                    Err(e) => return Err(format!("group {dn}: {}", e.message)),
+                };
+                set.set_group_gid(&dn, gid);
             }
         }
+        Ok(set)
+    }
 
-        loaded
+    /// Lists a whole tree in one search from the directory root, where custom
+    /// OUs are seen too. The configured base lies below the root, so it is
+    /// asked only when the root gives nothing, and never to replace a list
+    /// that did come from the root. Also returns whether this one did.
+    fn list_all(
+        &self,
+        configured: &str,
+        filter: &str,
+        attrs: Vec<String>,
+        held_from_root: bool,
+        bind_dn: &str,
+        bind_pw: &str,
+    ) -> Result<(Vec<SearchEntry>, bool), String> {
+        let mut request = SearchRequest {
+            base: self.dc_base_from(configured),
+            scope: Scope::Subtree,
+            filter: filter.into(),
+            attrs,
+        };
+        let is_root = request.base == configured;
+        let why = match self.search(&request, bind_dn, bind_pw) {
+            Ok(entries) if !entries.is_empty() || is_root => return Ok((entries, true)),
+            Ok(_) => "empty answer from the directory root".to_string(),
+            Err(e) if e.rejected && !is_root => e.message,
+            Err(e) => return Err(e.message),
+        };
+        if held_from_root {
+            return Err(why);
+        }
+        request.base = configured.to_string();
+        let entries = self.search(&request, bind_dn, bind_pw).map_err(|e| e.message)?;
+        Ok((entries, false))
+    }
+
+    fn hold_user(&self, set: &mut HeldSet, se: &SearchEntry) {
+        let pa = &self.posix_attributes;
+        let id = Self::extract_first_attr(se, &pa.user_name).unwrap_or_default();
+        let Some(uid) = Self::first_number(se, &pa.user_uid_number).filter(|_| !id.is_empty())
+        else {
+            return;
+        };
+        let user = HeldUser {
+            uid,
+            gid: Self::first_number(se, &pa.user_gid_number).unwrap_or(uid),
+            display: Self::extract_display_name(se, &pa.user_full_name, &id),
+            member_of: Self::all_values(se, "memberOf"),
+        };
+        set.insert_user(&id, user, &Self::all_values(se, &pa.user_principal_name));
+    }
+
+    fn hold_group(&self, set: &mut HeldSet, se: &SearchEntry) {
+        let pa = &self.posix_attributes;
+        let name = Self::extract_first_attr(se, &pa.group_name).unwrap_or_default();
+        match Self::first_number(se, &pa.group_gid_number) {
+            Some(gid) if !name.is_empty() => {
+                let group = HeldGroup {
+                    gid,
+                    display: Self::extract_display_name(se, &pa.group_name, &name),
+                    members: Self::extract_group_members(se, &pa.group_member),
+                };
+                set.insert_group(&name, &se.dn, group);
+            }
+            // Listed without a number, so there is no need to read it again.
+            gid => set.set_group_gid(&se.dn, gid),
+        }
+    }
+
+    fn all_values(se: &SearchEntry, name: &str) -> Vec<String> {
+        se.attrs
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .flat_map(|(_, values)| values.iter().cloned())
+            .collect()
+    }
+
+    /// Puts a loaded set in force, unless it is empty where the held one is
+    /// not: an empty answer is never "these identities are gone".
+    fn hold(&self, set: HeldSet) -> Result<IdentityCounts, String> {
+        let counts = IdentityCounts { users: set.users.len(), groups: set.groups.len() };
+        {
+            let mut held = self.held();
+            if counts.users == 0 && !held.set.users.is_empty() {
+                return Err(format!("no users in the answer, {} held", held.set.users.len()));
+            }
+            if counts.groups == 0 && !held.set.groups.is_empty() {
+                return Err(format!("no groups in the answer, {} held", held.set.groups.len()));
+            }
+            if !held.set.same_identities(&set) {
+                held.changes += 1;
+            }
+            held.set = Arc::new(set);
+            held.confirmed_at = Some(Instant::now());
+        }
+        // Everything looked up before this, memberOf and misses included, is
+        // older than the new set. Left in place it would mask a changed
+        // membership for ten minutes.
+        self.clear_lookups();
+        Ok(counts)
+    }
+
+    /// Rises each time a load brought different identities.
+    pub fn identity_changes(&self) -> u64 {
+        self.held().changes
+    }
+
+    /// Reads directoryRevision from the base entry. None means this server has
+    /// none (KLLDAP before 0.8.6, or another server). An Err says nothing
+    /// about the directory: neither "changed" nor "not offered".
+    ///
+    /// When the answer is the held revision, the held set counts as fresh.
+    pub fn read_directory_revision(
+        &self,
+        bind_dn: &str,
+        bind_pw: &str,
+    ) -> Result<Option<String>, String> {
+        #[cfg(feature = "test-support")]
+        if self.test_spec().is_some() {
+            return Ok(None);
+        }
+        let request = SearchRequest {
+            base: self.dc_base_from(&self.user_base),
+            scope: Scope::Base,
+            filter: "(objectClass=*)".into(),
+            attrs: vec![DIRECTORY_REVISION_ATTR.into()],
+        };
+        // Some servers refuse this search or show no base entry. From one that
+        // did offer a revision before, that is trouble and not a downgrade.
+        let offered = self.revision_offered() == Some(true);
+        let entries = match self.search(&request, bind_dn, bind_pw) {
+            Ok(entries) if entries.is_empty() && offered => {
+                return Err("the base entry is not shown".into())
+            }
+            Ok(entries) => entries,
+            Err(e) if e.rejected && !offered => vec![],
+            Err(e) => return Err(e.message),
+        };
+        let found = entries
+            .first()
+            .and_then(|se| Self::all_values(se, DIRECTORY_REVISION_ATTR).into_iter().next())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let mut held = self.held();
+        held.offers_revision = Some(found.is_some());
+        if found.is_some() && found == held.revision.value {
+            held.confirmed_at = Some(Instant::now());
+        }
+        Ok(found)
+    }
+
+    /// Whether the server has a directoryRevision. None until it was asked.
+    pub fn revision_offered(&self) -> Option<bool> {
+        self.held().offers_revision
+    }
+
+    /// The revision of the held identities, and how often it was replaced.
+    pub fn held_revision(&self) -> HeldRevision {
+        self.held().revision.clone()
+    }
+
+    /// Records the revision that was read BEFORE a load that has succeeded. A
+    /// change made during the load then differs at the next read.
+    pub fn hold_revision(&self, revision: Option<String>) {
+        let mut held = self.held();
+        if held.revision.value != revision {
+            held.revision.value = revision;
+            held.revision.changes += 1;
+        }
     }
 
     pub fn snapshot(&self) -> IdMapSnapshot {
         self.evict_expired();
-        let mut snap = IdMapSnapshot::default();
+        let (held, _) = self.held_set();
+        let mut snap = IdMapSnapshot {
+            users: held
+                .users
+                .iter()
+                .map(|(id, u)| {
+                    let entry =
+                        PosixUserEntry { uid: u.uid, gid: u.gid, display: u.display.clone() };
+                    (id.clone(), entry)
+                })
+                .collect(),
+            groups: held
+                .groups
+                .iter()
+                .map(|(id, g)| {
+                    let entry = PosixGroupEntry {
+                        gid: g.gid,
+                        display: g.display.clone(),
+                        members: g.members.clone(),
+                    };
+                    (id.clone(), entry)
+                })
+                .collect(),
+            by_uid: held.user_by_uid.clone(),
+            by_gid: held.group_by_gid.clone(),
+        };
 
+        // The held rows win: a group looked up by itself comes without members.
         for (name, cu) in self.user_cache.lock().unwrap_or_else(|p| p.into_inner()).iter() {
             if let Some(uid) = cu.uid_number {
-                let gid = cu.primary_gid.unwrap_or(uid);
-                snap.users.insert(
-                    name.clone(),
-                    PosixUserEntry {
-                        uid,
-                        gid,
-                        display: cu.display_name.clone(),
-                    },
-                );
-                snap.by_uid.insert(uid, name.clone());
+                snap.users.entry(name.clone()).or_insert_with(|| PosixUserEntry {
+                    uid,
+                    gid: cu.primary_gid.unwrap_or(uid),
+                    display: cu.display_name.clone(),
+                });
+                snap.by_uid.entry(uid).or_insert_with(|| name.clone());
             }
         }
         for (name, cg) in self.group_cache.lock().unwrap_or_else(|p| p.into_inner()).iter() {
             if let Some(gid) = cg.gid_number {
-                snap.groups.insert(
-                    name.clone(),
-                    PosixGroupEntry {
-                        gid,
-                        display: cg.display_name.clone(),
-                        members: cg.members.clone(),
-                    },
-                );
-                snap.by_gid.insert(gid, name.clone());
+                snap.groups.entry(name.clone()).or_insert_with(|| PosixGroupEntry {
+                    gid,
+                    display: cg.display_name.clone(),
+                    members: cg.members.clone(),
+                });
+                snap.by_gid.entry(gid).or_insert_with(|| name.clone());
             }
         }
         snap
@@ -1486,6 +1851,7 @@ pub fn machine_group_gids_for_principal(principal: &str, snap: &IdMapSnapshot) -
 mod tests {
     use super::*;
     use crate::constants::{FALLBACK_NOBODY_GID, MACHINE_GID};
+    use crate::ldap::fake::Fault;
 
     #[test]
     fn pool_entry_stale_after_idle_max() {
@@ -1592,43 +1958,272 @@ mod tests {
     }
 
     #[test]
-    fn rebulk_clears_membership_and_related_caches() {
-        // Regression: load_full_identities must clear the memberOf / DN->gid /
-        // negative caches (not just user/group), or a group-membership change
-        // stays masked for the 10-min TTL even after a rebulk — the 2026-07-11
-        // propagation failure. clear() runs before the (refused) LDAP attempt.
-        let r = IdLdapResolver::new(
-            "ldaps://127.0.0.1:1",
-            "ou=people,dc=t",
-            "ou=groups,dc=t",
-            resolve_posix_attribute_mapping(&PosixMappingInput::default()),
-            true,
-            false,
-            None,
-        );
-        r.memberof_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
-            "testuser1".into(),
-            CachedMemberOf {
-                dn: "uid=testuser1,ou=people,dc=t".into(),
-                memberofs: vec!["cn=oldgroup,ou=groups,dc=t".into()],
-                fetched_at: Instant::now(),
-            },
-        );
-        r.group_gid_by_dn_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
-            "cn=oldgroup,ou=groups,dc=t".into(),
-            CachedDnGid { gid: Some(500), fetched_at: Instant::now() },
-        );
-        r.mark_negative("g:ghost".into());
-        assert!(!r.memberof_cache.lock().unwrap_or_else(|p| p.into_inner()).is_empty());
+    fn a_good_load_clears_membership_and_related_caches() {
+        // Regression: a load must drop the memberOf / DN->gid / negative
+        // caches (not just user/group), or a group-membership change stays
+        // masked for the 10-min TTL even after a rebulk — the 2026-07-11
+        // propagation failure. A load that fails keeps them, with the rest.
+        let (dir, r) = fake_with_alice();
+        let stale = |r: &IdLdapResolver| {
+            r.memberof_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                "alice".into(),
+                CachedMemberOf {
+                    dn: "uid=alice,ou=people,dc=t".into(),
+                    memberofs: vec!["cn=oldgroup,ou=groups,dc=t".into()],
+                    fetched_at: Instant::now(),
+                },
+            );
+            r.group_gid_by_dn_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                "cn=oldgroup,ou=groups,dc=t".into(),
+                CachedDnGid { gid: Some(500), fetched_at: Instant::now() },
+            );
+            r.mark_negative("g:ghost".into());
+        };
+        let left = |r: &IdLdapResolver| {
+            (
+                r.memberof_cache.lock().unwrap_or_else(|p| p.into_inner()).len(),
+                r.group_gid_by_dn_cache.lock().unwrap_or_else(|p| p.into_inner()).len(),
+                r.negative_hit("g:ghost"),
+            )
+        };
 
-        let _ = r.load_full_identities("dn", "pw");
+        stale(&r);
+        dir.set_fault(Some(Fault::GroupsRefused));
+        assert_eq!(r.load_full_identities("dn", "pw"), 0);
+        assert_eq!(left(&r), (1, 1, true), "a failed load must change nothing");
 
-        assert!(r.memberof_cache.lock().unwrap_or_else(|p| p.into_inner()).is_empty(), "rebulk must drop stale memberOf");
-        assert!(
-            r.group_gid_by_dn_cache.lock().unwrap_or_else(|p| p.into_inner()).is_empty(),
-            "rebulk must drop stale DN->gid entries"
+        dir.set_fault(None);
+        assert_eq!(r.load_full_identities("dn", "pw"), 1);
+        assert_eq!(left(&r), (0, 0, false), "a good load must drop all three");
+    }
+
+    /// alice is in media by memberOf only, and in staff, which has no number.
+    fn fake_with_alice() -> (Arc<FakeDirectory>, IdLdapResolver) {
+        let dir = Arc::new(FakeDirectory::new("dc=t"));
+        dir.put_user("alice", 3001, 3000, &["media", "staff"]);
+        dir.put_group("users", 3000, &[]);
+        dir.put_group("media", 3005, &[]);
+        dir.set_revision(Some("41"));
+        let r = IdLdapResolver::over_fake(Arc::clone(&dir));
+        (dir, r)
+    }
+
+    /// Makes the held set too old to answer by itself.
+    fn age(r: &IdLdapResolver) {
+        r.held().confirmed_at = None;
+    }
+
+    #[test]
+    fn full_load_is_two_searches_and_answers_everything_after() {
+        let (dir, r) = fake_with_alice();
+        for i in 0..20 {
+            // Private gids without a group must not cost a search each either.
+            dir.put_user(&format!("user{i}"), 4000 + i, 4000 + i, &["media", "staff"]);
+        }
+        assert_eq!(r.read_directory_revision("dn", "pw"), Ok(Some("41".into())));
+        dir.take_searches();
+
+        let counts = r.reload_identities("dn", "pw").expect("load");
+        assert_eq!(counts, IdentityCounts { users: 21, groups: 2 });
+        assert_eq!(
+            dir.take_searches(),
+            ["dc=t Subtree (objectClass=posixAccount)", "dc=t Subtree (objectClass=posixGroup)"]
         );
-        assert!(!r.negative_hit("g:ghost"), "rebulk must drop negative-cache entries");
+
+        for (id, gids) in r.held_group_gids() {
+            let principal = format!("{id}@EX.COM");
+            assert!(gids.contains(&3005), "{id}: memberOf must come from the user search");
+            assert_eq!(r.resolve_groups_for_principal(&principal, "dn", "pw"), gids);
+            assert!(r.resolve_user(&principal, "dn", "pw").is_some(), "{id}: by principal");
+            r.warm_group(gids[0], "dn", "pw");
+        }
+        assert_eq!(dir.take_searches(), Vec::<String>::new(), "no search after the load");
+        assert_eq!(dir.binds(), 1);
+
+        let snap = r.snapshot();
+        assert_eq!(snap.users.len(), 21, "principals are not extra users");
+        assert_eq!(snap.by_uid[&3001], "alice");
+    }
+
+    #[test]
+    fn older_server_reads_each_unlisted_group_once() {
+        let (dir, r) = fake_with_alice();
+        dir.set_revision(None);
+        // The posixGroup search leaves sudo out although it has a number.
+        dir.put("cn=sudo,ou=groups,dc=t", &[("objectClass", &["groupOfNames"]), ("gidNumber", &["3004"])]);
+        dir.put("cn=staff,ou=groups,dc=t", &[("objectClass", &["groupOfNames"])]);
+        // A posixGroup that is listed without a number needs no second look.
+        dir.put("cn=plain,ou=groups,dc=t", &[("objectClass", &["posixGroup"]), ("cn", &["plain"])]);
+        for id in ["bob", "carol"] {
+            dir.put_user(id, 3010, 3000, &["sudo", "staff", "plain"]);
+        }
+        r.reload_identities("dn", "pw").expect("load");
+        let mut reads = dir.take_searches().split_off(2);
+        reads.sort();
+        assert_eq!(
+            reads,
+            [
+                "cn=staff,ou=groups,dc=t Base (objectClass=*)",
+                "cn=sudo,ou=groups,dc=t Base (objectClass=*)"
+            ]
+        );
+        assert_eq!(r.held_group_gids()["bob"], [3000, 3004]);
+    }
+
+    #[test]
+    fn load_finds_custom_ous_and_never_narrows() {
+        let (dir, r) = fake_with_alice();
+        dir.put_user_in("staff", "dora", 3020, 3000, &[]);
+        // Nothing held: the configured base is better than no answer.
+        dir.set_fault(Some(Fault::RootRefused));
+        assert_eq!(r.reload_identities("dn", "pw").map(|c| c.users), Ok(1));
+        dir.set_fault(None);
+        assert_eq!(r.reload_identities("dn", "pw").map(|c| c.users), Ok(2), "dora has her own OU");
+        // Now the configured base alone would lose dora.
+        dir.set_fault(Some(Fault::RootRefused));
+        assert!(r.reload_identities("dn", "pw").is_err());
+        assert!(r.snapshot().users.contains_key("dora"));
+    }
+
+    #[test]
+    fn no_failed_or_empty_load_drops_an_identity() {
+        let (dir, r) = fake_with_alice();
+        dir.put_user("svc", 3099, 3000, &[]);
+        r.reload_identities("dn", "pw").expect("first load");
+        let gids = r.held_group_gids();
+        let still_there = |why: &str| {
+            assert!(r.reload_identities("uid=svc,ou=people,dc=t", "pw").is_err(), "{why}");
+            assert_eq!(r.held_group_gids(), gids, "{why}");
+            assert_eq!(r.identity_changes(), 1, "{why}");
+            // Even too old to trust, the held answer beats none.
+            age(&r);
+            assert_eq!(
+                r.resolve_user("alice", "dn", "pw"),
+                Some((3001, Some(3000), "alice".into())),
+                "{why}"
+            );
+            assert!(r.resolve_groups_for_principal("alice@EX.COM", "dn", "pw").contains(&3005), "{why}");
+        };
+
+        for fault in [Fault::Down, Fault::GroupsRefused, Fault::Truncated] {
+            dir.set_fault(Some(fault));
+            still_there(&format!("{fault:?}"));
+        }
+        dir.set_fault(None);
+
+        dir.remove("cn=users,ou=groups,dc=t");
+        dir.remove("cn=media,ou=groups,dc=t");
+        still_there("empty group list");
+        dir.put_group("users", 3000, &[]);
+        dir.remove("uid=alice,ou=people,dc=t");
+        still_there("the service account sees only itself");
+        dir.remove("uid=svc,ou=people,dc=t");
+        still_there("empty user list");
+    }
+
+    #[test]
+    fn refused_bind_keeps_identities_and_is_not_repeated() {
+        let (dir, r) = fake_with_alice();
+        r.reload_identities("dn", "pw").expect("first load");
+        assert_eq!(dir.binds(), 1);
+
+        // The policy refuses new binds; the open connection still works.
+        dir.set_fault(Some(Fault::BindRefused));
+        assert!(r.read_directory_revision("dn", "pw").is_ok());
+        assert_eq!(dir.binds(), 1);
+
+        dir.restart();
+        for _ in 0..5 {
+            assert!(r.read_directory_revision("dn", "pw").is_err());
+            assert!(r.reload_identities("dn", "pw").is_err());
+        }
+        assert_eq!(dir.binds(), 2, "one refused bind, then wait");
+        assert_eq!(r.snapshot().users.len(), 1);
+        assert!(r.resolve_groups_for_principal("alice", "dn", "pw").contains(&3005));
+
+        // A corrected password does not wait.
+        dir.set_fault(None);
+        assert!(r.reload_identities("dn", "corrected").is_ok());
+        assert_eq!(dir.binds(), 3);
+    }
+
+    #[test]
+    fn refused_search_keeps_the_session_but_a_failed_load_ends_it() {
+        let (dir, r) = fake_with_alice();
+        for _ in 0..3 {
+            assert!(r.group_gid_from_dn("cn=nosuch,ou=groups,dc=t", "dn", "pw").is_none());
+            r.clear_caches();
+        }
+        assert_eq!(dir.binds(), 1);
+        dir.set_fault(Some(Fault::Truncated));
+        assert!(r.reload_identities("dn", "pw").is_err());
+        dir.set_fault(None);
+        assert!(r.reload_identities("dn", "pw").is_ok());
+        assert_eq!(dir.binds(), 2);
+    }
+
+    #[test]
+    fn server_restart_costs_one_bind_and_no_failure() {
+        let (dir, r) = fake_with_alice();
+        for _ in 0..POOL_MAX_CONNS {
+            r.store_pooled_conn(Conn::Fake(0), "dn");
+        }
+        dir.restart();
+        assert!(r.reload_identities("dn", "pw").is_ok());
+        assert_eq!(dir.binds(), 1);
+    }
+
+    #[test]
+    fn revision_is_read_from_the_base_entry_without_a_new_bind() {
+        let (dir, r) = fake_with_alice();
+        assert_eq!(r.revision_offered(), None);
+        for _ in 0..3 {
+            assert_eq!(r.read_directory_revision("dn", "pw"), Ok(Some("41".into())));
+        }
+        assert_eq!(dir.take_searches(), ["dc=t Base (objectClass=*)"; 3]);
+        assert_eq!(dir.binds(), 1);
+
+        dir.set_fault(Some(Fault::Down));
+        assert!(r.read_directory_revision("dn", "pw").is_err());
+        assert_eq!(r.revision_offered(), Some(true), "no answer is not a downgrade");
+        dir.set_fault(None);
+        dir.set_revision(None);
+        assert_eq!(r.read_directory_revision("dn", "pw"), Ok(None));
+        assert_eq!(r.revision_offered(), Some(false));
+    }
+
+    #[test]
+    fn same_revision_keeps_the_held_set_fresh() {
+        let (dir, r) = fake_with_alice();
+        r.reload_identities("dn", "pw").expect("load");
+        r.hold_revision(Some("41".into()));
+        age(&r);
+        assert!(!r.held_set().1);
+        r.read_directory_revision("dn", "pw").expect("read");
+        assert!(r.held_set().1, "41 is what we hold");
+        age(&r);
+        dir.set_revision(Some("42"));
+        r.read_directory_revision("dn", "pw").expect("read");
+        assert!(!r.held_set().1, "42 is not");
+    }
+
+    #[test]
+    fn held_revision_counts_every_replacement() {
+        let (_dir, r) = fake_with_alice();
+        assert_eq!(r.held_revision(), HeldRevision::default());
+        r.hold_revision(Some("41".into()));
+        r.hold_revision(Some("41".into()));
+        assert_eq!(r.held_revision().changes, 1);
+        // A restarted KLLDAP may count from a lower number.
+        r.hold_revision(Some("7".into()));
+        assert_eq!(r.held_revision(), HeldRevision { value: Some("7".into()), changes: 2 });
+    }
+
+    #[test]
+    fn group_lookup_by_dn_reads_one_entry() {
+        let (dir, r) = fake_with_alice();
+        assert_eq!(r.group_gid_from_dn("cn=media,ou=groups,dc=t", "dn", "pw"), Some(3005));
+        assert_eq!(dir.take_searches(), ["cn=media,ou=groups,dc=t Base (objectClass=*)"]);
     }
 
     #[test]

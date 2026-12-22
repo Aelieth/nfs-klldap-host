@@ -1,0 +1,515 @@
+//! Trust in the directory server's certificate: the system store first, then
+//! the certificate the admin confirmed.
+
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use ldap3::{LdapConn, LdapConnSettings, LdapError};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{verify_server_name, WebPkiServerVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use sha2::{Digest, Sha256};
+use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
+
+/// System roots, read once. Unreadable entries are skipped, so one bad file
+/// does not leave the store empty.
+static SYSTEM_ROOTS: LazyLock<RootCertStore> = LazyLock::new(|| {
+    let mut store = RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = store.add(cert);
+    }
+    store
+});
+
+/// Why a server certificate was not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertRefusal {
+    /// The certificate is for other names than the one in ldap_uri.
+    WrongName { presented: Vec<String> },
+    Expired,
+    NotYetValid,
+    /// Nothing in the trust store vouches for it.
+    UnknownIssuer,
+    Other(String),
+}
+
+impl CertRefusal {
+    /// None when the error is not about the certificate.
+    fn from_tls(err: &rustls::Error) -> Option<Self> {
+        let rustls::Error::InvalidCertificate(cause) = err else {
+            return None;
+        };
+        Some(match cause {
+            CertificateError::NotValidForNameContext { presented, .. } => Self::WrongName {
+                presented: presented.iter().map(|n| plain_name(n)).collect(),
+            },
+            CertificateError::NotValidForName => Self::WrongName {
+                presented: Vec::new(),
+            },
+            CertificateError::Expired | CertificateError::ExpiredContext { .. } => Self::Expired,
+            CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
+                Self::NotYetValid
+            }
+            CertificateError::UnknownIssuer => Self::UnknownIssuer,
+            // webpki reports a self-signed server certificate marked as a CA
+            // this way, before it looks at any trust anchor.
+            other if format!("{other:?}").contains("CaUsedAsEndEntity") => Self::UnknownIssuer,
+            other => Self::Other(format!("{other:?}")),
+        })
+    }
+
+    /// Certificate refusal behind an LDAP connection error, if there is one.
+    pub fn from_ldap(err: &LdapError) -> Option<Self> {
+        let LdapError::Io { source } = err else {
+            return None;
+        };
+        Self::from_tls(source.get_ref()?.downcast_ref::<rustls::Error>()?)
+    }
+}
+
+/// webpki hands names over in debug form, as `DnsName("a.b")`.
+fn plain_name(debug: &str) -> String {
+    debug
+        .strip_prefix("DnsName(\"")
+        .and_then(|n| n.strip_suffix("\")"))
+        .unwrap_or(debug)
+        .to_string()
+}
+
+/// SHA-256 of a certificate, written as `openssl x509 -fingerprint -sha256` does.
+pub fn fingerprint_sha256(cert: &CertificateDer<'_>) -> String {
+    Sha256::digest(cert.as_ref())
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Certificates in PEM text. Anything that does not parse as exactly one
+/// certificate is skipped, so no other data can slip in with it.
+pub fn certs_from_pem(pem: &[u8]) -> Vec<CertificateDer<'static>> {
+    CertificateDer::pem_slice_iter(pem)
+        .flatten()
+        .filter(|c| X509Certificate::from_der(c.as_ref()).is_ok_and(|(rest, _)| rest.is_empty()))
+        .collect()
+}
+
+/// True when the text holds a certificate that issued itself. SSSD accepts
+/// nothing less as the end of a chain.
+pub fn holds_root(pem: &str) -> bool {
+    certs_from_pem(pem.as_bytes()).iter().any(is_self_issued)
+}
+
+/// PEM text for one certificate.
+pub fn to_pem(cert: &CertificateDer<'_>) -> String {
+    let body = data_encoding::BASE64.encode(cert.as_ref());
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for start in (0..body.len()).step_by(64) {
+        pem.push_str(&body[start..body.len().min(start + 64)]);
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+/// True when a certificate names itself as its issuer.
+fn is_self_issued(cert: &CertificateDer<'_>) -> bool {
+    X509Certificate::from_der(cert.as_ref())
+        .is_ok_and(|(_, c)| c.subject().as_raw() == c.issuer().as_raw())
+}
+
+fn check_dates(cert: &CertificateDer<'_>, now: UnixTime) -> Result<(), rustls::Error> {
+    let bad = || rustls::Error::InvalidCertificate(CertificateError::BadEncoding);
+    let (_, parsed) = X509Certificate::from_der(cert.as_ref()).map_err(|_| bad())?;
+    let secs = i64::try_from(now.as_secs()).map_err(|_| bad())?;
+    let now = ASN1Time::from_timestamp(secs).map_err(|_| bad())?;
+    if now < parsed.validity().not_before {
+        return Err(CertificateError::NotValidYet.into());
+    }
+    if now > parsed.validity().not_after {
+        return Err(CertificateError::Expired.into());
+    }
+    Ok(())
+}
+
+/// The usual checks, plus one exception: a self-signed server certificate that
+/// is itself in the trust file. webpki refuses those when they are marked as a
+/// CA, which `openssl req -x509` does by default; SSSD accepts them.
+#[derive(Debug)]
+struct StoredCertVerifier {
+    webpki: Arc<WebPkiServerVerifier>,
+    stored: Vec<CertificateDer<'static>>,
+}
+
+impl StoredCertVerifier {
+    fn new(mut roots: RootCertStore, trusted: &[CertificateDer<'static>]) -> Result<Self, String> {
+        for cert in trusted {
+            let _ = roots.add(cert.clone());
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| format!("no usable certificate to verify against: {e}"))?;
+        let stored = trusted.iter().filter(|c| is_self_issued(c)).cloned().collect();
+        Ok(Self { webpki, stored })
+    }
+}
+
+impl ServerCertVerifier for StoredCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let refused = match self.webpki.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(ok) => return Ok(ok),
+            Err(e) => e,
+        };
+        if !self.stored.iter().any(|c| c.as_ref() == end_entity.as_ref()) {
+            return Err(refused);
+        }
+        check_dates(end_entity, now)?;
+        verify_server_name(&ParsedCertificate::try_from(end_entity)?, server_name)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.webpki.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.webpki.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.webpki.supported_verify_schemes()
+    }
+}
+
+fn config_with(verifier: Arc<dyn ServerCertVerifier>) -> Arc<ClientConfig> {
+    Arc::new(
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth(),
+    )
+}
+
+/// Client config trusting the system roots plus `trusted`.
+pub fn verifying_client_config(
+    trusted: &[CertificateDer<'static>],
+) -> Result<Arc<ClientConfig>, String> {
+    let verifier = StoredCertVerifier::new(SYSTEM_ROOTS.clone(), trusted)?;
+    Ok(config_with(Arc::new(verifier)))
+}
+
+/// What to do about the certificate a server presented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerTrust {
+    /// Verifies already; nothing to ask.
+    Trusted,
+    /// Would verify once the admin confirms this certificate.
+    NeedsConfirmation {
+        anchor: CertificateDer<'static>,
+        sha256: String,
+        /// The server certificate itself, not a CA that issued it.
+        is_server_cert: bool,
+    },
+    /// The server did not send its root, so the admin must supply the CA file.
+    NeedsCaFile,
+    /// Confirming would not help; the certificate must be fixed.
+    Refused(CertRefusal),
+}
+
+fn check_chain(
+    verifier: &StoredCertVerifier,
+    chain: &[CertificateDer<'static>],
+    host: &ServerName<'_>,
+    now: UnixTime,
+) -> Result<(), CertRefusal> {
+    let (leaf, rest) = chain
+        .split_first()
+        .ok_or_else(|| CertRefusal::Other("the server sent no certificate".into()))?;
+    match verifier.verify_server_cert(leaf, rest, host, &[], now) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(CertRefusal::from_tls(&e).unwrap_or_else(|| CertRefusal::Other(e.to_string()))),
+    }
+}
+
+/// Judges a presented chain against `roots` plus `trusted`. A certificate is
+/// offered for confirmation only if it is enough on its own, because SSSD
+/// reads nothing but the trust file.
+fn judge_chain(
+    roots: RootCertStore,
+    trusted: &[CertificateDer<'static>],
+    chain: &[CertificateDer<'static>],
+    host: &ServerName<'_>,
+    now: UnixTime,
+) -> ServerTrust {
+    let refusal = match StoredCertVerifier::new(roots, trusted) {
+        Ok(verifier) => match check_chain(&verifier, chain, host, now) {
+            Ok(()) => return ServerTrust::Trusted,
+            Err(refusal) => refusal,
+        },
+        // An empty trust store vouches for nothing.
+        Err(_) => CertRefusal::UnknownIssuer,
+    };
+    if refusal != CertRefusal::UnknownIssuer {
+        return ServerTrust::Refused(refusal);
+    }
+    let Some(position) = chain.iter().position(is_self_issued) else {
+        return ServerTrust::NeedsCaFile;
+    };
+    let anchor = chain[position].clone();
+    let alone = StoredCertVerifier::new(RootCertStore::empty(), std::slice::from_ref(&anchor))
+        .map_err(CertRefusal::Other)
+        .and_then(|verifier| check_chain(&verifier, chain, host, now));
+    match alone {
+        Ok(()) => ServerTrust::NeedsConfirmation {
+            sha256: fingerprint_sha256(&anchor),
+            anchor,
+            is_server_cert: position == 0,
+        },
+        Err(refusal) => ServerTrust::Refused(refusal),
+    }
+}
+
+/// Records the chain and lets the handshake finish. Only for `probe_server`,
+/// which sends nothing over the connection. The signature checks stay on, so
+/// the recorded certificate belongs to the server that answered.
+#[derive(Debug)]
+struct RecordingVerifier {
+    algorithms: WebPkiSupportedAlgorithms,
+    chain: Mutex<Vec<CertificateDer<'static>>>,
+}
+
+impl RecordingVerifier {
+    fn new() -> Self {
+        Self {
+            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            chain: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_chain(&self) -> Vec<CertificateDer<'static>> {
+        std::mem::take(&mut *self.chain.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
+impl ServerCertVerifier for RecordingVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let chain = std::iter::once(end_entity)
+            .chain(intermediates)
+            .map(|c| c.clone().into_owned())
+            .collect();
+        *self.chain.lock().unwrap_or_else(|p| p.into_inner()) = chain;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// Connects, reads the server's certificate and judges it. Sends no name and
+/// no password. Blocking: call it off the async runtime. Err means no TLS
+/// connection could be made.
+pub fn probe_server(
+    ldap_uri: &str,
+    start_tls: bool,
+    trusted: &[CertificateDer<'static>],
+) -> Result<ServerTrust, String> {
+    let host = crate::krb5::extract_host_from_uri(ldap_uri);
+    let name = ServerName::try_from(host.clone())
+        .map_err(|_| format!("'{host}' is not a name a certificate can carry"))?;
+    let recorder = Arc::new(RecordingVerifier::new());
+    let settings = LdapConnSettings::new()
+        .set_conn_timeout(Duration::from_secs(10))
+        .set_starttls(start_tls)
+        .set_config(config_with(recorder.clone()));
+    let connected = LdapConn::with_settings(settings, ldap_uri);
+    let chain = recorder.take_chain();
+    if chain.is_empty() {
+        return Err(match connected {
+            Ok(_) => "the connection is not encrypted".into(),
+            Err(e) => e.to_string(),
+        });
+    }
+    Ok(judge_chain(SYSTEM_ROOTS.clone(), trusted, &chain, &name, UnixTime::now()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+
+    const HOST: &str = "ldap.example.test";
+
+    fn params(name: &str, ca: bool) -> CertificateParams {
+        let mut p = CertificateParams::new(vec![name.to_string()]).unwrap();
+        p.distinguished_name.push(rcgen::DnType::CommonName, name);
+        if ca {
+            p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        }
+        p
+    }
+
+    fn self_signed(p: CertificateParams) -> CertificateDer<'static> {
+        p.self_signed(&KeyPair::generate().unwrap()).unwrap().der().clone()
+    }
+
+    /// Root, intermediate and server certificate, in that order.
+    fn chain() -> [CertificateDer<'static>; 3] {
+        let root =
+            CertifiedIssuer::self_signed(params("root.test", true), KeyPair::generate().unwrap())
+                .unwrap();
+        let inter = CertifiedIssuer::signed_by(
+            params("inter.test", true),
+            KeyPair::generate().unwrap(),
+            &root,
+        )
+        .unwrap();
+        let leaf = params(HOST, false)
+            .signed_by(&KeyPair::generate().unwrap(), &inter)
+            .unwrap();
+        [root.der().clone(), inter.der().clone(), leaf.der().clone()]
+    }
+
+    fn judge(
+        trusted: &[CertificateDer<'static>],
+        sent: &[CertificateDer<'static>],
+        host: &str,
+    ) -> ServerTrust {
+        let host = ServerName::try_from(host.to_string()).unwrap();
+        judge_chain(RootCertStore::empty(), trusted, sent, &host, UnixTime::now())
+    }
+
+    #[test]
+    fn private_ca_is_offered_as_its_root_then_trusted() {
+        let [root, inter, leaf] = chain();
+        let sent = [leaf, inter, root.clone()];
+        let ServerTrust::NeedsConfirmation { anchor, is_server_cert, .. } = judge(&[], &sent, HOST)
+        else {
+            panic!("the root should be offered");
+        };
+        assert_eq!(anchor, root);
+        assert!(!is_server_cert);
+        // Once stored, the server no longer has to send its root.
+        assert_eq!(judge(&[root], &sent[..2], HOST), ServerTrust::Trusted);
+    }
+
+    #[test]
+    fn pem_text_reads_back_as_the_same_certificate() {
+        let certs = chain();
+        let text: String = certs.iter().map(to_pem).collect();
+        assert_eq!(certs_from_pem(text.as_bytes()), certs);
+        assert!(text.lines().all(|l| l.len() <= 64));
+    }
+
+    #[test]
+    fn missing_root_asks_for_the_ca_file() {
+        let [_, inter, leaf] = chain();
+        assert_eq!(judge(&[], &[leaf, inter], HOST), ServerTrust::NeedsCaFile);
+    }
+
+    #[test]
+    fn missing_intermediate_is_not_trusted_even_with_the_root() {
+        let [root, _, leaf] = chain();
+        assert_ne!(judge(&[root], &[leaf], HOST), ServerTrust::Trusted);
+    }
+
+    #[test]
+    fn self_signed_certificate_is_accepted_once_stored() {
+        // Marked as a CA is what `openssl req -x509` makes by default.
+        for marked_as_ca in [true, false] {
+            let cert = self_signed(params(HOST, marked_as_ca));
+            let sent = [cert.clone()];
+            let ServerTrust::NeedsConfirmation { is_server_cert, .. } = judge(&[], &sent, HOST)
+            else {
+                panic!("self-signed certificate should be offered (CA: {marked_as_ca})");
+            };
+            assert!(is_server_cert);
+            assert_eq!(judge(&[cert], &sent, HOST), ServerTrust::Trusted);
+        }
+    }
+
+    #[test]
+    fn storing_one_self_signed_certificate_trusts_no_other() {
+        let stored = self_signed(params(HOST, true));
+        let other = self_signed(params(HOST, true));
+        assert_ne!(judge(&[stored], &[other], HOST), ServerTrust::Trusted);
+    }
+
+    #[test]
+    fn stored_certificate_still_needs_the_right_name_and_dates() {
+        let cert = self_signed(params(HOST, true));
+        assert!(matches!(
+            judge(std::slice::from_ref(&cert), std::slice::from_ref(&cert), "other.example.test"),
+            ServerTrust::Refused(CertRefusal::WrongName { .. })
+        ));
+        for marked_as_ca in [true, false] {
+            let mut old = params(HOST, marked_as_ca);
+            old.not_after = rcgen::date_time_ymd(2020, 1, 1);
+            let old = self_signed(old);
+            assert_eq!(
+                judge(std::slice::from_ref(&old), std::slice::from_ref(&old), HOST),
+                ServerTrust::Refused(CertRefusal::Expired)
+            );
+        }
+    }
+
+    #[test]
+    fn fingerprint_matches_the_openssl_format() {
+        let print = fingerprint_sha256(&CertificateDer::from(b"abc".to_vec()));
+        assert!(print.starts_with("BA:78:16:BF:"));
+        assert_eq!(print.len(), 32 * 3 - 1);
+    }
+}

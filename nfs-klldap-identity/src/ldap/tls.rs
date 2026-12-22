@@ -3,6 +3,9 @@
 use std::sync::Arc;
 
 use ldap3::LdapConnSettings;
+use rustls::pki_types::CertificateDer;
+
+use super::trust::{certs_from_pem, verifying_client_config};
 
 /// (no_tls_verify, start_tls) from [sssd] TLS fields and ldap_uri scheme.
 /// A custom CA cert means "verify against it" unless reqcert=never explicitly opts out.
@@ -25,27 +28,26 @@ pub fn ldap_tls_policy(
 
 /// rustls ClientConfig trusting the system roots plus the PEM certs in `cacert_path`.
 fn client_config_with_cacert(cacert_path: &str) -> std::io::Result<Arc<rustls::ClientConfig>> {
-    let mut store = rustls::RootCertStore::empty();
-    for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = store.add(cert);
-    }
-    let pem = std::fs::read(cacert_path)?;
-    let mut added = 0usize;
-    for cert in rustls_pemfile::certs(&mut pem.as_slice()).flatten() {
-        if store.add(cert).is_ok() {
-            added += 1;
-        }
-    }
-    if added == 0 {
+    let trusted = certs_from_pem(&std::fs::read(cacert_path)?);
+    if trusted.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("no usable PEM certificates in {cacert_path}"),
         ));
     }
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(store)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
+    verifying_client_config(&trusted).map_err(std::io::Error::other)
+}
+
+/// Verifying settings that trust the system roots plus `trusted`, for a
+/// certificate that is not stored in a file yet.
+pub fn ldap_conn_settings_trusting(
+    start_tls: bool,
+    trusted: &[CertificateDer<'static>],
+) -> Result<LdapConnSettings, String> {
+    Ok(LdapConnSettings::new()
+        .set_conn_timeout(std::time::Duration::from_secs(10))
+        .set_starttls(start_tls)
+        .set_config(verifying_client_config(trusted)?))
 }
 
 /// LdapConnSettings honoring the shared policy; loads the custom CA when verifying.
@@ -61,15 +63,21 @@ pub fn ldap_conn_settings(
         s = s.set_starttls(true);
     }
     if no_tls_verify {
-        s = s.set_no_tls_verify(true);
-    } else if let Some(ca) = tls_cacert.filter(|c| !c.trim().is_empty()) {
+        return s.set_no_tls_verify(true);
+    }
+    if let Some(ca) = tls_cacert.filter(|c| !c.trim().is_empty()) {
         match client_config_with_cacert(ca) {
-            Ok(cfg) => s = s.set_config(cfg),
+            Ok(cfg) => return s.set_config(cfg),
             Err(e) => eprintln!(
                 "WARN [nfs-klldap-identity] ldap_tls_cacert '{ca}' unusable ({e}); \
                  falling back to system trust roots"
             ),
         }
+    }
+    // ldap3's own default drops every system root when a single one is
+    // unreadable. With no roots at all its default still refuses the server.
+    if let Ok(cfg) = verifying_client_config(&[]) {
+        s = s.set_config(cfg);
     }
     s
 }

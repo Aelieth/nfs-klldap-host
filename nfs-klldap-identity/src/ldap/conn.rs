@@ -1,0 +1,204 @@
+//! One search on one bound connection, and what may follow a failure.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry, SearchResult};
+
+#[derive(Debug, Clone)]
+pub(super) struct SearchRequest {
+    pub base: String,
+    pub scope: Scope,
+    pub filter: String,
+    pub attrs: Vec<String>,
+}
+
+/// Why a search gave no entries.
+#[derive(Debug, Clone)]
+pub(super) struct SearchError {
+    pub message: String,
+    /// The server answered with an error code, so it is up and another base may
+    /// work. False means there was no usable answer at all.
+    pub rejected: bool,
+}
+
+/// A bound connection; tests also have one into a FakeDirectory, numbered by
+/// the server start it was made in.
+pub(super) enum Conn {
+    Ldap(Box<LdapConn>),
+    #[cfg(any(test, feature = "test-support"))]
+    Fake(u64),
+}
+
+impl Conn {
+    pub fn close(self) {
+        match self {
+            Conn::Ldap(mut c) => {
+                let _ = c.unbind();
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Conn::Fake(_) => {}
+        }
+    }
+}
+
+/// Where a search gets its connection.
+pub(super) enum Start {
+    Pooled(Conn),
+    Fresh(LdapConnSettings),
+}
+
+/// How one attempt ended.
+pub(super) enum Outcome {
+    Answered(Vec<SearchEntry>, Conn),
+    /// An error code for the search. The connection is still good, so a
+    /// refused search does not cost a bind the next time.
+    Rejected(String, Conn),
+    /// The server refused the credentials. Never retried on the spot.
+    BindRefused(String),
+    /// The connection failed; a fresh one may work.
+    Broken(String),
+    /// No answer in time; a retry would only wait again.
+    Stalled(String),
+}
+
+/// Result codes that say "not now" rather than "not you".
+fn is_passing_trouble(rc: u32) -> bool {
+    // operationsError, busy, unavailable, other.
+    matches!(rc, 1 | 51 | 52 | 80)
+}
+
+/// Binds when needed, then searches. Runs on the caller's worker thread;
+/// `did_bind` is set once a bind is sent.
+pub(super) fn run_search(
+    start: Start,
+    uri: &str,
+    bind_dn: &str,
+    bind_pw: &str,
+    request: SearchRequest,
+    did_bind: &AtomicBool,
+) -> Outcome {
+    let mut ldap = match start {
+        Start::Pooled(Conn::Ldap(c)) => c,
+        #[cfg(any(test, feature = "test-support"))]
+        Start::Pooled(Conn::Fake(_)) => {
+            return Outcome::Broken("fake connection outside a FakeDirectory".into())
+        }
+        Start::Fresh(settings) => {
+            let mut fresh = match LdapConn::with_settings(settings, uri) {
+                Ok(c) => c,
+                Err(e) => return Outcome::Broken(format!("connect: {e}")),
+            };
+            did_bind.store(true, Ordering::Relaxed);
+            match fresh.simple_bind(bind_dn, bind_pw) {
+                Ok(res) if res.rc == 0 => Box::new(fresh),
+                Ok(res) if is_passing_trouble(res.rc) => {
+                    return Outcome::Broken(format!("bind: {res}"))
+                }
+                Ok(res) => return Outcome::BindRefused(format!("bind refused: {res}")),
+                Err(e) => return Outcome::Broken(format!("bind: {e}")),
+            }
+        }
+    };
+
+    match ldap.search(&request.base, request.scope, &request.filter, request.attrs) {
+        Ok(SearchResult(entries, res)) if res.rc == 0 => Outcome::Answered(
+            entries.into_iter().map(SearchEntry::construct).collect(),
+            Conn::Ldap(ldap),
+        ),
+        // busy, unavailable.
+        Ok(SearchResult(_, res)) if matches!(res.rc, 51 | 52) => {
+            let _ = ldap.unbind();
+            Outcome::Broken(format!("search: {res}"))
+        }
+        // Any other code, sizeLimitExceeded included: a partial list is no list.
+        Ok(SearchResult(_, res)) => {
+            Outcome::Rejected(format!("search: {res}"), Conn::Ldap(ldap))
+        }
+        Err(e) => {
+            let _ = ldap.unbind();
+            Outcome::Broken(format!("search: {e}"))
+        }
+    }
+}
+
+/// Waits after each refused bind in a row. A directory policy (lockout, login
+/// hours, allowed networks) looks exactly like a wrong password, and asking
+/// again at once is what locks an account.
+const BIND_RETRY_SECS: [u64; 3] = [60, 300, 900];
+
+/// A refused bind, remembered so that no caller repeats it too soon.
+#[derive(Debug)]
+pub(super) struct BindRefusal {
+    creds: u64,
+    refusals: usize,
+    retry_at: Instant,
+    message: String,
+}
+
+impl BindRefusal {
+    pub fn after(previous: Option<&Self>, creds: u64, message: &str, now: Instant) -> Self {
+        let refusals = previous.filter(|p| p.creds == creds).map_or(1, |p| p.refusals + 1);
+        let step = (refusals - 1).min(BIND_RETRY_SECS.len() - 1);
+        Self {
+            creds,
+            refusals,
+            retry_at: now + Duration::from_secs(BIND_RETRY_SECS[step]),
+            message: message.to_string(),
+        }
+    }
+
+    /// The reason not to bind now. None lets this caller try, and holds back
+    /// the others until its answer is in.
+    pub fn hold_back(&mut self, creds: u64, now: Instant) -> Option<String> {
+        if self.creds != creds {
+            return None;
+        }
+        if now < self.retry_at {
+            let secs = self.retry_at.saturating_duration_since(now).as_secs();
+            return Some(format!("{}; next try in {secs}s", self.message));
+        }
+        self.retry_at = now + Duration::from_secs(BIND_RETRY_SECS[0]);
+        None
+    }
+}
+
+/// Tells credentials apart, so a corrected password is tried at once.
+pub(super) fn creds_key(bind_dn: &str, bind_pw: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    (bind_dn, bind_pw).hash(&mut h);
+    h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_bind_waits_longer_each_time() {
+        let key = creds_key("cn=svc", "wrong");
+        let mut now = Instant::now();
+        let mut refusal: Option<BindRefusal> = None;
+        for wait in [60, 300, 900, 900] {
+            let mut next = BindRefusal::after(refusal.as_ref(), key, "bind refused", now);
+            let early = now + Duration::from_secs(wait - 1);
+            assert!(next.hold_back(key, early).is_some(), "must wait {wait}s");
+            now += Duration::from_secs(wait);
+            assert!(next.hold_back(key, now).is_none(), "may retry after {wait}s");
+            assert!(next.hold_back(key, now).is_some(), "one caller retries, not all");
+            refusal = Some(next);
+        }
+    }
+
+    #[test]
+    fn corrected_password_is_tried_at_once() {
+        let now = Instant::now();
+        let wrong = creds_key("cn=svc", "wrong");
+        let right = creds_key("cn=svc", "right");
+        let mut refusal = BindRefusal::after(None, wrong, "bind refused", now);
+        assert!(refusal.hold_back(wrong, now).is_some());
+        assert!(refusal.hold_back(right, now).is_none());
+    }
+}

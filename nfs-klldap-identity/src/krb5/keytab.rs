@@ -28,6 +28,70 @@ pub fn parse_klist_nfs_principals(stdout: &str) -> Vec<String> {
     found
 }
 
+/// Realms of the nfs/ entries in a keytab, spelled as in the file; of all
+/// entries when none is for nfs/. Empty when the file cannot be read.
+pub fn read_keytab_realms(keytab_path: &Path) -> Vec<String> {
+    let entries = std::fs::read(keytab_path)
+        .map(|bytes| keytab_principals(&bytes))
+        .unwrap_or_default();
+    let realms_of = |only_nfs: bool| {
+        let mut realms: Vec<String> = entries
+            .iter()
+            .filter(|(name, _)| !only_nfs || name.split('/').next() == Some("nfs"))
+            .map(|(_, realm)| realm.clone())
+            .collect();
+        realms.sort();
+        realms.dedup();
+        realms
+    };
+    let nfs = realms_of(true);
+    if nfs.is_empty() {
+        realms_of(false)
+    } else {
+        nfs
+    }
+}
+
+/// (principal without realm, realm) of every entry in a version 5.2 keytab,
+/// never the keys. Stops at the first entry that does not fit the file.
+pub fn keytab_principals(bytes: &[u8]) -> Vec<(String, String)> {
+    fn text(entry: &[u8], at: &mut usize) -> Option<String> {
+        let len = u16::from_be_bytes(entry.get(*at..*at + 2)?.try_into().ok()?) as usize;
+        let value = entry.get(*at + 2..*at + 2 + len)?;
+        *at += 2 + len;
+        String::from_utf8(value.to_vec()).ok()
+    }
+    fn principal(entry: &[u8]) -> Option<(String, String)> {
+        // A 16-bit component count, the realm, then the components.
+        let count = u16::from_be_bytes(entry.get(..2)?.try_into().ok()?);
+        let mut at = 2;
+        let realm = text(entry, &mut at)?;
+        let parts = (0..count)
+            .map(|_| text(entry, &mut at))
+            .collect::<Option<Vec<_>>>()?;
+        (!parts.is_empty()).then(|| (parts.join("/"), realm))
+    }
+    let mut found = Vec::new();
+    let Some(mut rest) = bytes.strip_prefix(&[5, 2]) else {
+        return found;
+    };
+    while let Some((size, after)) = rest.split_first_chunk::<4>() {
+        let size = i32::from_be_bytes(*size);
+        // A negative size marks a deleted entry of that length.
+        let Some(entry) = after.get(..size.unsigned_abs() as usize) else {
+            break;
+        };
+        rest = &after[entry.len()..];
+        if size > 0 {
+            found.extend(principal(entry));
+        }
+        if size == 0 {
+            break;
+        }
+    }
+    found
+}
+
 /// Extract host portion from nfs/<host>@REALM principals.
 pub fn parse_klist_nfs_hosts(stdout: &str) -> Vec<String> {
     let mut hosts: Vec<String> = parse_klist_nfs_principals(stdout)
@@ -158,6 +222,52 @@ fn principal_matches_host(principal: &str, expected_host: &str, expected_realm: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One keytab entry with a dummy key.
+    fn entry(realm: &str, names: &[&str]) -> Vec<u8> {
+        let mut e = (names.len() as u16).to_be_bytes().to_vec();
+        for part in std::iter::once(&realm).chain(names) {
+            e.extend((part.len() as u16).to_be_bytes());
+            e.extend(part.as_bytes());
+        }
+        // Name type, time, key version, key type, key length, key.
+        e.extend([0, 0, 0, 3, 0, 0, 0, 0, 2, 0, 18, 0, 4, 1, 2, 3, 4]);
+        let mut out = (e.len() as i32).to_be_bytes().to_vec();
+        out.extend(e);
+        out
+    }
+
+    fn realms(entries: &[Vec<u8>]) -> Vec<String> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [vec![5, 2], entries.concat()].concat()).unwrap();
+        read_keytab_realms(file.path())
+    }
+
+    #[test]
+    fn realm_is_read_from_the_nfs_entries_as_spelled() {
+        assert_eq!(
+            realms(&[
+                entry("OTHER.TEST", &["host", "nas"]),
+                entry("home.Lan", &["nfs", "nas.home.lan"]),
+                entry("home.Lan", &["nfs", "nas"]),
+            ]),
+            ["home.Lan"]
+        );
+        assert_eq!(realms(&[entry("ONLY.HOST", &["host", "nas"])]), ["ONLY.HOST"]);
+    }
+
+    #[test]
+    fn deleted_and_cut_off_entries_do_no_harm() {
+        let mut deleted = entry("GONE.TEST", &["nfs", "nas"]);
+        let size = i32::from_be_bytes(deleted[..4].try_into().unwrap());
+        deleted[..4].copy_from_slice(&(-size).to_be_bytes());
+        let kept = entry("KEPT.TEST", &["nfs", "nas"]);
+        let mut cut = entry("CUT.TEST", &["nfs", "nas"]);
+        cut.truncate(12);
+        assert_eq!(realms(&[deleted, kept, cut]), ["KEPT.TEST"]);
+        assert!(realms(&[vec![0x7f, 0xff, 0xff, 0xff, 1]]).is_empty());
+        assert!(read_keytab_realms(Path::new("/nonexistent/keytab")).is_empty());
+    }
 
     const KLIST_K: &str = r#"Keytab name: FILE:/etc/krb5.keytab
 KVNO Principal

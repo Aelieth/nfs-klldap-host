@@ -1,5 +1,7 @@
 //! Pure directive builders for ACL/NOACL. Explicit branches.
 
+use std::borrow::Cow;
+
 use crate::{
     compute_read_access_policy_emit, EffectiveShareFlags, FsCapabilities, ReadAccessPolicyEmit,
 };
@@ -16,6 +18,34 @@ pub fn sanitize_name(s: &str) -> String {
         .collect()
 }
 
+/// True when Ganesha 9.13 reads the value as one unquoted path or word.
+/// The rules are PATHNAME, LONGPATH and TOKEN_CHARS in its conf_lex.l.
+fn is_unquoted_value(v: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    if let Some(rest) = v.strip_prefix('/') {
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        return v == "/" || rest.split('/').all(|seg| !seg.is_empty() && seg.chars().all(plain));
+    }
+    v.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && v.chars().all(plain)
+}
+
+/// Escapes text placed between double quotes in ganesha.conf.
+pub(super) fn escape_double_quoted(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Returns a ganesha.conf value unchanged when it reads correctly unquoted.
+/// Other values are quoted, and single quotes take the text literally.
+pub(super) fn ganesha_value(v: &str) -> Cow<'_, str> {
+    if is_unquoted_value(v.trim()) {
+        Cow::Borrowed(v)
+    } else if !v.contains('\'') {
+        Cow::Owned(format!("'{v}'"))
+    } else {
+        Cow::Owned(format!("\"{}\"", escape_double_quoted(v)))
+    }
+}
+
 pub fn derive_export_id(name: &str, base: u16) -> u16 {
     let mut h: u32 = 0x811c9dc5;
     for b in name.as_bytes() {
@@ -28,7 +58,9 @@ pub fn derive_export_id(name: &str, base: u16) -> u16 {
 }
 
 pub fn fragment_basename(index: usize, name: &str) -> String {
-    format!("{:02}-{}.conf", index + 10, sanitize_name(name))
+    // Ganesha %include takes ASCII file names only.
+    let safe = sanitize_name(name).replace(|c: char| !c.is_ascii(), "-");
+    format!("{:02}-{safe}.conf", index + 10)
 }
 
 pub fn export_fs_directives(
@@ -90,5 +122,25 @@ pub fn export_read_access_line(share: &crate::Share, eff: &EffectiveShareFlags) 
 }
 
 pub fn export_pseudo_line(pseudo: &str) -> String {
-    format!("    Pseudo = {};\n", pseudo)
+    format!("    Pseudo = {};\n", ganesha_value(pseudo))
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::ganesha_value;
+
+    #[test]
+    fn unquoted_values_are_left_as_written() {
+        for v in ["/", "/a", "/a/", "/export/tank-1/a.b_c", "EXAMPLE.ORG", "example.org"] {
+            assert_eq!(ganesha_value(v), v);
+        }
+    }
+
+    #[test]
+    fn other_values_are_quoted() {
+        for v in ["/a b", "/a;b", "/a#b", "/a{b}", "/a,b", "/a//b", "/a*", "/caf\u{e9}", "3M.COM"] {
+            assert_eq!(ganesha_value(v), format!("'{v}'"));
+        }
+        assert_eq!(ganesha_value(r#"/a'b"c\d"#), r#""/a'b\"c\\d""#);
+    }
 }

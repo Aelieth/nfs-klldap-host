@@ -393,10 +393,15 @@ pub fn serve_path_posix_acl_write_probe(dir: &Path) -> Option<bool> {
     let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let probe = dir.join(format!(".nfs-klldap-aclprobe-{}-{}", std::process::id(), seq));
     reap_stale_probe_files(dir);
-    if std::fs::File::create(&probe).is_err() {
+    // Always a new file: a name that is already taken, by a link or anything
+    // else, makes the probe inconclusive.
+    let Ok(file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) else {
         return None;
-    }
-    let verdict = write_probe_round_trip(&probe);
+    };
+    // The tools get the open file, not its name, so they reach this one only.
+    let handle = format!("/proc/{}/fd/{}", std::process::id(), std::os::fd::AsRawFd::as_raw_fd(&file));
+    let verdict = write_probe_round_trip(Path::new(&handle));
+    drop(file);
     let _ = std::fs::remove_file(&probe);
     verdict
 }
@@ -521,6 +526,13 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert!(leftovers.is_empty(), "probe file must be cleaned up");
+    }
+
+    #[test]
+    fn write_probe_leaves_nothing_behind() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _ = serve_path_posix_acl_write_probe(tmp.path());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]

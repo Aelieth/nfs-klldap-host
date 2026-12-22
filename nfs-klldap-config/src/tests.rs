@@ -42,6 +42,7 @@ impl Drop for EnvGuard {
 fn clean_core_env() -> Vec<EnvGuard> {
     let vars = [
         "NFS_KLLDAP_LDAP_URI",
+        "NFS_KLLDAP_KLLDAP_WEB_URL",
         "NFS_KLLDAP_SSSD_LDAP_DEFAULT_BIND_DN",
         "NFS_KLLDAP_SSSD_LDAP_DEFAULT_AUTHTOK",
         "NFS_KLLDAP_LLDAP_USER",

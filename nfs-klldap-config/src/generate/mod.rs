@@ -17,6 +17,7 @@ mod directives;
 mod fragments;
 
 pub(crate) use directives::fragment_basename;
+use directives::{escape_double_quoted, ganesha_value};
 pub use avahi::write_avahi_services;
 pub use fragments::write_export_fragments;
 
@@ -26,6 +27,9 @@ pub use fragments::write_export_fragments;
 
 pub fn generate_all(cfg: &NfsKlldapConfig, paths: &GenerationPaths) -> Result<(), ConfigError> {
     fs::create_dir_all(&paths.exports_dir)?;
+    if let Some(pem) = &cfg.sssd.ldap_tls_certificate {
+        write_trusted_certificate(pem, &crate::config::trusted_certificate_path())?;
+    }
     write_sssd_conf(cfg, &paths.sssd_conf)?;
     write_krb5_conf(cfg, &paths.krb5_conf)?;
     write_idmap_conf(cfg, &paths.idmap_conf)?;
@@ -36,13 +40,39 @@ pub fn generate_all(cfg: &NfsKlldapConfig, paths: &GenerationPaths) -> Result<()
     Ok(())
 }
 
+/// Writes the confirmed certificate and the system's own for SSSD.
+/// SSSD reads this file only, so a later public certificate needs them too.
+fn write_trusted_certificate(pem: &str, out: &Path) -> Result<(), ConfigError> {
+    let mut all = format!("{}\n", pem.trim());
+    all.push_str(&fs::read_to_string("/etc/ssl/certs/ca-certificates.crt").unwrap_or_default());
+    if let Some(dir) = out.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    crate::atomic_write(out, all.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(out, fs::Permissions::from_mode(0o644))?;
+    }
+    Ok(())
+}
+
 fn write_sssd_conf(cfg: &NfsKlldapConfig, out: &Path) -> Result<(), ConfigError> {
+    if cfg.standalone {
+        // A file left from directory mode would still be picked up.
+        return match fs::remove_file(out) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
     let realm = cfg.effective_realm();
     let search_base = cfg
         .sssd
         .ldap_search_base
         .clone()
         .filter(|v| !v.trim().is_empty())
+        // The keytab's realm can be another domain, so prefer the user base.
+        .or_else(|| cfg.sssd.ldap_user_search_base.clone())
         .unwrap_or_else(|| format!("dc={}", realm.to_lowercase().replace('.', ",dc=")));
 
     let inputs = sssd_resolver_inputs(&cfg.ldap_uri, &cfg.sssd, &realm);
@@ -118,12 +148,7 @@ entry_negative_timeout = {entry_negative_timeout}
         &mapping,
     ));
 
-    crate::atomic_write(out, content.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(out, fs::Permissions::from_mode(0o600))?;
-    }
+    crate::persist::atomic_write_secret(out, content.as_bytes())?;
     Ok(())
 }
 
@@ -278,11 +303,8 @@ access_provider = {access}"#,
                 "\nldap_tls_reqcert = {}", v.trim()));
         }
     }
-    if let Some(v) = &s.ldap_tls_cacert {
-        if !v.trim().is_empty() {
-            out.push_str(&format!(
-                "\nldap_tls_cacert = {}", v.trim()));
-        }
+    if let Some(file) = s.tls_ca_file() {
+        out.push_str(&format!("\nldap_tls_cacert = {file}"));
     }
     if let Some(v) = s.ldap_id_use_start_tls {
         out.push_str(&format!(
@@ -329,11 +351,19 @@ access_provider = {access}"#,
     out
 }
 
+const STANDALONE_KRB5_CONF: &str = r#"[libdefaults]
+    dns_lookup_kdc = false
+    rdns = false
+"#;
+
 fn write_krb5_conf(cfg: &NfsKlldapConfig, out: &Path) -> Result<(), ConfigError> { 
     let realm = cfg.effective_realm();
     let kdc_host = crate::extract_host_from_uri(&cfg.ldap_uri);
 
-    let content = format!(
+    let content = if cfg.standalone {
+        STANDALONE_KRB5_CONF.to_string()
+    } else {
+        format!(
         r#"[libdefaults]
     default_realm = {realm}
     dns_lookup_realm = false
@@ -356,7 +386,8 @@ fn write_krb5_conf(cfg: &NfsKlldapConfig, out: &Path) -> Result<(), ConfigError>
         realm = realm,
         realm_lower = realm.to_lowercase(),
         kdc_host = kdc_host,
-    );
+        )
+    };
 
     crate::atomic_write(out, content.as_bytes())?;
     #[cfg(unix)]
@@ -388,15 +419,31 @@ use-machine-creds=0
 /// Writes /etc/idmapd.conf with Domain from effective_realm and GSS nsswitch.
 fn write_idmap_conf(cfg: &NfsKlldapConfig, out: &Path) -> Result<(), ConfigError> {
     let realm = cfg.nfsv4_domain();
+    let spelled = cfg.effective_realm();
+    let local_realms = if spelled == realm {
+        realm.clone()
+    } else {
+        format!("{realm},{spelled}")
+    };
 
-    let content = format!(
+    let content = if cfg.standalone {
+        format!(
+            "[General]\nVerbosity = 0\nDomain = {realm}\n\n\
+             [Mapping]\nNobody-User = {}\nNobody-Group = {}\n\n\
+             [Translation]\nMethod = {}\n",
+            constants::IDMAPD_NOBODY_USER,
+            constants::IDMAPD_NOBODY_GROUP,
+            constants::IDMAPD_TRANSLATION_METHOD,
+        )
+    } else {
+        format!(
         r#"# GENERATED by nfs-klldap-config — do not edit (source: nfs-klldap.conf)
 # Routes user@REALM via nsswitch + getpwnam (nss_wrapper/sssd) for krb5*.
 
 [General]
 Verbosity = 0
 Domain = {realm}
-Local-Realms = {realm}
+Local-Realms = {local_realms}
 
 [Mapping]
 Nobody-User = {nobody_u}
@@ -412,7 +459,8 @@ GSS-Methods = {gss}
         nobody_g = constants::IDMAPD_NOBODY_GROUP,
         method = constants::IDMAPD_TRANSLATION_METHOD,
         gss = constants::IDMAPD_GSS_METHODS,
-    );
+        )
+    };
 
     crate::atomic_write(out, content.as_bytes())?;
     #[cfg(unix)]
@@ -434,18 +482,28 @@ fn ganesha_debug_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Standalone output drops the comments and the principal setting.
+fn without_directory_text(conf: &str) -> String {
+    conf.lines()
+        .filter(|l| !l.trim_start().starts_with('#') && !l.contains("Root_Kerberos_Principal"))
+        .map(|l| l.split("  #").next().unwrap_or(l))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
 fn write_ganesha_main(
     cfg: &NfsKlldapConfig,
     out: &Path,
     exports_dir: &Path,
 ) -> Result<(), ConfigError> {
-    let sec = &cfg.ganesha.default_security;
+    let sec = cfg.effective_default_security();
     let realm = cfg.nfsv4_domain();
 
     let includes: String = cfg
         .shares
         .iter()
         .enumerate()
+        .filter(|(_, s)| cfg.share_is_exported(s))
         .map(|(i, s)| {
             let name = fragment_basename(i, &s.name);
             format!("%include {}/{}\n", exports_dir.display(), name)
@@ -516,6 +574,21 @@ fn write_ganesha_main(
         ""
     };
 
+    let krb5_body = if cfg.standalone {
+        "    Active_krb5 = FALSE;\n".to_string()
+    } else {
+        let keytab = std::env::var("NFS_KLLDAP_KEYTAB_PATH")
+            .ok()
+            .and_then(|s| s.trim().split(['\r', '\n']).next().map(|l| l.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .map(|s| escape_double_quoted(&s))
+            .unwrap_or_else(|| "/etc/krb5.keytab".to_string());
+        format!(
+            "    PrincipalName = \"nfs\";\n    KeytabPath = \"{keytab}\";\n    \
+             Active_krb5 = TRUE;\n"
+        )
+    };
+
     let mut content = format!(
         r#"NFS_CORE_PARAM {{
     Protocols = {core_proto};
@@ -553,10 +626,7 @@ DIRECTORY_SERVICES {{
 }}
 
 NFS_KRB5 {{
-    PrincipalName = "nfs";
-    KeytabPath = "{keytab}";
-    Active_krb5 = TRUE;
-}}
+{krb5_body}}}
 
 NFSV4 {{
     Only_Numeric_Owners = true;
@@ -579,7 +649,7 @@ EXPORT_DEFAULTS {{
     Attr_Expiration_Time = {attr_expiry};
 }}
 "#,
-        realm = realm,
+        realm = ganesha_value(&realm),
         sec = sec,
         attr_expiry = attr_expiry,
         proto = constants::GANESHA_PROTOCOLS,
@@ -597,12 +667,12 @@ EXPORT_DEFAULTS {{
         mtrim_mb = malloc_trim_mb,
         neg_cache = negative_cache,
         recovery_root = constants::GANESHA_RECOVERY_ROOT,
-        keytab = std::env::var("NFS_KLLDAP_KEYTAB_PATH")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/etc/krb5.keytab".to_string()),
+        krb5_body = krb5_body,
     );
+
+    if cfg.standalone {
+        content = without_directory_text(&content);
+    }
 
     if ganesha_debug_enabled() {
         // Ganesha 9.13 has no RPCSEC_GSS LOG component; DISPATCH covers GSS.
@@ -642,4 +712,354 @@ EXPORT_DEFAULTS {{
 
     crate::atomic_write(out, content.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod value_output_tests {
+    use super::*;
+    use crate::{Share, SssdSection};
+    use std::path::PathBuf;
+
+    fn generate(cfg: &mut NfsKlldapConfig, dir: &Path) -> GenerationPaths {
+        cfg.validate_and_derive().expect("valid");
+        let paths = GenerationPaths {
+            sssd_conf: dir.join("sssd.conf"),
+            krb5_conf: dir.join("krb5.conf"),
+            ganesha_conf: dir.join("ganesha.conf"),
+            exports_dir: dir.join("exports.d"),
+            idmap_conf: dir.join("idmapd.conf"),
+            nfs_conf: dir.join("nfs.conf"),
+            avahi_services_dir: dir.join("avahi-services"),
+        };
+        generate_all(cfg, &paths).expect("generate");
+        paths
+    }
+
+    fn config(name: &str, container_path: &str, password: &str) -> NfsKlldapConfig {
+        NfsKlldapConfig {
+            ldap_uri: "ldaps://klldap.example.org:6360".into(),
+            sssd: SssdSection {
+                ldap_default_bind_dn: "uid=svc+nfs,ou=people,dc=example,dc=org".into(),
+                ldap_default_authtok: password.into(),
+                ..Default::default()
+            },
+            shares: vec![Share {
+                name: name.into(),
+                host_path: PathBuf::from("/srv/data"),
+                container_path: container_path.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unusual_1_0_values_generate_unchanged_output() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let password = r#"p@ss ;#{}[]="'\ $word"#;
+        let mut cfg = config("Movies_v2.old", "/export/tank-1/My.Movies_v2/", password);
+        cfg.shares[0].pseudo_path = Some("/media/movies-4k".into());
+        let paths = generate(&mut cfg, tmp.path());
+
+        let sssd = fs::read_to_string(&paths.sssd_conf).unwrap();
+        assert!(sssd.contains(&format!("\nldap_default_authtok = {password}\n")));
+        let export = fs::read_to_string(paths.exports_dir.join("10-Movies_v2-old.conf")).unwrap();
+        assert!(export.contains("\n    Path = /export/tank-1/My.Movies_v2/;\n"), "{export}");
+        assert!(export.contains("\n    Pseudo = /media/movies-4k;\n"), "{export}");
+        let main = fs::read_to_string(&paths.ganesha_conf).unwrap();
+        assert!(main.contains("\n    DomainName = EXAMPLE.ORG;\n"), "{main}");
+        assert!(main.contains("KeytabPath = \""), "{main}");
+    }
+
+    #[test]
+    fn values_outside_the_unquoted_set_are_quoted() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config("Caf\u{e9} #1; {new}", "/export/My Movies", "secret");
+        cfg.shares[0].pseudo_path = Some("/it's here".into());
+        let paths = generate(&mut cfg, tmp.path());
+
+        let export = fs::read_to_string(paths.exports_dir.join("10-Caf---1---new-.conf")).unwrap();
+        assert!(export.contains("\n    Path = '/export/My Movies';\n"), "{export}");
+        assert!(export.contains("\n    Pseudo = \"/it's here\";\n"), "{export}");
+    }
+
+    const NFS_1_0: &str = r#"# GENERATED by nfs-klldap-config — do not edit (source: nfs-klldap.conf)
+[general]
+pipefs-directory=/run/rpc_pipefs
+
+[gssd]
+use-machine-creds=0
+"#;
+
+    /// Everything above the ignored-attributes comment block.
+    const SSSD_1_0: &str = r#"# GENERATED by nfs-klldap-config — do not edit (source: nfs-klldap.conf)
+# Realm: EXAMPLE.ORG | domain: default | auth: ldap | enumerate: false
+
+[sssd]
+config_file_version = 2
+services = nss, pam
+domains = default
+
+[nss]
+filter_users = root
+filter_groups = root
+
+[domain/default]
+id_provider = ldap
+auth_provider = ldap
+ldap_uri = ldaps://klldap.example.org:6360
+ldap_search_base = dc=example,dc=org
+ldap_default_bind_dn = uid=svc+nfs,ou=people,dc=example,dc=org
+ldap_default_authtok = secret
+cache_credentials = true
+# SSSD entry cache timeouts from nfs-klldap.conf (defaults below)
+entry_cache_timeout = 180
+entry_negative_timeout = 60
+ldap_user_search_base = dc=example,dc=org
+ldap_user_search_scope = sub
+ldap_user_object_class = posixAccount
+ldap_user_name = uid
+ldap_user_uid_number = uidNumber
+ldap_user_gid_number = gidNumber
+ldap_user_home_directory = homeDirectory
+ldap_user_shell = loginShell
+
+ldap_group_search_base = dc=example,dc=org
+ldap_group_search_scope = sub
+ldap_group_object_class = posixGroup
+ldap_group_name = cn
+ldap_group_gid_number = gidNumber
+# For KLLDAP + rfc2307bis we recommend "member" (DNs) or "uniqueMember\"
+# Defaults to "member" when kllldap_ignored_attributes is active.
+ldap_group_member = member
+
+ldap_schema = rfc2307bis
+ldap_pwd_policy = none
+ldap_id_mapping = false
+enumerate = false
+access_provider = permit
+# Informational (computed from active POSIX attribute mappings above):
+# ldap_user_extra_attrs only *adds* (it does not restrict).
+# Shown for reference/debugging only:
+#ldap_user_attributes = uid,uidNumber,gidNumber,homeDirectory,loginShell,objectClass
+#ldap_group_attributes = cn,gidNumber,member,objectClass
+krb5_realm = EXAMPLE.ORG
+krb5_server = klldap.example.org
+krb5_kpasswd = klldap.example.org
+"#;
+
+    const KRB5_1_0: &str = r#"[libdefaults]
+    default_realm = EXAMPLE.ORG
+    dns_lookup_realm = false
+    dns_lookup_kdc = false
+    rdns = false
+    ticket_lifetime = 24h
+    renew_lifetime = 7d
+    forwardable = true
+
+[realms]
+    EXAMPLE.ORG = {
+        kdc = klldap.example.org
+        admin_server = klldap.example.org
+    }
+
+[domain_realm]
+    .example.org = EXAMPLE.ORG
+    example.org = EXAMPLE.ORG
+"#;
+
+    const IDMAPD_1_0: &str = r#"# GENERATED by nfs-klldap-config — do not edit (source: nfs-klldap.conf)
+# Routes user@REALM via nsswitch + getpwnam (nss_wrapper/sssd) for krb5*.
+
+[General]
+Verbosity = 0
+Domain = EXAMPLE.ORG
+Local-Realms = EXAMPLE.ORG
+
+[Mapping]
+Nobody-User = nobody
+Nobody-Group = nogroup
+
+[Translation]
+Method = nsswitch
+GSS-Methods = nsswitch
+# krb5/krb5p/krb5i: nsswitch + UseGetpwnam=true (getpwuid_r + getgrouplist LogInfo); see ganesha-ctl id-resolve
+"#;
+
+    const GANESHA_1_0: &str = r#"NFS_CORE_PARAM {
+    Protocols = 4;
+    Enable_UDP = false;
+    Bind_addr = 0.0.0.0;
+    NFS_Port = 2049;
+    Enable_RQUOTA = false;
+    Enable_NLM = false;
+    Allow_Set_Io_Flusher_Fail = true;
+    enable_rpc_cred_fallback = true;  # RPC token gids when uid2grp fails; may mask incomplete nss_wrapper membership.
+    # Bound concurrent uid->groups resolutions hitting SSSD/LLDAP (0 = unlimited).
+    Max_Uid_To_Group_Reqs = 64;
+    Readdir_Res_Size = 32768;
+    # Extra getattr-per-READ is an ESXi EOF workaround; fleet is Fedora immutable.
+    Getattrs_In_Complete_Read = false;
+    # Return freed heap to the OS on long-running operation (threshold in MB).
+    Enable_malloc_trim = true;
+    Malloc_trim_MinThreshold = 1024;
+}
+
+DIRECTORY_SERVICES {
+    DomainName = EXAMPLE.ORG;
+    Pwnam_Implementation = nsswitch;
+    Pwutils_Use_Fully_Qualified_Names = true;  # principal2uid uses user@ form; getgrouplist uses passwd login from getpwuid_r.
+    # Principal service-name parts granted root. Deliberately excludes `host`
+    # so enrolled client machine keytabs cannot act as root on exports.
+    Root_Kerberos_Principal = nfs, root;
+    # Seconds identity lookups AND getgroups() results under Manage_Gids stay
+    # trusted — the single group-trust window on 9.13 (the old core-param
+    # spelling warns and is no longer emitted). Group-change propagation =
+    # SSSD entry_cache_timeout + this value.
+    Idmapped_User_Time_Validity = 180;
+    Idmapped_Group_Time_Validity = 180;
+    # Failed-lookup memory: new LDAP users/groups become visible within this window.
+    Negative_Cache_Time_Validity = 60;
+}
+
+NFS_KRB5 {
+    PrincipalName = "nfs";
+    KeytabPath = "/etc/krb5.keytab";
+    Active_krb5 = TRUE;
+}
+
+NFSV4 {
+    Only_Numeric_Owners = true;
+    Allow_Numeric_Owners = true;
+    UseGetpwnam = true;
+    RecoveryBackend = fs;
+    # Must be volume-backed (nfs-klldap-host.yaml) so clients reclaim locks/opens
+    # through grace after a container recreate, not just a process restart.
+    RecoveryRoot = /var/lib/nfs/ganesha;
+    Lease_Lifetime = 60;
+    # Grace must be >= lease or a restarting server can refuse reclaims
+    # (9.13 warns on 45/60); 90/60 is the upstream pairing.
+    Grace_Period = 90;
+}
+
+EXPORT_DEFAULTS {
+    SecType = krb5p;
+    Protocols = 4;
+    # Attribute/ACL cache window; 0 = always fresh (getattr per op).
+    Attr_Expiration_Time = 60;
+}
+LOG {
+    Default_Log_Level = INFO;
+    Components {
+        CLIENTID = EVENT;
+        SESSIONS = EVENT;
+        IDMAPPER = EVENT;
+        XPRT = EVENT;
+    }
+}
+
+"#;
+
+    const EXPORT_1_0: &str = r#"# Generated from nfs-klldap.conf share "movies"
+EXPORT {
+    Export_Id = 53310;
+    Path = /export/movies;
+    Pseudo = /movies;
+    Disable_ACL = true;
+    SecType = krb5p;
+    Squash = root_squash;
+    Manage_Gids = true;
+    Read_Access_Check_Policy = pre;
+    PrefRead = 1048576;
+    PrefWrite = 1048576;
+
+    CLIENT {
+        Clients = *;
+        Access_Type = RW;
+        Protocols = 4;
+    }
+
+    FSAL {
+        Name = VFS;
+    }
+}
+"#;
+
+    fn directory_cfg() -> NfsKlldapConfig {
+        let mut cfg = config("movies", "/export/movies", "secret");
+        cfg.ldap_uri = "ldaps://klldap.example.org:6360".into();
+        cfg.shares[0].enable_acl = Some(false);
+        cfg
+    }
+
+    /// The expected text is the 1.0 templates filled in by hand.
+    #[test]
+    fn directory_mode_output_is_byte_for_byte_as_before() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = generate(&mut directory_cfg(), tmp.path());
+        let read = |p: &Path| fs::read_to_string(p).unwrap();
+
+        let ignored = ignored_attributes::get_kllldap_ignored_attributes_comment_block();
+        assert_eq!(read(&paths.sssd_conf), format!("{SSSD_1_0}{ignored}"));
+        assert_eq!(read(&paths.nfs_conf), NFS_1_0);
+        assert_eq!(read(&paths.krb5_conf), KRB5_1_0);
+        assert_eq!(read(&paths.idmap_conf), IDMAPD_1_0);
+        let include = format!("%include {}/10-movies.conf\n", paths.exports_dir.display());
+        assert_eq!(read(&paths.ganesha_conf), format!("{GANESHA_1_0}{include}"));
+        assert_eq!(read(&paths.exports_dir.join("10-movies.conf")), EXPORT_1_0);
+    }
+
+    #[test]
+    fn standalone_output_has_no_directory_text() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut before = directory_cfg();
+        before.shares.push(Share {
+            name: "secure".into(),
+            host_path: PathBuf::from("/srv/secure"),
+            container_path: "/export/secure".into(),
+            security: Some("krb5p".into()),
+            enable_acl: Some(false),
+            ..Default::default()
+        });
+        let paths = generate(&mut before, tmp.path());
+        assert!(paths.sssd_conf.exists());
+        assert!(paths.exports_dir.join("11-secure.conf").exists());
+
+        let mut cfg = NfsKlldapConfig {
+            standalone: true,
+            shares: before.shares.clone(),
+            navahi_discovery: true,
+            ..Default::default()
+        };
+        cfg.shares[0].navahi_insecure = Some(true);
+        cfg.shares[1].navahi_insecure = Some(true);
+        let paths = generate(&mut cfg, tmp.path());
+
+        assert!(!paths.sssd_conf.exists());
+        assert!(!paths.exports_dir.join("11-secure.conf").exists());
+        let export = fs::read_to_string(paths.exports_dir.join("10-movies.conf")).unwrap();
+        assert!(export.contains("\n    SecType = sys;\n"), "{export}");
+        assert!(export.contains("\n    Manage_Gids = false;\n"), "{export}");
+        let main = fs::read_to_string(&paths.ganesha_conf).unwrap();
+        assert!(main.contains("Active_krb5 = FALSE;"), "{main}");
+        assert!(main.contains("DomainName = localdomain;"), "{main}");
+        assert!(main.contains("Only_Numeric_Owners = true;"), "{main}");
+        assert!(!main.contains("11-secure"), "{main}");
+
+        let mut files = vec![paths.krb5_conf, paths.idmap_conf, paths.nfs_conf, paths.ganesha_conf];
+        for dir in [&paths.exports_dir, &paths.avahi_services_dir] {
+            files.extend(fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()));
+        }
+        for file in files {
+            let text = fs::read_to_string(&file).unwrap().to_ascii_lowercase();
+            let text = text.replace("klldap", "");
+            for word in ["ldap", "sssd", "realm", "keytab", "principal"] {
+                assert!(!text.contains(word), "{word} in {}: {text}", file.display());
+            }
+        }
+    }
 }

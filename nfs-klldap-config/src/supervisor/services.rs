@@ -86,10 +86,9 @@ pub(crate) fn start_ganesha(sup: &mut Supervisor) {
     // post-start readiness cover catch-up. Probe suites never start a real
     // idhelper daemon, so a hard return here failed CI with "stub ganesha
     // did not start" while local leftover sockets masked the bug.
-    let _ = sup.wait_for_idhelper_socket();
-    if !sup.warm_identity_principals_before_ganesha() {
-        sup.log_warn("principal-warm:incomplete — skipping Ganesha start until NSS warm succeeds");
-        return;
+    if !sup.standalone() {
+        let _ = sup.wait_for_idhelper_socket();
+        sup.warm_identity_principals_before_ganesha();
     }
     sup.quiet_winbind();
     let mut cmd = Command::new("ganesha.nfsd");

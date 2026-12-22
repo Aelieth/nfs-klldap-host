@@ -408,17 +408,18 @@ pub fn runtime_hostname(cfg: Option<&NfsKlldapConfig>) -> String {
 }
 
 /// Resolves the Kerberos realm from config, env, krb5.conf, then fallback.
+/// Case is kept, so that names match the tickets and the keytab.
 pub fn runtime_realm(cfg: Option<&NfsKlldapConfig>) -> String {
     if let Some(c) = cfg {
         let r = c.effective_realm();
-        if !r.trim().is_empty() && !r.trim().eq_ignore_ascii_case("example.com") {
-            return r.to_uppercase();
+        if !r.trim().is_empty() {
+            return r.trim().to_string();
         }
     }
     if let Ok(r) = std::env::var("NFS_KLLDAP_KERBEROS_REALM") {
         let r = r.trim();
         if !r.is_empty() {
-            return r.to_uppercase();
+            return r.to_string();
         }
     }
     if let Ok(content) = std::fs::read_to_string("/etc/krb5.conf") {
@@ -427,7 +428,7 @@ pub fn runtime_realm(cfg: Option<&NfsKlldapConfig>) -> String {
                 if key.trim() == "default_realm" {
                     let r = val.trim();
                     if !r.is_empty() {
-                        return r.to_uppercase();
+                        return r.to_string();
                     }
                 }
             }

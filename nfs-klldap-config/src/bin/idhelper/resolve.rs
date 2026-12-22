@@ -169,15 +169,23 @@ fn ldap_snapshot_pair(snap: &IdMapSnapshot, full: &str, short: &str) -> (Option<
     (full_hit, short_hit)
 }
 
-/// Try the LDAP snapshot first and reload the directory on miss.
+/// Try the LDAP snapshot first, then ask for this one user. A full load comes
+/// in only when none is held: after a recent one, an unknown name is unknown.
 fn resolve_via_structured_ldap(name_or_principal: &str) -> Option<(u32, u32)> {
     let (resolver, bind_dn, bind_pw) = get_or_init_resolver()?;
     let short = principal_local_part(name_or_principal);
+    let is_realm = principal_has_realm(name_or_principal);
     let try_resolve = |snap: &IdMapSnapshot| {
         let (ldap_snap_full, ldap_snap_short) = ldap_snapshot_pair(snap, name_or_principal, short);
-        let ldap_live_full =
-            uid_gid_from_user_resolve(resolver, name_or_principal, bind_dn, bind_pw);
-        let ldap_live_short = if principal_has_realm(name_or_principal) {
+        // A name found is not asked for again; see resolve_identity_candidates
+        // for the order.
+        let ldap_live_full = if ldap_snap_full.is_some() {
+            None
+        } else {
+            uid_gid_from_user_resolve(resolver, name_or_principal, bind_dn, bind_pw)
+        };
+        let found = [ldap_snap_full, ldap_live_full, ldap_snap_short].iter().any(Option::is_some);
+        let ldap_live_short = if is_realm || found {
             None
         } else {
             uid_gid_from_user_resolve(resolver, short, bind_dn, bind_pw)
@@ -194,15 +202,13 @@ fn resolve_via_structured_ldap(name_or_principal: &str) -> Option<(u32, u32)> {
         )
         .map(|(u, g, _)| (u, g))
     };
-    if let Some(ids) = try_resolve(&resolver.snapshot()) {
-        return Some(ids);
-    }
-    let _ = resolver.load_full_identities(bind_dn, bind_pw);
-    let ids = try_resolve(&resolver.snapshot());
-    if let Some((_u, g)) = ids {
-        let _ = resolver.resolve_group_by_gid(g as i32, bind_dn, bind_pw);
-    }
-    ids
+    try_resolve(&resolver.snapshot()).or_else(|| {
+        if resolver.load_if_missing(bind_dn, bind_pw) {
+            try_resolve(&resolver.snapshot())
+        } else {
+            None
+        }
+    })
 }
 
 /// Merge primary + supplemental gids (primary first, deduped). Pure helper, easy to test with distinct values.
@@ -214,13 +220,6 @@ pub(crate) fn merge_group_gids(primary: u32, supplemental: &[u32]) -> Vec<u32> {
         }
     }
     out
-}
-
-/// Load LDAP snapshot when empty so machine/user group discovery has group rows.
-fn ensure_resolver_snapshot(resolver: &nfs_klldap_identity::IdLdapResolver, dn: &str, pw: &str) {
-    if resolver.snapshot().groups.is_empty() {
-        let _ = resolver.load_full_identities(dn, pw);
-    }
 }
 
 /// Ensure login `root` appears on supplemental group rows (uid0 getgrouplist path).
@@ -238,7 +237,7 @@ fn compute_gids_for_resolved(r: &Resolved, principal: &str) -> Vec<u32> {
         let primary = MACHINE_GID;
         let mut extra: Vec<u32> = r.supplemental_gids.clone();
         if let Some((resolver, dn, pw)) = get_or_init_resolver() {
-            ensure_resolver_snapshot(resolver, dn, pw);
+            let _ = resolver.load_if_missing(dn, pw);
             let more = resolver.resolve_groups_for_principal(principal, dn, pw);
             for g in more.into_iter().map(|g| g as u32).filter(|&g| g != primary) {
                 if !extra.contains(&g) {
@@ -246,7 +245,7 @@ fn compute_gids_for_resolved(r: &Resolved, principal: &str) -> Vec<u32> {
                 }
             }
             for &g in &extra {
-                let _ = resolver.resolve_group_by_gid(g as i32, dn, pw);
+                resolver.warm_group(g as i32, dn, pw);
             }
         }
         merge_group_gids(primary, &extra)
@@ -254,13 +253,13 @@ fn compute_gids_for_resolved(r: &Resolved, principal: &str) -> Vec<u32> {
         let primary = r.gid;
         let mut extra: Vec<u32> = vec![];
         if let Some((resolver, dn, pw)) = get_or_init_resolver() {
-            ensure_resolver_snapshot(resolver, dn, pw);
+            let _ = resolver.load_if_missing(dn, pw);
             let more = resolver.resolve_groups_for_principal(principal, dn, pw);
             extra = more.into_iter().map(|g| g as u32).collect();
-            let _ = resolver.resolve_group_by_gid(primary as i32, dn, pw);
+            resolver.warm_group(primary as i32, dn, pw);
             for &g in &extra {
                 if g != primary {
-                    let _ = resolver.resolve_group_by_gid(g as i32, dn, pw);
+                    resolver.warm_group(g as i32, dn, pw);
                 }
             }
         }
@@ -448,6 +447,12 @@ pub(crate) fn reset_id_resolver_for_test() {
     *id_resolver_slot() = None;
 }
 
+/// Puts a resolver over a FakeDirectory in place until the next reset.
+#[cfg(test)]
+pub(crate) fn use_id_resolver_for_test(resolver: IdLdapResolver) {
+    *id_resolver_slot() = Some(Box::leak(Box::new((resolver, "cn=svc".to_string(), "pw".to_string()))));
+}
+
 /// Lookup a login in a passwd(5) file (extrausers or nss_wrapper materialization).
 pub(crate) fn lookup_passwd_file(path: &Path, name: &str) -> Option<(u32, u32)> {
     let content = std::fs::read_to_string(path).ok()?;
@@ -547,7 +552,9 @@ pub(crate) fn resolve_principal(
         dlog!("  kerberos form: getent/LDAP try full principal then short name");
     }
 
-    if let Some(existing) = cache.get(&norm).cloned() {
+    // The key ignores the realm's case, but the names written for getpwnam do
+    // not. An entry in another spelling is resolved again.
+    if let Some(existing) = cache.get(&norm).filter(|e| e.principal == principal).cloned() {
         if is_numeric_local_principal(&existing.principal) {
             cache.entries.remove(&norm);
             dlog!("evicted numeric principal cache hit \"{}\"", norm);
@@ -735,6 +742,8 @@ pub(crate) fn resolve_principal(
 
     // Warm SSSD/getent after a successful user resolve. These are blocking
     // subprocesses; bound them so a wedged SSSD can't stall resolution.
+    // Also for a "sss" source: getent asks our own extrausers file before SSSD,
+    // so that answer says nothing about how old SSSD's group list is.
     if resolved.uid != 0 && resolved.uid != FALLBACK_NOBODY_UID {
         let _ = nfs_klldap_config::command_with_timeout(8, "sss_cache")
             .args(["-u", &resolved.name])

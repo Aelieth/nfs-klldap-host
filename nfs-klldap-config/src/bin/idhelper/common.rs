@@ -37,8 +37,17 @@ pub(crate) const NSS_GROUP_PATH: &str = "/var/lib/nfs-klldap/nss_group";
 pub(crate) const EXTRAUSERS_PASSWD: &str = "/var/lib/extrausers/passwd";
 pub(crate) const EXTRAUSERS_GROUP: &str = "/var/lib/extrausers/group";
 
-/// Default LDAP→nss rebulk interval (secs). Override NFS_KLLDAP_IDHELPER_REBULK_INTERVAL_SECS (0=off).
+/// Default LDAP→nss rebulk interval (secs) for a server without directoryRevision.
+/// Override NFS_KLLDAP_IDHELPER_REBULK_INTERVAL_SECS (0=off, the revision poll too).
 pub(crate) const DEFAULT_REBULK_INTERVAL_SECS: u64 = 180;
+
+/// How often directoryRevision is read (secs): one small search on the open
+/// connection.
+pub(crate) const REVISION_POLL_SECS: u64 = 30;
+
+/// Reload this often (secs) even when the revision stands still, because an
+/// edit made directly in KLLDAP's database does not move it.
+pub(crate) const REVISION_SAFETY_RELOAD_SECS: u64 = 900;
 
 /// Debug logging enabled via KLLDAP_IDHELPER_DEBUG=true (or 1/yes/on).
 static DEBUG_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

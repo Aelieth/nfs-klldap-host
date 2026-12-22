@@ -293,7 +293,9 @@ fn handle_cli(args: &[String]) {
             println!("Cache lives at {} (simple | delimited, easy to process with grep/awk).", CACHE_PATH);
             println!("Daemon listens on {} (unix socket).", socket_path());
             println!("NSS wrapper files (for Ganesha under libnss_wrapper): {} and {}", NSS_PASSWD_PATH, NSS_GROUP_PATH);
-            println!("LDAP sync: startup + every {}s (NFS_KLLDAP_IDHELPER_REBULK_INTERVAL_SECS, 0=off)",
+            println!("LDAP sync: startup + when directoryRevision changes (read every {}s)",
+                crate::common::REVISION_POLL_SECS);
+            println!("  without directoryRevision: every {}s (NFS_KLLDAP_IDHELPER_REBULK_INTERVAL_SECS, 0=off)",
                 crate::common::DEFAULT_REBULK_INTERVAL_SECS);
             println!("Socket REBULK: printf 'REBULK\\n' | nc -U {}  (prune stale users, reload LDAP→nss_passwd)",
                 socket_path());

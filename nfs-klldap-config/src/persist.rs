@@ -11,21 +11,45 @@ use crate::ConfigError;
 /// truncated config behind. The rename is atomic because the temp sits on the
 /// same filesystem as `path`.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    write_and_rename(&tmp_sibling(path), path, bytes, &options)
+}
+
+/// atomic_write for files holding secrets: the file is created with mode 0600.
+pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = tmp_sibling(path);
+    // A leftover temp file would keep its old mode, so always create a new one.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    write_and_rename(&tmp, path, bytes, &options)
+}
+
+fn write_and_rename(
+    tmp: &Path,
+    path: &Path,
+    bytes: &[u8],
+    options: &std::fs::OpenOptions,
+) -> io::Result<()> {
+    {
+        let mut f = options.open(tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
         let _ = f.sync_all();
     }
-    match std::fs::rename(&tmp, path) {
+    match std::fs::rename(tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp);
             Err(e)
         }
     }
@@ -93,4 +117,27 @@ pub fn load_host_paths_only(path: &Path) -> Result<Vec<PathBuf>, ConfigError> {
         .filter_map(|s| s.host_path)
         .filter(|p| !p.as_os_str().is_empty())
         .collect())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn secret_write_is_owner_only_and_replaces_a_leftover_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sssd.conf");
+        std::fs::write(&path, "old").unwrap();
+        let tmp = tmp_sibling(&path);
+        std::fs::write(&tmp, "leftover").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        atomic_write_secret(&path, b"new").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!tmp.exists());
+    }
 }

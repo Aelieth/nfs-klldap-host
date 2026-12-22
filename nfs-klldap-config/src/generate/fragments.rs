@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::constants;
 use crate::{ConfigError, FsCapabilities, NfsKlldapConfig};
 
-use super::directives::{derive_export_id, export_fs_directives, export_read_access_line, export_pseudo_line, fragment_basename};
+use super::directives::{derive_export_id, export_fs_directives, export_read_access_line, export_pseudo_line, fragment_basename, ganesha_value};
 
 pub fn write_export_fragments(cfg: &NfsKlldapConfig, exports_dir: &Path) -> Result<(), ConfigError> {
     // Validate all shares before any write; an abort mid-loop split the dir.
@@ -14,11 +14,14 @@ pub fn write_export_fragments(cfg: &NfsKlldapConfig, exports_dir: &Path) -> Resu
     let mountinfo_once: Option<String> = std::env::var("NFS_KLLDAP_MOUNTINFO_PATH").ok().and_then(|p| std::fs::read_to_string(p).ok()).or_else(|| std::fs::read_to_string("/proc/self/mountinfo").ok());
 
     for (i, share) in cfg.shares.iter().enumerate() {
+        if !cfg.share_is_exported(share) {
+            continue;
+        }
         let export_id = derive_export_id(&share.name, 1000 + (i as u16 * 10));
         let path = cfg.serve_path_for(share);
         let pseudo = crate::derive_share_pseudo(share);
         let navahi = crate::share_navahi_effective(cfg, share);
-        let default_sec = &cfg.ganesha.default_security;
+        let default_sec = cfg.effective_default_security();
         let base_sec = share.security.as_deref().unwrap_or(default_sec);
         // Navahi clients are AUTH_SYS-only; sys goes last, krb5 first.
         let sec = if navahi && !base_sec.split(',').any(|s| s.trim() == "sys") {
@@ -48,7 +51,8 @@ pub fn write_export_fragments(cfg: &NfsKlldapConfig, exports_dir: &Path) -> Resu
         } else {
             crate::acl_probe_verdict(&caps, Path::new(&path))
         };
-        let eff = crate::compute_effective_flags_probed(share, &caps, verdict);
+        let mut eff = crate::compute_effective_flags_probed(share, &caps, verdict);
+        eff.manage_gids = cfg.effective_manage_gids(share);
         let (disable_acl_line, manage_gids_line, umask_line, mut auto_comment) = export_fs_directives(share, &caps, &eff);
         if navahi {
             auto_comment.push_str(
@@ -118,7 +122,7 @@ pub fn write_export_fragments(cfg: &NfsKlldapConfig, exports_dir: &Path) -> Resu
         Name = VFS;
 {umask_line}    }}
 }}
-"#, share.name, export_id, path, sec, squash, auto_comment=auto_comment, pseudo_line=pseudo_line, export_protocols_line=export_protocols_line, disable_acl_line=disable_acl_line, manage_gids_line=manage_gids_line, read_access_line=read_access_line, pref_read_line=pref_read_line, pref_write_line=pref_write_line, attr_expiry_line=attr_expiry_line, client_block=client_block, umask_line=umask_line);
+"#, share.name, export_id, ganesha_value(&path), sec, squash, auto_comment=auto_comment, pseudo_line=pseudo_line, export_protocols_line=export_protocols_line, disable_acl_line=disable_acl_line, manage_gids_line=manage_gids_line, read_access_line=read_access_line, pref_read_line=pref_read_line, pref_write_line=pref_write_line, attr_expiry_line=attr_expiry_line, client_block=client_block, umask_line=umask_line);
 
         staged.push((fragment_basename(i, &share.name), block));
     }

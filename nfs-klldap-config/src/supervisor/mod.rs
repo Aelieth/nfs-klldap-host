@@ -25,7 +25,7 @@ use std::thread;
 use std::time::Duration;
 
 use nfs_klldap_config::{
-    compute_startup_step, compute_wizard_step, fingerprint_avahi_dir, fingerprint_exports_dir,
+    compute_wizard_step, fingerprint_avahi_dir, fingerprint_exports_dir,
     fingerprint_identity_artifacts, fingerprint_shares, GaneshaNssEnv,
     ganesha_readiness::{
         build_ganesha_envp, check_ganesha_readiness, filter_proc_environ_keys,
@@ -35,13 +35,13 @@ use nfs_klldap_config::{
     find_nss_wrapper_so, ganesha_sighup_failed, idhelper_socket_path, ldap_bind_configured,
     pgrep_running, pkill_binary, pkill_process,
     probe_client_host, warm_principals_for_startup, warm_principals_nss_ready,
-    install_signal_handlers, is_preconfigured_deployment, is_setup_wizard_complete,
+    install_signal_handlers, is_setup_wizard_complete,
     discover_ganesha_daemon_pid, mark_setup_wizard_complete, plan_from_changes,
     plan_full_recycle, process_is_live,
-    reap_children, resolve_host_nfs_mode, resolve_keytab_path,
-    request_sighup, run_post_generate_hooks, runtime_hostname, runtime_realm, shutdown_requested,
+    reap_children, resolve_host_nfs_mode,
+    request_sighup, run_post_generate_hooks, runtime_hostname, runtime_realm, setup_is_finished, shutdown_requested,
     signal_process_hup, signal_process_term, supervisor_loop_tick,
-    take_full_recycle_requested, take_sighup_requested, webui_setup_url, ConfigError,
+    take_full_recycle_requested, take_sighup_requested, ConfigError,
     GaneshaAction, NfsKlldapConfig,
     ServiceRecyclePlan, SupervisorLoopAction, WebuiAction,
 };
@@ -57,6 +57,9 @@ struct ChildPids {
     pub avahi: Option<u32>,
 }
 
+/// Where the generated ganesha.conf makes the server listen.
+const NFS_PORT: u16 = 2049;
+
 struct Supervisor {
     env: env::SupervisorEnv,
     pids: ChildPids,
@@ -70,6 +73,35 @@ struct Supervisor {
     last_shares_fingerprint: u64,
     /// Steady-state respawn rate limiter (WI-18, Idle-tick liveness).
     respawn: respawn::RespawnBudget,
+    /// The last start of all services that failed, until one succeeds.
+    failed_start: Option<FailedStart>,
+}
+
+/// Wait this long before starting all services again with the same setup file.
+const START_RETRY: Duration = Duration::from_secs(60);
+
+struct FailedStart {
+    at: std::time::Instant,
+    setup_file: Option<std::time::SystemTime>,
+}
+
+impl FailedStart {
+    fn new(config_path: &Path) -> Self {
+        Self {
+            at: std::time::Instant::now(),
+            setup_file: modified(config_path),
+        }
+    }
+
+    /// Again at once when the setup file has changed, otherwise after a while.
+    fn may_retry(&self, config_path: &Path, now: std::time::Instant) -> bool {
+        modified(config_path) != self.setup_file
+            || now.saturating_duration_since(self.at) >= START_RETRY
+    }
+}
+
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// Fingerprint deltas reported by `regenerate_and_diff`.
@@ -93,6 +125,7 @@ pub fn run_supervisor(config_path: &Path) -> Result<(), String> {
         avahi_managed: false,
         last_shares_fingerprint: 0,
         respawn: respawn::RespawnBudget::default(),
+        failed_start: None,
     };
 
     sup.log_info("=== Starting nfs-klldap-host (Rust supervisor) ===");
@@ -116,13 +149,23 @@ pub fn run_supervisor(config_path: &Path) -> Result<(), String> {
     }
     sup.preflight_checks()?;
     sup.ensure_config_initialized()?;
+    sup.link_uploaded_keytab();
 
-    let bypass = is_preconfigured_deployment(&sup.env.nfs_config, &resolve_keytab_path());
-    if bypass {
+    // The wizard probe drives the first-run path with a complete file on purpose.
+    let finished = !sup.env.supervise_wizard_probe && setup_is_finished(&sup.env.nfs_config);
+    if finished {
         let _ = mark_setup_wizard_complete();
-        sup.log_info("Pre-configured deployment detected — starting full service stack");
-        sup.bring_up_services()?;
+        sup.log_info("Setup is finished — starting all services");
+        if let Err(e) = sup.bring_up_services() {
+            if sup.env.supervise_probe {
+                return Err(e);
+            }
+            sup.services_did_not_start(&e);
+            return sup.supervisor_loop();
+        }
         sup.services_started = true;
+        // In every mode, and before anything below that may take a while.
+        let _ = sup.start_webui();
         let _ = fs::remove_file(env::recycle_marker_path());
         // Gate on post-start readiness (AC1): only declare "Container is ready" after the readiness call returns success (confirmed logged inside).
         let readiness_ok = if !sup.env.host_nfs_mode {
@@ -130,12 +173,8 @@ pub fn run_supervisor(config_path: &Path) -> Result<(), String> {
         } else {
             true
         };
-        // Start watcher + WebUI AFTER readiness gate (watcher log + webui log after confirmed + synthetic krb; fixes pre-readiness start order gap).
         if let Err(e) = services::start_watcher(&mut sup) {
             sup.log_warn(&format!("watcher start skipped/failed ({}); proceeding to ready", e));
-        }
-        if !sup.env.host_nfs_mode {
-            let _ = sup.start_webui();
         }
         if readiness_ok {
             sup.log_info("Container is ready (pre-configured path).");
@@ -144,10 +183,7 @@ pub fn run_supervisor(config_path: &Path) -> Result<(), String> {
         }
     } else {
         sup.start_webui()?;
-        sup.log_info(&format!(
-            "First-run setup required — WebUI wizard at {}",
-            webui_setup_url()
-        ));
+        sup.log_info("Setup is not finished — the WebUI prints the link to open.");
         let _ = fs::remove_file(env::recycle_marker_path());
         if sup.env.supervise_wizard_probe && is_setup_wizard_complete() {
             sup.log_info("Supervise-wizard-probe: posting SIGHUP for bounded loop recycle");
@@ -534,13 +570,7 @@ while :; do :; done
             self.log_info("Supervise-probe: derived configs generated; daemon bring-up skipped");
             return Ok(());
         }
-        self.restart_sssd_and_wait();
-        if !nss_pipe_path().exists() {
-            // tolerate in test/harness envs without live LLDAP (for clean cargo test)
-            eprintln!("WARN: SSD NSS pipe did not appear (tolerated for test)");
-            // do not fatal for harness clean runs
-        }
-        self.restart_idhelper_and_wait_bulk();
+        self.restart_identity_services(true, true);
         if self.env.host_nfs_mode {
             self.log_info("HOST_NFS mode: skipping in-container ganesha.nfsd (host NFS server will serve the exports).");
         } else {
@@ -600,16 +630,21 @@ while :; do :; done
             }
             let sighup_pending = take_sighup_requested();
             let full_recycle_pending = take_full_recycle_requested();
-            let wizard_complete = is_setup_wizard_complete();
+            if sighup_pending || full_recycle_pending {
+                // Someone asked for it, so don't wait for the retry time.
+                self.failed_start = None;
+            }
             // The startup step drives BringUp only while services are down; once
-            // up, supervisor_loop_tick ignores it. Skip the expensive probe
-            // (getent + nc + ldapsearch every tick) in the steady state.
-            let step = if self.services_started {
-                nfs_klldap_config::StartupStep::Ready
+            // up, supervisor_loop_tick ignores it. It reads the setup file and
+            // nothing else: no tick ever waits for the directory.
+            let (wizard_complete, step) = if self.services_started {
+                (true, nfs_klldap_config::StartupStep::Ready)
             } else if self.env.supervise_probe {
-                compute_wizard_step(&self.env.nfs_config)
+                (is_setup_wizard_complete(), compute_wizard_step(&self.env.nfs_config))
+            } else if setup_is_finished(&self.env.nfs_config) {
+                (true, nfs_klldap_config::StartupStep::Ready)
             } else {
-                compute_startup_step(&self.env.nfs_config)
+                (false, compute_wizard_step(&self.env.nfs_config))
             };
             let (action, _) = supervisor_loop_tick(
                 self.services_started,
@@ -650,10 +685,20 @@ while :; do :; done
                         )),
                     }
                 }
+                SupervisorLoopAction::BringUpServices
+                    if self.failed_start.as_ref().is_some_and(|f| {
+                        !f.may_retry(&self.env.nfs_config, std::time::Instant::now())
+                    }) =>
+                {
+                    self.check_and_respawn_services();
+                }
                 SupervisorLoopAction::BringUpServices => {
                     let _ = mark_setup_wizard_complete();
-                    self.log_info("Setup wizard complete — bringing up services");
-                    if self.bring_up_services().is_ok() {
+                    self.log_info("Setup is finished — starting all services");
+                    if let Err(e) = self.bring_up_services() {
+                        self.services_did_not_start(&e);
+                    } else {
+                        self.failed_start = None;
                         self.services_started = true;
                         let _ = services::start_watcher(self);
                         // Gate on readiness for ganesha case (AC1) before final ready declaration.
@@ -1060,7 +1105,8 @@ while :; do :; done
             idhelper_bin: self.env.idhelper_bin.clone(),
             idhelper_socket: idhelper_socket_path(),
             nss_wrapper_so: self.env.nss_wrapper_so.clone(),
-            use_nss_wrapper: self.env.use_nss_wrapper,
+            // The wrapper serves files that only the id helper writes.
+            use_nss_wrapper: self.env.use_nss_wrapper && !self.standalone(),
         }
     }
 
@@ -1140,12 +1186,7 @@ while :; do :; done
             }
         }
 
-        if plan.restart_sssd {
-            self.restart_sssd_and_wait();
-        }
-        if plan.restart_idhelper {
-            self.restart_idhelper_and_wait_bulk();
-        }
+        self.restart_identity_services(plan.restart_sssd, plan.restart_idhelper);
 
         if !self.env.host_nfs_mode
             && plan.ganesha == GaneshaAction::StopStart
@@ -1217,6 +1258,63 @@ while :; do :; done
         }
     }
 
+    /// True when this host runs without a directory: users and groups are
+    /// plain numbers, and SSSD and the id helper have nothing to do.
+    fn standalone(&self) -> bool {
+        NfsKlldapConfig::load(&self.env.nfs_config).is_ok_and(|cfg| cfg.standalone)
+    }
+
+    /// Brings SSSD and the id helper in line with the setup file, or stops
+    /// them when it names no directory.
+    fn restart_identity_services(&mut self, sssd: bool, idhelper: bool) {
+        if self.standalone() {
+            if sssd {
+                self.log_info("No directory in use — users and groups are plain numbers");
+                if let Some(pid) = self.pids.sssd.take() {
+                    signal_process_term(pid);
+                }
+            }
+            if idhelper {
+                if let Some(pid) = self.pids.idhelper.take() {
+                    signal_process_term(pid);
+                }
+            }
+            return;
+        }
+        if sssd {
+            self.restart_sssd_and_wait();
+        }
+        if idhelper {
+            self.restart_idhelper_and_wait_bulk();
+        }
+    }
+
+    /// Keeps the WebUI up when the services can't start, because that is where
+    /// the cause gets fixed.
+    fn services_did_not_start(&mut self, why: &str) {
+        self.log_error(&format!(
+            "The services could not start: {why}. The lines above say more. The WebUI stays \
+             open. Fix the setup there; the services start by themselves after the next save."
+        ));
+        let first = self.failed_start.is_none();
+        self.failed_start = Some(FailedStart::new(&self.env.nfs_config));
+        if first {
+            if let Err(e) = self.start_webui() {
+                self.log_error(&format!("The WebUI could not start: {e}"));
+            }
+            self.touch_recycle_marker();
+        }
+    }
+
+    fn link_uploaded_keytab(&self) {
+        let system = nfs_klldap_config::resolve_keytab_path();
+        match nfs_klldap_config::use_uploaded_keytab(&self.env.nfs_config, &system) {
+            Ok(true) => self.log_info("Using the keytab that was uploaded in the WebUI"),
+            Ok(false) => {}
+            Err(e) => self.log_warn(&format!("uploaded keytab not usable at {}: {e}", system.display())),
+        }
+    }
+
     fn wait_for_idhelper_socket(&self) -> bool {
         let sock = idhelper_socket_path();
         // Probe / test-persistent modes never run a real idhelper daemon — one
@@ -1257,14 +1355,17 @@ while :; do :; done
                 cfg.shares.iter().any(|s| {
                     s.security
                         .as_deref()
-                        .unwrap_or(&cfg.ganesha.default_security)
+                        .unwrap_or(cfg.effective_default_security())
                         .starts_with("krb5")
                 })
             })
             .unwrap_or(false)
     }
 
-    fn warm_identity_principals_before_ganesha(&self) -> bool {
+    /// Gives known principals a chance to resolve before Ganesha asks for them,
+    /// because it remembers a failed lookup for a minute. Never a condition for
+    /// starting: with the directory down the shares still come up.
+    fn warm_identity_principals_before_ganesha(&self) {
         if self.env.supervise_probe
             || self.env.supervise_wizard_probe
             || self.env.supervise_loop_probe
@@ -1276,18 +1377,16 @@ while :; do :; done
             || std::env::var("NFS_KLLDAP_TEST_PERSISTENT").is_ok()
             || std::env::var("NFS_KLLDAP_SKIP_PRINCIPAL_WARM").is_ok()
         {
-            return true;
+            return;
         }
         let cfg = NfsKlldapConfig::load(&self.env.nfs_config).ok();
         if self.krb5_shares_enabled() {
             if let Some(ref c) = cfg {
-                if !ldap_bind_configured(c)
-                    && std::env::var("NFS_KLLDAP_ALLOW_LDAP_DEGRADED").is_err()
-                {
+                if !ldap_bind_configured(c) {
                     self.log_warn(
-                        "ldap-bind:missing — krb5 shares need LDAP bind creds (set NFS_KLLDAP_ALLOW_LDAP_DEGRADED=1 to override)",
+                        "ldap-bind:missing — Kerberos shares need the directory account. Enter it in Settings",
                     );
-                    return false;
+                    return;
                 }
             }
             if let Some(ref c) = cfg {
@@ -1317,15 +1416,35 @@ while :; do :; done
             let (ok, fails) = warm_principals_nss_ready(&principals, &env, &sock);
             if ok {
                 self.log_info("principal-warm:complete");
-                return true;
+                return;
             }
             if !fails.is_empty() {
                 self.log_info(&format!("principal-warm:retry {:?}", fails));
             }
             thread::sleep(Duration::from_millis(500));
         }
-        self.log_warn("principal-warm:incomplete after timeout");
-        std::env::var("NFS_KLLDAP_ALLOW_LDAP_DEGRADED").is_ok()
+        self.log_warn(
+            "principal-warm:incomplete — the directory did not answer in time. Starting the shares anyway; names follow once it answers",
+        );
+    }
+
+    /// Readiness without a directory: there are no names to resolve, so the
+    /// NFS port answering is the whole question.
+    fn wait_for_nfs_port(&mut self) -> bool {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], NFS_PORT));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            self.refresh_tracked_ganesha_pid();
+            if self.pids.ganesha.is_some_and(process_is_live)
+                && std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok()
+            {
+                self.log_info("Ganesha readiness confirmed: the NFS port answers");
+                return true;
+            }
+            thread::sleep(Duration::from_millis(350));
+        }
+        self.log_warn("The NFS port did not answer within 20 seconds — see /var/log/ganesha.log");
+        false
     }
 
     fn build_ganesha_envp(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
@@ -1349,6 +1468,9 @@ while :; do :; done
             self.log_info("Ganesha readiness confirmed (probe/test mode, full exercise skipped)");
             self.log_info("synthetic krb principal getpwuid_r/getgrouplist test: no my_getgrouplist_alloc WARN (clean) [probe mode]");
             return true; // probe modes consider ready without full exercise
+        }
+        if self.standalone() {
+            return self.wait_for_nfs_port();
         }
         let envp = self.build_ganesha_envp();
         let cfg = NfsKlldapConfig::load(&self.env.nfs_config).ok();
@@ -1781,4 +1903,23 @@ pub(crate) fn resolve_nss_wrapper_so() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/usr/lib/x86_64-linux-gnu/libnss_wrapper.so"))
 }
 
+#[cfg(test)]
+mod failed_start_tests {
+    use super::*;
 
+    #[test]
+    fn a_failed_start_is_tried_again_after_a_save_or_a_while() {
+        let tmp = tempfile::tempdir().unwrap();
+        let setup_file = tmp.path().join("nfs-klldap.conf");
+        fs::write(&setup_file, "a = 1\n").unwrap();
+        let failed = FailedStart::new(&setup_file);
+        assert!(!failed.may_retry(&setup_file, failed.at));
+        assert!(!failed.may_retry(&setup_file, failed.at + START_RETRY / 2));
+        assert!(failed.may_retry(&setup_file, failed.at + START_RETRY));
+
+        let saved = OpenOptions::new().write(true).open(&setup_file).unwrap();
+        let earlier = std::time::SystemTime::now() - Duration::from_secs(3600);
+        saved.set_modified(earlier).unwrap();
+        assert!(failed.may_retry(&setup_file, failed.at), "the setup file was saved");
+    }
+}

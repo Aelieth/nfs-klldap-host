@@ -1,7 +1,9 @@
 //! LdapClient wraps IdLdapResolver with UI search caches and admin verify.
 
 use ldap3::LdapConnSettings;
-use nfs_klldap_config::{IdLdapResolver, IdMapSnapshot, PosixAttributeMapping};
+#[cfg(test)]
+use nfs_klldap_config::PosixAttributeMapping;
+use nfs_klldap_config::{IdLdapResolver, IdMapSnapshot};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -128,6 +130,7 @@ struct CachedSearch {
 
 impl LdapClient {
     /// Build a client using effective LDAP search bases and subtree scope.
+    #[cfg(test)]
     pub fn new_with_attributes(
         ldap_uri: &str,
         user_base: &str,
@@ -166,15 +169,13 @@ impl LdapClient {
         }
     }
 
-    /// Build a client from the central config: resolver-derived bases and
-    /// attributes plus the shared TLS policy. Returns the client and the
-    /// effective no_tls_verify for startup diagnostics.
+    /// Build a client from the central config: reuses the resolver built by
+    /// `from_sssd_section` directly (preserving explicit `search_base` and
+    /// avoiding a throwaway resolver instance).
     pub fn from_config(cfg: &nfs_klldap_config::NfsKlldapConfig) -> (Self, bool) {
         let realm = cfg.display_realm();
-        let resolver = nfs_klldap_config::from_sssd_section(&cfg.ldap_uri, &cfg.sssd, &realm);
-        let posix_attrs = resolver.posix_attributes().clone();
-        let user_base = resolver.user_base().to_string();
-        let group_base = resolver.group_base().to_string();
+        let identity_resolver =
+            Arc::new(nfs_klldap_config::from_sssd_section(&cfg.ldap_uri, &cfg.sssd, &realm));
         let ca_file = cfg.sssd.tls_ca_file();
         let (no_tls_verify, start_tls) = nfs_klldap_config::ldap_tls_policy(
             &cfg.ldap_uri,
@@ -182,15 +183,24 @@ impl LdapClient {
             ca_file.as_deref(),
             cfg.sssd.ldap_id_use_start_tls,
         );
-        let client = Self::new_with_attributes(
-            &cfg.ldap_uri,
-            &user_base,
-            &group_base,
-            posix_attrs,
+        let client = Self {
+            ldap_uri: cfg.ldap_uri.clone(),
+            username: None,
+            password: None,
+            last_auth_time: None,
             no_tls_verify,
             start_tls,
-            ca_file,
-        );
+            tls_cacert: ca_file,
+            full_user_list: Mutex::new(None),
+            full_group_list: Mutex::new(None),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            cache_clears: AtomicU64::new(0),
+            last_cache_clear: Mutex::new(None),
+            identity_resolver,
+            #[cfg(test)]
+            live_check_answer: Mutex::new(None),
+        };
         (client, no_tls_verify)
     }
 
@@ -436,12 +446,18 @@ impl LdapClient {
         Some((id, display))
     }
 
-    /// Cached full list, or one LDAP fetch (presence filter). `Ok(vec![])` from the
-    /// resolver (a genuinely empty directory) IS cached; a fetch error is logged and
-    /// returned as `None` without caching, so a transient failure can't poison the TTL.
+    /// Cached full list, fresh held snapshot, or one LDAP fetch (presence
+    /// filter). Serving from a fresh `HeldSet` avoids redundant 2-minute LDAP
+    /// list queries when the background directory refresh is already current.
     async fn full_list_rows(&self, is_user: bool) -> Option<Vec<ListRow>> {
         if let Some(rows) = self.cached_full_list(is_user) {
             return Some(rows);
+        }
+        if self.identity_resolver.held_is_fresh() {
+            let (users, groups) = Self::list_rows_from_snapshot(&self.identity_resolver.snapshot());
+            self.store_full_list(true, &users);
+            self.store_full_list(false, &groups);
+            return Some(if is_user { users } else { groups });
         }
         self.fetch_and_store_full_list(is_user).await
     }
@@ -475,7 +491,8 @@ impl LdapClient {
     }
 
     /// Looks at directoryRevision and reloads when `schedule` says so. Returns
-    /// the revision of a reload that has just succeeded.
+    /// the revision of a reload that has just succeeded (including when the
+    /// directory currently has 0 POSIX users so host check-in still runs).
     pub async fn follow_directory(
         &self,
         schedule: &mut nfs_klldap_identity::ReloadSchedule,
@@ -485,7 +502,7 @@ impl LdapClient {
             .await?;
         let held = self.identity_resolver.held_revision().value;
         schedule.due(&read, held.as_deref(), Instant::now())?;
-        let loaded = self.refresh_identity_data().await.unwrap_or(0) > 0;
+        let loaded = self.refresh_identity_counts().await.is_ok();
         schedule.record(loaded, read.is_ok(), Instant::now());
         if !loaded {
             return None;
@@ -500,27 +517,37 @@ impl LdapClient {
         self.identity_resolver.revision_offered()
     }
 
-    /// Bulk-reload the resolver's identity caches (which keeps the pooled
-    /// connection bound — this doubles as a keepalive) and rebuild the
-    /// autocomplete lists from them, without another search. Returns the
-    /// resolver's loaded identity count, or `None` when no service credentials
-    /// are configured.
-    pub async fn refresh_identity_data(&self) -> Option<usize> {
-        let (loaded, snapshot) = self
-            .with_identity(|resolver, bind_dn, bind_pw| {
-                let loaded = resolver.load_full_identities(bind_dn, bind_pw);
-                Some((loaded, resolver.snapshot()))
-            })
-            .await?;
-        let (users, groups) = Self::list_rows_from_snapshot(&snapshot);
-        // Nothing loaded may mean an outage: keep the lists that are there.
-        if !users.is_empty() {
+    /// Bulk-reload the resolver's identity caches via `reload_identities` so an
+    /// empty directory (`Ok(0)`) is distinct from an LDAP failure (`Err`), and
+    /// rebuild the autocomplete lists from the snapshot without another search.
+    pub async fn refresh_identity_counts(
+        &self,
+    ) -> Result<nfs_klldap_identity::IdentityCounts, String> {
+        let (bind_dn, bind_pw) = self
+            .service_bind_creds()
+            .ok_or_else(|| "LDAP service credentials are not configured".to_string())?;
+        let inner = Arc::clone(&self.identity_resolver);
+        let (result, snapshot) = tokio::task::spawn_blocking(move || {
+            let res = inner.reload_identities(&bind_dn, &bind_pw);
+            let snap = res.as_ref().ok().map(|_| inner.snapshot());
+            (res, snap)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let counts = result?;
+        if let Some(snapshot) = snapshot {
+            let (users, groups) = Self::list_rows_from_snapshot(&snapshot);
             self.store_full_list(true, &users);
-        }
-        if !groups.is_empty() {
             self.store_full_list(false, &groups);
         }
-        Some(loaded)
+        Ok(counts)
+    }
+
+    /// Bulk-reload returning loaded user count, or `None` when credentials are
+    /// missing or the reload failed.
+    #[cfg(test)]
+    pub async fn refresh_identity_data(&self) -> Option<usize> {
+        self.refresh_identity_counts().await.ok().map(|c| c.users)
     }
 
     /// Pure: the user and group lists out of a resolver snapshot. The resolver

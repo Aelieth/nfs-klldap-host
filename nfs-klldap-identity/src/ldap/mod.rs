@@ -13,7 +13,10 @@ pub mod trust;
 pub use filter::escape_ldap_filter;
 pub use bind_check::{check_bind, BindProblem};
 pub use tls::{ldap_conn_settings, ldap_conn_settings_trusting, ldap_tls_policy};
-pub use trust::{certs_from_pem, holds_root, probe_server, to_pem, CertRefusal, ServerTrust};
+pub use trust::{
+    certs_from_pem, holds_root, probe_server, probe_server_with_custom_ca, to_pem, CertRefusal,
+    ServerTrust,
+};
 pub use posix::{
     effective_ldap_search_bases, resolve_posix_attribute_mapping, LdapSearchBasesInput,
     PosixAttributeMapping, PosixMappingInput,

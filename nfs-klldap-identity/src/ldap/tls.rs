@@ -55,11 +55,13 @@ pub fn ldap_conn_settings_trusting(
         .set_config(verifying_client_config(trusted)?))
 }
 
-/// LdapConnSettings honoring the shared policy; loads the custom CA when verifying.
-pub fn ldap_conn_settings(
+/// LdapConnSettings honoring the shared policy; uses a cached TLS config when
+/// provided, or builds one from `tls_cacert` / system roots.
+pub(crate) fn ldap_conn_settings_with_config(
     no_tls_verify: bool,
     start_tls: bool,
     tls_cacert: Option<&str>,
+    cached_config: Option<&Arc<rustls::ClientConfig>>,
 ) -> LdapConnSettings {
     // Bounded connect so a dead/filtered LDAP host cannot hang a resolver
     // worker thread (pooled-connection path has no other watchdog).
@@ -70,22 +72,40 @@ pub fn ldap_conn_settings(
     if no_tls_verify {
         return s.set_no_tls_verify(true);
     }
-    if let Some(ca) = tls_cacert.filter(|c| !c.trim().is_empty()) {
-        match client_config_with_cacert(ca) {
-            Ok(cfg) => return s.set_config(cfg),
-            Err(e) => {
-                eprintln!(
-                    "WARN [nfs-klldap-identity] ldap_tls_cacert '{ca}' unusable ({e}); \
-                     failing closed (TLS verification will reject until fixed)"
-                );
-                return s.set_config(rejecting_client_config());
-            }
-        }
+    if let Some(cfg) = cached_config {
+        return s.set_config(Arc::clone(cfg));
     }
-    match verifying_client_config(&[]) {
+    match build_verifying_client_config(tls_cacert) {
         Ok(cfg) => s.set_config(cfg),
         Err(_) => s.set_config(rejecting_client_config()),
     }
+}
+
+/// Builds a verifying rustls ClientConfig for `tls_cacert` (isolated to that
+/// file, matching SSSD) or system roots when unset.
+pub(crate) fn build_verifying_client_config(
+    tls_cacert: Option<&str>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    if let Some(ca) = tls_cacert.filter(|c| !c.trim().is_empty()) {
+        return client_config_with_cacert(ca).map_err(|e| {
+            eprintln!(
+                "WARN [nfs-klldap-identity] cannot read certificate file '{ca}' ({e}); \
+                 directory lookups will fail until the file is restored or updated in Settings \
+                 (shares stay up)"
+            );
+            e.to_string()
+        });
+    }
+    verifying_client_config(&[])
+}
+
+/// LdapConnSettings honoring the shared policy; loads the custom CA when verifying.
+pub fn ldap_conn_settings(
+    no_tls_verify: bool,
+    start_tls: bool,
+    tls_cacert: Option<&str>,
+) -> LdapConnSettings {
+    ldap_conn_settings_with_config(no_tls_verify, start_tls, tls_cacert, None)
 }
 
 #[cfg(test)]

@@ -192,6 +192,7 @@ struct LoadedDirectory {
     resolver: &'static IdLdapResolver,
     counts: IdentityCounts,
     binds: u64,
+    allow_empty_groups: bool,
 }
 
 /// Loads every user and group. None means the held set stays as it was.
@@ -200,10 +201,11 @@ fn load_directory() -> Option<LoadedDirectory> {
     let (resolver, dn, pw) = get_or_init_resolver()?;
     // Bind delta makes KLLDAP login pressure visible per rebulk cycle.
     let binds_before = resolver.bind_stats();
+    let allow_empty_groups = resolver.revision_moved_for_empty_groups();
     match resolver.reload_identities(dn, pw) {
         Ok(counts) => {
             let binds = resolver.bind_stats().saturating_sub(binds_before);
-            Some(LoadedDirectory { resolver, counts, binds })
+            Some(LoadedDirectory { resolver, counts, binds, allow_empty_groups })
         }
         Err(e) => {
             eprintln!("[idhelper] WARN: rebulk aborted — LDAP bulk load failed ({e}); keeping existing NSS stores");
@@ -223,13 +225,17 @@ fn apply_directory(
     paths: &RebulkPaths<'_>,
 ) -> Option<RebulkOutcome> {
     let IdentityCounts { users, groups } = loaded.counts;
-    if users == 0 {
+    let has_cached_users = cache
+        .entries
+        .values()
+        .any(|r| r.kind == PrincipalKind::User);
+    if users == 0 && has_cached_users {
         eprintln!("[idhelper] WARN: rebulk aborted — LDAP bulk load returned 0 users; keeping existing NSS stores");
         return None;
     }
     let has_supplemental =
         |r: &crate::common::Resolved| r.kind == PrincipalKind::User && !r.supplemental_gids.is_empty();
-    if groups == 0 && cache.entries.values().any(has_supplemental) {
+    if groups == 0 && !loaded.allow_empty_groups && cache.entries.values().any(has_supplemental) {
         eprintln!("[idhelper] WARN: rebulk aborted — LDAP bulk load returned 0 groups, but cached users have some; keeping existing NSS stores");
         return None;
     }
@@ -1364,9 +1370,17 @@ mod directory_watch_tests {
 
             b.dir.remove("cn=users,ou=groups,dc=t");
             b.dir.remove("cn=media,ou=groups,dc=t");
+            // Truncation with a moved revision is still refused.
             b.dir.set_revision(Some("43"));
-            assert_eq!(b.look(POLL), (1, 0), "an empty group list is not believed");
+            b.dir.set_fault(Some(Fault::Truncated));
+            assert_eq!(b.look(POLL), (1, 0), "a truncated group list is not believed");
             assert_eq!(b.held_revision().as_deref(), Some("42"));
+
+            // An explicit Ok(empty) with a moved directoryRevision lets the last
+            // deleted group propagate instead of sticking forever.
+            b.dir.set_fault(None);
+            assert_eq!(b.look(POLL), (1, 1), "deleting the last group propagates on moved revision");
+            assert_eq!(b.held_revision().as_deref(), Some("43"));
         });
     }
 

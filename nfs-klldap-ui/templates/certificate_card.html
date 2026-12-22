@@ -12,6 +12,23 @@
   </form>
   {% endif %}
 {% endif %}
+{% if switch_to_system_store %}
+  {% if let Some(path) = missing_ca_file %}
+  <strong>The configured CA file <code>{{ path }}</code> could not be read.</strong>
+  KLLDAP's certificate is already trusted by the built-in certificate store, so you can switch to it or restore the file.
+  {% else %}
+  <strong>KLLDAP now uses a certificate from a standard authority, not the saved certificate.</strong>
+  Switch to the built-in certificate store so directory lookups can verify it.
+  {% endif %}
+  {% if off_by_environment %}
+  The container setting <code>NFS_KLLDAP_SSSD_LDAP_TLS_REQCERT</code> turns the check off. Remove it and start the container again.
+  {% else %}
+  <form method="post" action="/certificate" style="margin-top:.5rem">
+    <button type="submit" class="btn btn-primary">Use built-in certificates</button>
+    <span class="muted">Restarts the services. Shares are away for a few seconds.</span>
+  </form>
+  {% endif %}
+{% endif %}
 {% if let Some(sha256) = fingerprint %}
   <strong>KLLDAP's certificate is not trusted yet.</strong>
   Until you trust it, someone on your network could pretend to be KLLDAP and read passwords.

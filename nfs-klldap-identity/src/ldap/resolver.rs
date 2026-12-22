@@ -20,8 +20,8 @@ use crate::ldap::fake::FakeDirectory;
 use crate::ldap::filter::escape_ldap_filter;
 use crate::ldap::held::{HeldGroup, HeldSet, HeldUser};
 use crate::ldap::posix::{
-    effective_ldap_search_bases, resolve_posix_attribute_mapping, LdapSearchBasesInput,
-    PosixAttributeMapping, PosixMappingInput,
+    effective_ldap_search_base, effective_ldap_search_bases, resolve_posix_attribute_mapping,
+    LdapSearchBasesInput, PosixAttributeMapping, PosixMappingInput,
 };
 use crate::ldap::revision::{HeldRevision, DIRECTORY_REVISION_ATTR};
 
@@ -45,12 +45,14 @@ pub struct LdapResolverInputs {
 /// Small sync resolver used by nfs-klldap-idhelper (and diagnostics).
 pub struct IdLdapResolver {
     ldap_uri: String,
+    search_base: Option<String>,
     user_base: String,
     group_base: String,
     posix_attributes: PosixAttributeMapping,
     no_tls_verify: bool,
     start_tls: bool,
     tls_cacert: Option<String>,
+    cached_tls_config: Mutex<Option<Arc<rustls::ClientConfig>>>,
 
     /// The last good full load. The caches below hold only what was looked up
     /// one by one since then.
@@ -95,6 +97,8 @@ struct HeldState {
     /// Rises each time a load brings different identities.
     changes: u64,
     revision: HeldRevision,
+    /// Most recent directoryRevision observed by `read_directory_revision`.
+    last_seen_revision: Option<String>,
     /// Whether the server has a directoryRevision. None until it was asked.
     offers_revision: Option<bool>,
 }
@@ -106,11 +110,11 @@ pub struct IdentityCounts {
     pub groups: usize,
 }
 
-/// A live bound connection plus the DN it authenticated as and when it was last
-/// used, so an idle connection can be dropped before the server times it out.
+/// A live bound connection plus the credentials hash it authenticated with and
+/// when it was last used, so an idle or re-credentialed connection is dropped.
 struct PooledConn {
     conn: Conn,
-    bound_as: String,
+    creds: u64,
     last_used: Instant,
 }
 
@@ -234,12 +238,14 @@ impl IdLdapResolver {
     ) -> Self {
         Self {
             ldap_uri: ldap_uri.to_string(),
+            search_base: None,
             user_base: user_base.to_string(),
             group_base: group_base.to_string(),
             posix_attributes,
             no_tls_verify,
             start_tls,
             tls_cacert,
+            cached_tls_config: Mutex::new(None),
             held: Mutex::new(HeldState::default()),
             load_gate: Mutex::new(()),
             last_load_try: Mutex::new(None),
@@ -274,6 +280,7 @@ impl IdLdapResolver {
             false,
             None,
         );
+        resolver.search_base = Some(root.to_string());
         resolver.fake = Some(directory);
         resolver
     }
@@ -316,6 +323,7 @@ impl IdLdapResolver {
 
     /// TLS decisions delegate to the shared ldap_tls_policy (cacert-aware).
     pub fn from_inputs(inputs: &LdapResolverInputs) -> Self {
+        let search_base = effective_ldap_search_base(&inputs.search_bases, &inputs.realm);
         let (user_base, group_base) =
             effective_ldap_search_bases(&inputs.search_bases, &inputs.realm);
         let attrs = resolve_posix_attribute_mapping(&inputs.posix_mapping);
@@ -327,7 +335,7 @@ impl IdLdapResolver {
             inputs.ldap_id_use_start_tls,
         );
 
-        Self::new(
+        let mut resolver = Self::new(
             &inputs.ldap_uri,
             &user_base,
             &group_base,
@@ -335,7 +343,20 @@ impl IdLdapResolver {
             no_tls_verify,
             start_tls,
             inputs.ldap_tls_cacert.clone(),
-        )
+        );
+        resolver.search_base = Some(search_base);
+        resolver
+    }
+
+    pub fn held_is_fresh(&self) -> bool {
+        self.held_set().1
+    }
+
+    pub fn revision_moved_for_empty_groups(&self) -> bool {
+        let held = self.held();
+        held.offers_revision == Some(true)
+            && held.last_seen_revision.is_some()
+            && held.last_seen_revision != held.revision.value
     }
 
     pub fn user_base(&self) -> &str {
@@ -353,7 +374,12 @@ impl IdLdapResolver {
     /// Makes the next lookups ask the server. The held set stays as the answer
     /// for when the server has none.
     pub fn clear_caches(&self) {
-        self.held().confirmed_at = None;
+        {
+            let mut held = self.held();
+            held.confirmed_at = None;
+            held.revision.value = None;
+            held.last_seen_revision = None;
+        }
         self.clear_lookups();
     }
 
@@ -412,11 +438,46 @@ impl IdLdapResolver {
     }
 
     fn build_conn_settings(&self) -> LdapConnSettings {
-        crate::ldap::tls::ldap_conn_settings(
-            self.no_tls_verify,
-            self.start_tls,
-            self.tls_cacert.as_deref(),
-        )
+        if self.no_tls_verify {
+            return crate::ldap::tls::ldap_conn_settings_with_config(
+                true,
+                self.start_tls,
+                self.tls_cacert.as_deref(),
+                None,
+            );
+        }
+        let cached = {
+            self.cached_tls_config
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
+        if let Some(cfg) = cached {
+            return crate::ldap::tls::ldap_conn_settings_with_config(
+                false,
+                self.start_tls,
+                self.tls_cacert.as_deref(),
+                Some(&cfg),
+            );
+        }
+        match crate::ldap::tls::build_verifying_client_config(self.tls_cacert.as_deref()) {
+            Ok(cfg) => {
+                *self.cached_tls_config.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(Arc::clone(&cfg));
+                crate::ldap::tls::ldap_conn_settings_with_config(
+                    false,
+                    self.start_tls,
+                    self.tls_cacert.as_deref(),
+                    Some(&cfg),
+                )
+            }
+            Err(_) => crate::ldap::tls::ldap_conn_settings_with_config(
+                false,
+                self.start_tls,
+                self.tls_cacert.as_deref(),
+                None,
+            ),
+        }
     }
 
     fn extract_first_attr(se: &SearchEntry, name: &str) -> Option<String> {
@@ -470,6 +531,20 @@ impl IdLdapResolver {
         out
     }
 
+    /// Root search base: explicit configured `search_base` when present (handles
+    /// non-`dc=` trees like `o=company`), else the first `dc=` suffix of `base`.
+    fn directory_root(&self, configured: &str) -> String {
+        if let Some(root) = self
+            .search_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return root.to_string();
+        }
+        self.dc_base_from(configured)
+    }
+
     /// Builds a fallback search base from the first dc= suffix in the DN.
     /// Supports principal-style lookups when the primary base does not match.
     fn dc_base_from(&self, base: &str) -> String {
@@ -480,39 +555,46 @@ impl IdLdapResolver {
         }
     }
 
-    /// Takes the pooled connection when it is bound as `bind_dn` and has not
-    /// gone idle; a conn bound as someone else, or one that has sat idle past
-    /// POOL_IDLE_MAX, is discarded so the pool never mixes identities or hands
-    /// back a connection the server has likely already closed.
-    fn take_pooled_conn(&self, bind_dn: &str) -> Option<Conn> {
+    /// Takes the pooled connection when it is bound with `creds` and has not
+    /// gone idle; foreign-credential or stale entries are closed after the pool
+    /// lock is dropped.
+    fn take_pooled_conn(&self, creds: u64) -> Option<Conn> {
         let now = Instant::now();
-        let mut pool = self.conn_pool.lock().unwrap_or_else(|p| p.into_inner());
-        // Stale or foreign-identity entries never survive a take pass.
-        let (mut keep, stale): (Vec<_>, Vec<_>) = pool
-            .drain(..)
-            .partition(|p| p.bound_as == bind_dn && !pool_entry_stale(p.last_used, now));
-        let taken = keep.pop();
-        *pool = keep;
+        let (taken, stale) = {
+            let mut pool = self.conn_pool.lock().unwrap_or_else(|p| p.into_inner());
+            let (mut keep, stale): (Vec<_>, Vec<_>) = pool
+                .drain(..)
+                .partition(|p| p.creds == creds && !pool_entry_stale(p.last_used, now));
+            let taken = keep.pop();
+            *pool = keep;
+            (taken, stale)
+        };
         for p in stale {
             p.conn.close();
         }
         taken.map(|p| p.conn)
     }
 
-    fn store_pooled_conn(&self, conn: Conn, bind_dn: &str) {
-        let mut pool = self.conn_pool.lock().unwrap_or_else(|p| p.into_inner());
-        if pool.len() >= POOL_MAX_CONNS {
-            // Full pool: the surplus connection is simply closed.
-            conn.close();
-            return;
+    fn store_pooled_conn(&self, conn: Conn, creds: u64) {
+        let surplus = {
+            let mut pool = self.conn_pool.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.len() >= POOL_MAX_CONNS {
+                Some(conn)
+            } else {
+                pool.push(PooledConn { conn, creds, last_used: Instant::now() });
+                None
+            }
+        };
+        if let Some(c) = surplus {
+            c.close();
         }
-        pool.push(PooledConn { conn, bound_as: bind_dn.to_string(), last_used: Instant::now() });
     }
 
     /// One dead pooled connection means the server closed them all, and each
     /// one left would cost a search one of its tries.
     fn close_pooled_conns(&self) {
-        for p in self.conn_pool.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+        let drained = std::mem::take(&mut *self.conn_pool.lock().unwrap_or_else(|p| p.into_inner()));
+        for p in drained {
             p.conn.close();
         }
     }
@@ -554,7 +636,7 @@ impl IdLdapResolver {
         let unanswered = |message: String| SearchError { message, rejected: false };
         let mut last = String::new();
         for attempt in 0..3u64 {
-            let pooled = self.take_pooled_conn(bind_dn);
+            let pooled = self.take_pooled_conn(creds);
             let reused = pooled.is_some();
             let start = match pooled {
                 Some(conn) => Start::Pooled(conn),
@@ -573,11 +655,11 @@ impl IdLdapResolver {
             }
             match outcome {
                 Outcome::Answered(entries, conn) => {
-                    self.store_pooled_conn(conn, bind_dn);
+                    self.store_pooled_conn(conn, creds);
                     return Ok(entries);
                 }
                 Outcome::Rejected(message, conn) => {
-                    self.store_pooled_conn(conn, bind_dn);
+                    self.store_pooled_conn(conn, creds);
                     return Err(SearchError { message, rejected: true });
                 }
                 Outcome::BindRefused(message) => {
@@ -628,7 +710,7 @@ impl IdLdapResolver {
         let (uri, dn, pw) = (self.ldap_uri.clone(), bind_dn.to_string(), bind_pw.to_string());
         let (request, did_bind2) = (request.clone(), Arc::clone(&did_bind));
         std::thread::spawn(move || {
-            let _ = tx.send(run_search(start, &uri, &dn, &pw, request, &did_bind2));
+            let _ = tx.send(run_search(start, &uri, &dn, &pw, request, op_timeout, &did_bind2));
         });
         let outcome = rx.recv_timeout(op_timeout).unwrap_or_else(|_| {
             Outcome::Stalled(format!("ldap operation timed out after {}s", op_timeout.as_secs()))
@@ -716,7 +798,7 @@ impl IdLdapResolver {
 
         let bases = {
             let mut v = vec![self.user_base.clone()];
-            let dc = self.dc_base_from(&self.user_base);
+            let dc = self.directory_root(&self.user_base);
             if dc != self.user_base {
                 v.push(dc);
             }
@@ -725,36 +807,56 @@ impl IdLdapResolver {
 
         // Set when a search returns a hard error (server unreachable): all bases
         // share one connection, so trying the rest — or the UPN pass — only
-        // repeats the same ~10s×3 stall. Skip ahead to the negative cache.
+        // repeats the same ~10s×3 stall. A server-side rejection (e.rejected)
+        // still lets the next base try.
         let mut unreachable = false;
         for base in &bases {
-            match self.service_search(base, &name_filter, attrs.clone(), bind_dn, bind_pw) {
+            let req = SearchRequest {
+                base: base.clone(),
+                scope: Scope::Subtree,
+                filter: name_filter.clone(),
+                attrs: attrs.clone(),
+            };
+            match self.search(&req, bind_dn, bind_pw) {
                 Ok(entries) => {
                     for se in entries {
-                        let display = Self::extract_display_name(&se, &full_attr, name);
+                        let canonical = Self::extract_first_attr(&se, &name_attr)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| name.to_string());
+                        let display = Self::extract_display_name(&se, &full_attr, &canonical);
                         if let Some(uid_str) = Self::extract_first_attr(&se, &uid_attr) {
                             if let Ok(u) = uid_str.parse::<i32>() {
                                 let g = Self::extract_first_attr(&se, &gid_attr)
                                     .and_then(|s| s.trim().parse::<i32>().ok());
                                 let user = CachedUser {
-                                    id: name.to_string(),
+                                    id: canonical.clone(),
                                     uid_number: Some(u),
                                     primary_gid: g,
                                     display_name: display.clone(),
                                     fetched_at: Instant::now(),
                                 };
-                                self.user_cache
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .insert(name.to_string(), user.clone());
+                                {
+                                    let mut cache = self
+                                        .user_cache
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    cache.insert(canonical.clone(), user.clone());
+                                    if name != canonical {
+                                        cache.insert(name.to_string(), user.clone());
+                                    }
+                                }
                                 if let Some(uid) = user.uid_number {
-                                    self.user_by_uid_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(uid, user);
+                                    self.user_by_uid_cache
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .insert(uid, user);
                                 }
                                 return Some((u, g, display));
                             }
                         }
                     }
                 }
+                Err(e) if e.rejected => continue,
                 Err(_) => {
                     unreachable = true;
                     break;
@@ -771,34 +873,53 @@ impl IdLdapResolver {
                 escape_ldap_filter(name)
             );
             for base in &bases {
-                if let Ok(entries) =
-                    self.service_search(base, &p_filter, attrs.clone(), bind_dn, bind_pw)
-                {
-                    for se in entries {
-                        let display = Self::extract_display_name(&se, &full_attr, name);
-                        if let Some(uid_str) = Self::extract_first_attr(&se, &uid_attr) {
-                            if let Ok(u) = uid_str.parse::<i32>() {
-                                let g = Self::extract_first_attr(&se, &gid_attr)
-                                    .and_then(|s| s.trim().parse::<i32>().ok());
-                                let short = principal_local_part(name).to_string();
-                                let user = CachedUser {
-                                    id: short.clone(),
-                                    uid_number: Some(u),
-                                    primary_gid: g,
-                                    display_name: display.clone(),
-                                    fetched_at: Instant::now(),
-                                };
-                                self.user_cache
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .insert(short.clone(), user.clone());
-                                if let Some(uid) = user.uid_number {
-                                    self.user_by_uid_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(uid, user);
+                let req = SearchRequest {
+                    base: base.clone(),
+                    scope: Scope::Subtree,
+                    filter: p_filter.clone(),
+                    attrs: attrs.clone(),
+                };
+                match self.search(&req, bind_dn, bind_pw) {
+                    Ok(entries) => {
+                        for se in entries {
+                            let canonical = Self::extract_first_attr(&se, &name_attr)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| principal_local_part(name).to_string());
+                            let display = Self::extract_display_name(&se, &full_attr, &canonical);
+                            if let Some(uid_str) = Self::extract_first_attr(&se, &uid_attr) {
+                                if let Ok(u) = uid_str.parse::<i32>() {
+                                    let g = Self::extract_first_attr(&se, &gid_attr)
+                                        .and_then(|s| s.trim().parse::<i32>().ok());
+                                    let user = CachedUser {
+                                        id: canonical.clone(),
+                                        uid_number: Some(u),
+                                        primary_gid: g,
+                                        display_name: display.clone(),
+                                        fetched_at: Instant::now(),
+                                    };
+                                    {
+                                        let mut cache = self
+                                            .user_cache
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        cache.insert(canonical.clone(), user.clone());
+                                        if name != canonical {
+                                            cache.insert(name.to_string(), user.clone());
+                                        }
+                                    }
+                                    if let Some(uid) = user.uid_number {
+                                        self.user_by_uid_cache
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .insert(uid, user);
+                                    }
+                                    return Some((u, g, display));
                                 }
-                                return Some((u, g, display));
                             }
                         }
                     }
+                    Err(e) if e.rejected => continue,
+                    Err(_) => break,
                 }
             }
         }
@@ -837,6 +958,9 @@ impl IdLdapResolver {
         let attrs: Vec<String> = vec![
             name_attr.clone(),
             gid_attr.clone(),
+            self.posix_attributes.group_member.clone(),
+            "uniqueMember".into(),
+            "memberUid".into(),
             "cn".into(),
             "displayName".into(),
         ];
@@ -1026,6 +1150,9 @@ impl IdLdapResolver {
         let attrs: Vec<String> = vec![
             name_attr.clone(),
             gid_attr.clone(),
+            self.posix_attributes.group_member.clone(),
+            "uniqueMember".into(),
+            "memberUid".into(),
             "cn".into(),
             "displayName".into(),
         ];
@@ -1192,7 +1319,15 @@ impl IdLdapResolver {
         bind_pw: &str,
     ) -> (Vec<i32>, bool) {
         let mut gids: Vec<i32> = vec![];
-        if let Some((_, Some(g), _)) = self.resolve_user(name_or_principal, bind_dn, bind_pw) {
+        let short = principal_local_part(name_or_principal);
+        let primary = self
+            .resolve_user(name_or_principal, bind_dn, bind_pw)
+            .or_else(|| {
+                (short != name_or_principal)
+                    .then(|| self.resolve_user(short, bind_dn, bind_pw))
+                    .flatten()
+            });
+        if let Some((_, Some(g), _)) = primary {
             if !gids.contains(&g) {
                 gids.push(g);
             }
@@ -1535,11 +1670,19 @@ impl IdLdapResolver {
         ];
         let filter = format!("(objectClass={})", pa.user_object_class);
         let (entries, from_root) = self
-            .list_all(&self.user_base, &filter, attrs, before.users_from_root, bind_dn, bind_pw)
+            .list_all(
+                &self.user_base,
+                &filter,
+                attrs,
+                before.users_from_root,
+                false,
+                (bind_dn, bind_pw),
+            )
             .map_err(|e| format!("users: {e}"))?;
         // A service account that lost its reader group still sees itself.
+        let norm_bind = normalize_dn(bind_dn);
         let only_self = !entries.is_empty()
-            && entries.iter().all(|se| se.dn.eq_ignore_ascii_case(bind_dn));
+            && entries.iter().all(|se| normalize_dn(&se.dn) == norm_bind);
         if only_self && before.users.len() > 1 {
             return Err("users: the service account sees only itself".into());
         }
@@ -1558,8 +1701,16 @@ impl IdLdapResolver {
             "displayName".into(),
         ];
         let filter = format!("(objectClass={})", pa.group_object_class);
+        let allow_empty_groups = self.revision_moved_for_empty_groups();
         let (entries, from_root) = self
-            .list_all(&self.group_base, &filter, attrs, before.groups_from_root, bind_dn, bind_pw)
+            .list_all(
+                &self.group_base,
+                &filter,
+                attrs,
+                before.groups_from_root,
+                allow_empty_groups,
+                (bind_dn, bind_pw),
+            )
             .map_err(|e| format!("groups: {e}"))?;
         set.groups_from_root = from_root;
         for se in &entries {
@@ -1593,18 +1744,20 @@ impl IdLdapResolver {
         filter: &str,
         attrs: Vec<String>,
         held_from_root: bool,
-        bind_dn: &str,
-        bind_pw: &str,
+        allow_empty_from_root: bool,
+        (bind_dn, bind_pw): (&str, &str),
     ) -> Result<(Vec<SearchEntry>, bool), String> {
         let mut request = SearchRequest {
-            base: self.dc_base_from(configured),
+            base: self.directory_root(configured),
             scope: Scope::Subtree,
             filter: filter.into(),
             attrs,
         };
         let is_root = request.base == configured;
         let why = match self.search(&request, bind_dn, bind_pw) {
-            Ok(entries) if !entries.is_empty() || is_root => return Ok((entries, true)),
+            Ok(entries) if !entries.is_empty() || is_root || allow_empty_from_root => {
+                return Ok((entries, true))
+            }
             Ok(_) => "empty answer from the directory root".to_string(),
             Err(e) if e.rejected && !is_root => e.message,
             Err(e) => return Err(e.message),
@@ -1659,7 +1812,8 @@ impl IdLdapResolver {
     }
 
     /// Puts a loaded set in force, unless it is empty where the held one is
-    /// not: an empty answer is never "these identities are gone".
+    /// not: an empty answer is never "these identities are gone" unless KLLDAP
+    /// explicitly answered Ok(empty) for groups after advancing directoryRevision.
     fn hold(&self, set: HeldSet) -> Result<IdentityCounts, String> {
         let counts = IdentityCounts { users: set.users.len(), groups: set.groups.len() };
         {
@@ -1667,7 +1821,10 @@ impl IdLdapResolver {
             if counts.users == 0 && !held.set.users.is_empty() {
                 return Err(format!("no users in the answer, {} held", held.set.users.len()));
             }
-            if counts.groups == 0 && !held.set.groups.is_empty() {
+            let revision_moved = held.offers_revision == Some(true)
+                && held.last_seen_revision.is_some()
+                && held.last_seen_revision != held.revision.value;
+            if counts.groups == 0 && !held.set.groups.is_empty() && !revision_moved {
                 return Err(format!("no groups in the answer, {} held", held.set.groups.len()));
             }
             if !held.set.same_identities(&set) {
@@ -1703,7 +1860,7 @@ impl IdLdapResolver {
             return Ok(None);
         }
         let request = SearchRequest {
-            base: self.dc_base_from(&self.user_base),
+            base: self.directory_root(&self.user_base),
             scope: Scope::Base,
             filter: "(objectClass=*)".into(),
             attrs: vec![DIRECTORY_REVISION_ATTR.into()],
@@ -1726,6 +1883,7 @@ impl IdLdapResolver {
             .filter(|v| !v.is_empty());
         let mut held = self.held();
         held.offers_revision = Some(found.is_some());
+        held.last_seen_revision = found.clone();
         if found.is_some() && found == held.revision.value {
             held.confirmed_at = Some(Instant::now());
         }
@@ -1805,6 +1963,43 @@ impl IdLdapResolver {
         snap
     }
 
+}
+
+/// Normalizes DN whitespace around `,` and `=` and lowercases for comparison.
+fn normalize_dn(dn: &str) -> String {
+    dn.split(',')
+        .map(|rdn| {
+            rdn.split('=')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("=")
+                .to_ascii_lowercase()
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+impl Drop for IdLdapResolver {
+    fn drop(&mut self) {
+        // Each pooled `ldap3::LdapConn` owns an internal Tokio runtime; dropping
+        // one directly on a Tokio async worker thread panics. Offload live LDAP
+        // connections to a detached OS thread so any caller may drop safely.
+        let conns: Vec<PooledConn> = self
+            .conn_pool
+            .get_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let has_ldap = conns.iter().any(|p| matches!(p.conn, Conn::Ldap(_)));
+        if has_ldap {
+            let _ = std::thread::Builder::new()
+                .name("ldap-pool-drop".into())
+                .spawn(move || {
+                    for p in conns {
+                        p.conn.close();
+                    }
+                });
+        }
+    }
 }
 
 /// Supplemental gids from LDAP snapshot group membership for a machine principal.
@@ -2113,12 +2308,62 @@ mod tests {
 
         dir.remove("cn=users,ou=groups,dc=t");
         dir.remove("cn=media,ou=groups,dc=t");
-        still_there("empty group list");
+        still_there("empty group list without revision move");
+        // When KLLDAP advances directoryRevision and explicitly returns 0 groups,
+        // deleting the last group must propagate.
+        dir.set_revision(Some("42"));
+        assert_eq!(r.read_directory_revision("dn", "pw"), Ok(Some("42".into())));
+        assert_eq!(
+            r.reload_identities("uid=svc,ou=people,dc=t", "pw"),
+            Ok(IdentityCounts { users: 2, groups: 0 })
+        );
+        assert!(r.snapshot().groups.is_empty());
+        r.hold_revision(Some("42".into()));
+
         dir.put_group("users", 3000, &[]);
+        dir.set_revision(Some("43"));
+        assert_eq!(r.read_directory_revision("dn", "pw"), Ok(Some("43".into())));
+        r.reload_identities("dn", "pw").expect("restore users group");
+        r.hold_revision(Some("43".into()));
         dir.remove("uid=alice,ou=people,dc=t");
-        still_there("the service account sees only itself");
+        assert!(r.reload_identities("uid=svc, ou=people, dc=t", "pw").is_err(), "only_self with spaces");
         dir.remove("uid=svc,ou=people,dc=t");
-        still_there("empty user list");
+        assert!(r.reload_identities("uid=svc,ou=people,dc=t", "pw").is_err(), "empty user list");
+    }
+
+    #[test]
+    fn non_dc_search_base_is_used_for_revision_and_full_load() {
+        let dir = Arc::new(FakeDirectory::new("o=acme"));
+        dir.put_user("alice", 3001, 3000, &[]);
+        dir.put_group("users", 3000, &[]);
+        dir.set_revision(Some("9"));
+        let r = IdLdapResolver::over_fake(Arc::clone(&dir));
+        assert_eq!(r.read_directory_revision("dn", "pw"), Ok(Some("9".into())));
+        let counts = r.reload_identities("dn", "pw").expect("non-dc load");
+        assert_eq!(counts, IdentityCounts { users: 1, groups: 1 });
+        assert_eq!(
+            dir.take_searches(),
+            [
+                "o=acme Base (objectClass=*)",
+                "o=acme Subtree (objectClass=posixAccount)",
+                "o=acme Subtree (objectClass=posixGroup)"
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_caches_drops_held_revision_and_pool_distinguishes_passwords() {
+        let (dir, r) = fake_with_alice();
+        assert_eq!(r.read_directory_revision("dn", "pw1"), Ok(Some("41".into())));
+        r.reload_identities("dn", "pw1").expect("load");
+        r.hold_revision(Some("41".into()));
+        assert_eq!(r.held_revision().value.as_deref(), Some("41"));
+        r.clear_caches();
+        assert_eq!(r.held_revision().value, None);
+        // Changing password with the same bind DN must not reuse the old pool entry.
+        assert_eq!(dir.binds(), 1);
+        assert!(r.read_directory_revision("dn", "pw2").is_ok());
+        assert_eq!(dir.binds(), 2);
     }
 
     #[test]
@@ -2165,8 +2410,9 @@ mod tests {
     #[test]
     fn server_restart_costs_one_bind_and_no_failure() {
         let (dir, r) = fake_with_alice();
+        let creds = creds_key("dn", "pw");
         for _ in 0..POOL_MAX_CONNS {
-            r.store_pooled_conn(Conn::Fake(0), "dn");
+            r.store_pooled_conn(Conn::Fake(0), creds);
         }
         dir.restart();
         assert!(r.reload_identities("dn", "pw").is_ok());

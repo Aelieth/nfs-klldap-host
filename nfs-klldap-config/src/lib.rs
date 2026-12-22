@@ -145,8 +145,8 @@ pub use constants::{
 
 // Single TLS policy source of truth lives in nfs-klldap-identity (cacert-aware).
 pub use nfs_klldap_identity::{
-    certs_from_pem, holds_root, ldap_conn_settings, ldap_tls_policy, probe_server, to_pem, BindProblem,
-    CertRefusal, ServerTrust,
+    certs_from_pem, holds_root, ldap_conn_settings, ldap_tls_policy, probe_server,
+    probe_server_with_custom_ca, to_pem, BindProblem, CertRefusal, ServerTrust,
 };
 
 mod signals;

@@ -147,7 +147,7 @@ impl CertificateBox {
     fn look(cfg: &NfsKlldapConfig, confirmed_sha256: &str) -> Self {
         let mut shown = Self::default();
         match certificate::examine(cfg) {
-            Finding::Checked | Finding::CheckIsOff => {
+            Finding::Checked | Finding::CheckIsOff | Finding::SwitchToSystemStore { .. } => {
                 shown.in_order = Some(cfg.ldap_uri.clone());
             }
             Finding::Confirm {

@@ -108,6 +108,7 @@ impl HeldSet {
         self.users == other.users
             && self.groups == other.groups
             && self.gid_by_dn == other.gid_by_dn
+            && self.id_by_principal == other.id_by_principal
     }
 
     /// The TEST_REBULK_POPULATE set: `u:name:uid:gid` and `g:name:gid[:m1,m2]`,

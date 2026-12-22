@@ -152,6 +152,7 @@ impl AppState {
             .map_err(|e| format!("fs lock poisoned: {e}"))? = fs;
         // Share paths may now sit on different mounts; drop stale verdicts.
         self.acl_caps.invalidate_all();
+        self.check_in.poke();
         Ok(())
     }
 

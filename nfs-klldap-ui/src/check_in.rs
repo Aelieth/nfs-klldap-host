@@ -12,7 +12,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
 use crate::web::share_list::{share_list, ShareInfo};
@@ -72,6 +72,7 @@ pub(crate) enum WebAddress {
 #[derive(Clone)]
 pub struct CheckIn {
     revision: Arc<watch::Sender<Option<String>>>,
+    poke: Arc<Notify>,
     status: Arc<Mutex<Option<String>>>,
     address: Arc<Mutex<WebAddress>>,
     offered: Arc<Mutex<Option<bool>>>,
@@ -81,6 +82,7 @@ impl Default for CheckIn {
     fn default() -> Self {
         Self {
             revision: Arc::new(watch::Sender::new(None)),
+            poke: Arc::new(Notify::new()),
             status: Arc::new(Mutex::new(None)),
             address: Arc::default(),
             offered: Arc::new(Mutex::new(None)),
@@ -126,13 +128,17 @@ impl CheckIn {
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = line;
     }
 
-    /// Drops any standing status line. A Settings save calls this when the
-    /// KLLDAP web address changed, so the panel stops showing a complaint about
-    /// an address the admin just corrected. The loop sets a fresh, accurate
-    /// status — a success or a renewed error for a still-bad address — within
-    /// one tick, so the clear is optimistic and never masks a real failure.
+    /// Wakes the check-in loop right away (e.g. after a share list reload).
+    pub(crate) fn poke(&self) {
+        self.poke.notify_one();
+    }
+
+    /// Drops any standing status line and wakes the check-in loop right away
+    /// so a newly saved klldap_web_url or share list is applied immediately
+    /// without waiting for the next timer tick.
     pub(crate) fn clear_status(&self) {
         self.set_status(None);
+        self.poke();
     }
 
     /// Records whether the directory offers a revision, so the Settings panel
@@ -451,7 +457,7 @@ struct Account {
 
 struct Checker {
     handle: CheckIn,
-    trusted: Vec<CertificateDer<'static>>,
+    tls_config: Result<Arc<rustls::ClientConfig>, String>,
     timings: Timings,
     source: Source,
     account: Option<Account>,
@@ -483,7 +489,7 @@ impl Checker {
     ) -> Self {
         Self {
             handle,
-            trusted: trusted.to_vec(),
+            tls_config: nfs_klldap_identity::ldap::trust::verifying_client_config(trusted),
             timings,
             source,
             account: None,
@@ -504,19 +510,25 @@ impl Checker {
     }
 
     async fn run(mut self, mut revisions: watch::Receiver<Option<String>>) {
+        let poke = self.handle.poke.clone();
         loop {
-            let mut called = tokio::select! {
+            let (mut called, poked) = tokio::select! {
                 changed = revisions.changed() => {
                     if changed.is_err() {
                         return;
                     }
                     tokio::time::sleep(self.timings.join).await;
-                    true
+                    (true, false)
                 }
-                _ = tokio::time::sleep(self.timings.tick) => false,
+                _ = poke.notified() => (true, true),
+                _ = tokio::time::sleep(self.timings.tick) => (false, false),
             };
             called |= revisions.has_changed().unwrap_or(false);
             let revision = revisions.borrow_and_update().clone();
+            if poked {
+                self.retry_at = None;
+                self.missed = None;
+            }
             self.step(revision, called).await;
         }
     }
@@ -557,6 +569,8 @@ impl Checker {
             .filter(|u| !u.is_empty());
         let target = match saved {
             Some(address) => {
+                self.found = None;
+                self.missed = None;
                 self.handle.set_web_address(WebAddress::NotSearched);
                 let Some(target) = Target::parse(address) else {
                     self.report(
@@ -769,7 +783,12 @@ impl Checker {
             .map_err(|why| unreachable_outcome(&account.target, &why))?;
         let answer: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
         let user = &account.user;
-        if answer[LOGIN_MFA_FIELD] == Value::Bool(true) {
+        let body_lower = String::from_utf8_lossy(&reply.body).to_ascii_lowercase();
+        let mfa_required = answer[LOGIN_MFA_FIELD] == Value::Bool(true)
+            || (matches!(reply.status, 401 | 403)
+                && (body_lower.contains("mfa enrollment required")
+                    || body_lower.contains("totp code required")));
+        if mfa_required {
             return Err(Outcome::Stop(format!(
                 "KLLDAP wants account '{user}' to set up two-factor sign-in, so it cannot check \
                  in. In KLLDAP, add it to the lldap_mfa_disabled group (see KLLDAP's \
@@ -786,9 +805,9 @@ impl Checker {
                  Restart and apply."
             ))),
             (300..=399, _) => Err(redirect_outcome(&account.target)),
-            (status, _) => Err(Outcome::Stop(format!(
+            (status, _) => Err(Outcome::Later(format!(
                 "{url} answered the sign-in with HTTP {status}, which does not look like KLLDAP. \
-                 Set klldap_web_url in Settings to KLLDAP's web address."
+                 Set klldap_web_url in Settings to KLLDAP's web address. Trying again."
             ))),
         }
     }
@@ -895,7 +914,7 @@ impl Checker {
         if !target.tls {
             return send(stream, request, self.timings.body_cap).await;
         }
-        let config = nfs_klldap_identity::ldap::trust::verifying_client_config(&self.trusted)?;
+        let config = self.tls_config.clone()?;
         let name = ServerName::try_from(target.host.clone())
             .map_err(|_| "the host name is not valid for TLS".to_string())?;
         let stream = tokio_rustls::TlsConnector::from(config)
@@ -1147,6 +1166,19 @@ mod tests {
         let (c, line, seen) = once(vec![plain(200, mfa)]).await;
         assert!(line.contains("lldap_mfa_disabled") && c.stopped, "{line}");
         assert_eq!(count(&seen), 1);
+
+        // KLLDAP 0.8.6 can also answer HTTP 401 plain text for MFA/TOTP.
+        for text in ["MFA enrollment required", "TOTP code required"] {
+            let (c, line, seen) = once(vec![plain(401, text)]).await;
+            assert!(line.contains("lldap_mfa_disabled") && c.stopped, "{line}");
+            assert_eq!(count(&seen), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn unexpected_404_during_startup_retries_later_instead_of_stopping() {
+        let (c, line, _) = once(vec![plain(404, "starting")]).await;
+        assert!(line.contains("HTTP 404") && !c.stopped && c.retry_at.is_some(), "{line}");
     }
 
     #[tokio::test]

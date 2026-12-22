@@ -295,6 +295,9 @@ pub(crate) fn rejecting_client_config() -> Arc<ClientConfig> {
 pub enum ServerTrust {
     /// Verifies already; nothing to ask.
     Trusted,
+    /// Not trusted by the stored custom CA alone, but trusted by the system
+    /// store (e.g. KLLDAP switched from a private CA to a public certificate).
+    TrustedBySystemStore,
     /// Would verify once the admin confirms this certificate.
     NeedsConfirmation {
         anchor: CertificateDer<'static>,
@@ -436,14 +439,10 @@ impl ServerCertVerifier for RecordingVerifier {
     }
 }
 
-/// Connects, reads the server's certificate and judges it. Sends no name and
-/// no password. Blocking: call it off the async runtime. Err means no TLS
-/// connection could be made.
-pub fn probe_server(
+fn probe_chain(
     ldap_uri: &str,
     start_tls: bool,
-    trusted: &[CertificateDer<'static>],
-) -> Result<ServerTrust, String> {
+) -> Result<(Vec<CertificateDer<'static>>, ServerName<'static>), String> {
     let host = crate::krb5::extract_host_from_uri(ldap_uri);
     let name = ServerName::try_from(host.clone())
         .map_err(|_| format!("'{host}' is not a name a certificate can carry"))?;
@@ -463,7 +462,59 @@ pub fn probe_server(
     if chain.is_empty() {
         return Err("the connection is not encrypted".into());
     }
-    Ok(judge_chain(SYSTEM_ROOTS.clone(), trusted, &chain, &name, UnixTime::now()))
+    Ok((chain, name))
+}
+
+/// Connects, reads the server's certificate and judges it. Sends no name and
+/// no password. Blocking: call it off the async runtime. Err means no TLS
+/// connection could be made.
+pub fn probe_server(
+    ldap_uri: &str,
+    start_tls: bool,
+    trusted: &[CertificateDer<'static>],
+) -> Result<ServerTrust, String> {
+    let (chain, name) = probe_chain(ldap_uri, start_tls)?;
+    Ok(judge_chain(
+        SYSTEM_ROOTS.clone(),
+        trusted,
+        &chain,
+        &name,
+        UnixTime::now(),
+    ))
+}
+
+/// Like `probe_server`, for an active custom CA config: verifies against
+/// `trusted` alone first (matching SSSD and runtime TLS isolation). If that
+/// fails while the system store trusts the chain, returns
+/// `ServerTrust::TrustedBySystemStore` so the UI can offer a one-click switch.
+pub fn probe_server_with_custom_ca(
+    ldap_uri: &str,
+    start_tls: bool,
+    trusted: &[CertificateDer<'static>],
+) -> Result<ServerTrust, String> {
+    let (chain, name) = probe_chain(ldap_uri, start_tls)?;
+    Ok(judge_chain_custom(trusted, &chain, &name, UnixTime::now()))
+}
+
+fn judge_chain_custom(
+    trusted: &[CertificateDer<'static>],
+    chain: &[CertificateDer<'static>],
+    host: &ServerName<'_>,
+    now: UnixTime,
+) -> ServerTrust {
+    if !trusted.is_empty() {
+        if let Ok(verifier) = StoredCertVerifier::new(RootCertStore::empty(), trusted) {
+            if check_chain(&verifier, chain, host, now).is_ok() {
+                return ServerTrust::Trusted;
+            }
+        }
+    }
+    if let Ok(sys) = StoredCertVerifier::new(SYSTEM_ROOTS.clone(), &[]) {
+        if check_chain(&sys, chain, host, now).is_ok() {
+            return ServerTrust::TrustedBySystemStore;
+        }
+    }
+    judge_chain(RootCertStore::empty(), trusted, chain, host, now)
 }
 
 #[cfg(test)]

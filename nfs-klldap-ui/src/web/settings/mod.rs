@@ -910,7 +910,11 @@ pub(crate) async fn reload_nfs_client(
     if !state.directory_in_use() {
         return standalone_status_box();
     }
-    let fresh = match crate::config::load_config_from(&state.config_path) {
+    let config_path = state.config_path.clone();
+    let fresh = match tokio::task::spawn_blocking(move || crate::config::load_config_from(&config_path))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
         Ok(c) => c,
         Err(e) => {
             let mut err = String::from("<div id='nfs-client-status' class='alert alert-danger'>");
@@ -934,9 +938,13 @@ pub(crate) async fn reload_nfs_client(
     let (mut new_client, _no_tls_verify) = crate::ldap::LdapClient::from_config(&fresh);
     match new_client.authenticate(&user, &pass).await {
         Ok(()) => {
-            {
-                *state.lldap.write().await = std::sync::Arc::new(new_client);
-            }
+            let old = {
+                let mut guard = state.lldap.write().await;
+                std::mem::replace(&mut *guard, std::sync::Arc::new(new_client))
+            };
+            // Dropping a warm LdapClient closes pooled ldap3 runtimes; offload
+            // from the async worker thread.
+            tokio::task::spawn_blocking(move || drop(old));
             let mut ok = String::from("<div id='nfs-client-status' class='alert alert-success'>");
             ok.push_str("<strong>NFS client reloaded successfully.</strong><br>");
             ok.push_str(&format!("Now authenticated as <code>{}</code> using current values from nfs-klldap.conf.<br>", html_escape(&user)));
@@ -1164,23 +1172,21 @@ pub(crate) async fn settings_refresh_identity(
         }));
     }
     let client = state.lldap.read().await.clone();
-    Ok(match client.refresh_identity_data().await {
-        Some(n) => Json(SetupTestResponse {
+    Ok(match client.refresh_identity_counts().await {
+        Ok(counts) => Json(SetupTestResponse {
             ok: true,
             message: Some("Identity refresh complete.".into()),
             error: None,
             log: Some(format!(
-                "Bulk reload complete: {n} identities (0 can mean an empty directory or an unreachable LDAP server). Autocomplete lists repopulated."
+                "Bulk reload complete: {} users, {} groups. Autocomplete lists repopulated.",
+                counts.users, counts.groups
             )),
         }),
-        None => Json(SetupTestResponse {
+        Err(err) => Json(SetupTestResponse {
             ok: false,
             message: None,
-            error: Some(
-                "LDAP service credentials are not configured (or the refresh task failed)."
-                    .into(),
-            ),
-            log: Some("<strong>Status</strong>\nNo service bind available — nothing refreshed.".into()),
+            error: Some(format!("Identity refresh failed: {err}")),
+            log: Some(format!("<strong>Status</strong>\n{err}")),
         }),
     })
 }

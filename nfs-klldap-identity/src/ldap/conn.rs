@@ -36,7 +36,7 @@ impl Conn {
     pub fn close(self) {
         match self {
             Conn::Ldap(mut c) => {
-                let _ = c.unbind();
+                let _ = c.with_timeout(Duration::from_secs(2)).unbind();
             }
             #[cfg(any(test, feature = "test-support"))]
             Conn::Fake(_) => {}
@@ -70,6 +70,13 @@ fn is_passing_trouble(rc: u32) -> bool {
     matches!(rc, 1 | 51 | 52 | 80)
 }
 
+fn is_timeout_error(err: &ldap3::LdapError) -> bool {
+    match err {
+        ldap3::LdapError::Io { source } => source.kind() == std::io::ErrorKind::TimedOut,
+        other => other.to_string().to_ascii_lowercase().contains("timeout"),
+    }
+}
+
 /// Binds when needed, then searches. Runs on the caller's worker thread;
 /// `did_bind` is set once a bind is sent.
 pub(super) fn run_search(
@@ -78,8 +85,10 @@ pub(super) fn run_search(
     bind_dn: &str,
     bind_pw: &str,
     request: SearchRequest,
+    op_timeout: Duration,
     did_bind: &AtomicBool,
 ) -> Outcome {
+    let reused = matches!(start, Start::Pooled(_));
     let mut ldap = match start {
         Start::Pooled(Conn::Ldap(c)) => c,
         #[cfg(any(test, feature = "test-support"))]
@@ -89,38 +98,43 @@ pub(super) fn run_search(
         Start::Fresh(settings) => {
             let mut fresh = match LdapConn::with_settings(settings, uri) {
                 Ok(c) => c,
+                Err(e) if is_timeout_error(&e) => return Outcome::Stalled(format!("connect: {e}")),
                 Err(e) => return Outcome::Broken(format!("connect: {e}")),
             };
             did_bind.store(true, Ordering::Relaxed);
-            match fresh.simple_bind(bind_dn, bind_pw) {
+            match fresh.with_timeout(op_timeout).simple_bind(bind_dn, bind_pw) {
                 Ok(res) if res.rc == 0 => Box::new(fresh),
                 Ok(res) if is_passing_trouble(res.rc) => {
                     return Outcome::Broken(format!("bind: {res}"))
                 }
                 Ok(res) => return Outcome::BindRefused(format!("bind refused: {res}")),
+                Err(e) if is_timeout_error(&e) => return Outcome::Stalled(format!("bind: {e}")),
                 Err(e) => return Outcome::Broken(format!("bind: {e}")),
             }
         }
     };
 
-    match ldap.search(&request.base, request.scope, &request.filter, request.attrs) {
+    match ldap
+        .with_timeout(op_timeout)
+        .search(&request.base, request.scope, &request.filter, request.attrs)
+    {
         Ok(SearchResult(entries, res)) if res.rc == 0 => Outcome::Answered(
             entries.into_iter().map(SearchEntry::construct).collect(),
             Conn::Ldap(ldap),
         ),
-        // busy, unavailable.
-        Ok(SearchResult(_, res)) if matches!(res.rc, 51 | 52) => {
-            let _ = ldap.unbind();
+        // strongerAuthRequired (session expired), busy, unavailable; plus
+        // insufficientAccessRights on a reused bind (rebind once to pick up
+        // restored group rights, while a fresh bind keeps Rejected so older
+        // servers without directoryRevision still settle on their timer).
+        Ok(SearchResult(_, res)) if matches!(res.rc, 8 | 51 | 52) || (res.rc == 50 && reused) => {
             Outcome::Broken(format!("search: {res}"))
         }
         // Any other code, sizeLimitExceeded included: a partial list is no list.
         Ok(SearchResult(_, res)) => {
             Outcome::Rejected(format!("search: {res}"), Conn::Ldap(ldap))
         }
-        Err(e) => {
-            let _ = ldap.unbind();
-            Outcome::Broken(format!("search: {e}"))
-        }
+        Err(e) if is_timeout_error(&e) => Outcome::Stalled(format!("search: {e}")),
+        Err(e) => Outcome::Broken(format!("search: {e}")),
     }
 }
 

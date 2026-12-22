@@ -8,8 +8,8 @@ use axum::extract::{Form, State};
 use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use nfs_klldap_config::{
-    certificate_problem_text, certs_from_pem, holds_root, ldap_tls_policy, probe_server, to_pem,
-    NfsKlldapConfig, ServerTrust,
+    certificate_problem_text, certs_from_pem, holds_root, ldap_tls_policy, probe_server,
+    probe_server_with_custom_ca, to_pem, NfsKlldapConfig, ServerTrust,
 };
 use rustls::pki_types::CertificateDer;
 use serde::Deserialize;
@@ -35,6 +35,11 @@ pub(crate) enum Finding {
     NotEncrypted,
     /// The certificate is in order, but nothing checks it yet.
     CheckIsOff,
+    /// A stored custom CA does not match (or its file is unreadable), while the
+    /// system store already trusts KLLDAP's certificate.
+    SwitchToSystemStore {
+        missing_file: Option<String>,
+    },
     /// The admin must confirm this one. `pem` is what gets stored.
     Confirm {
         sha256: String,
@@ -77,6 +82,30 @@ fn stored_pem(cfg: &NfsKlldapConfig) -> String {
     }
 }
 
+fn custom_ca_configured(cfg: &NfsKlldapConfig) -> (bool, Option<String>) {
+    if let Some(file) = cfg
+        .sssd
+        .ldap_tls_cacert
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if file == SYSTEM_BUNDLE {
+            return (false, None);
+        }
+        let readable = std::fs::read(file)
+            .ok()
+            .is_some_and(|bytes| !certs_from_pem(&bytes).is_empty());
+        return (true, (!readable).then(|| file.to_string()));
+    }
+    let has_inline = cfg
+        .sssd
+        .ldap_tls_certificate
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    (has_inline, None)
+}
+
 /// Asks KLLDAP for its certificate and judges it. Sends no password.
 /// Blocking: call it off the async runtime.
 pub(crate) fn examine(cfg: &NfsKlldapConfig) -> Finding {
@@ -88,12 +117,20 @@ pub(crate) fn examine(cfg: &NfsKlldapConfig) -> Finding {
         s.tls_ca_file().as_deref(),
         s.ldap_id_use_start_tls,
     );
-    if !uri.starts_with("ldaps://") && !start_tls {
+    if !uri.to_ascii_lowercase().starts_with("ldaps://") && !start_tls {
         return Finding::NotEncrypted;
     }
-    match probe_server(uri, start_tls, &stored_certificates(cfg)) {
+    let (has_custom_ca, missing_file) = custom_ca_configured(cfg);
+    let stored = stored_certificates(cfg);
+    let probed = if has_custom_ca && !unchecked {
+        probe_server_with_custom_ca(uri, start_tls, &stored)
+    } else {
+        probe_server(uri, start_tls, &stored)
+    };
+    match probed {
         Ok(ServerTrust::Trusted) if unchecked => Finding::CheckIsOff,
         Ok(ServerTrust::Trusted) => Finding::Checked,
+        Ok(ServerTrust::TrustedBySystemStore) => Finding::SwitchToSystemStore { missing_file },
         Ok(ServerTrust::NeedsConfirmation {
             anchor,
             sha256,
@@ -144,6 +181,7 @@ pub(crate) fn decide(
     }
     match examine(cfg) {
         Finding::Checked => Ok(Decision::KeepStored),
+        Finding::SwitchToSystemStore { .. } => Ok(Decision::SystemStore),
         Finding::CheckIsOff if stored_pem(cfg).trim().is_empty() => Ok(Decision::SystemStore),
         Finding::CheckIsOff if cfg.sssd.ldap_tls_cacert.is_some() => {
             // SSSD reads only the named file, not the system's store.
@@ -212,6 +250,8 @@ pub(crate) fn apply_decision(
 #[template(path = "certificate_card.html")]
 struct CertificateCard {
     check_is_off: bool,
+    switch_to_system_store: bool,
+    missing_ca_file: Option<String>,
     fingerprint: Option<String>,
     is_server_cert: bool,
     needs_ca_file: bool,
@@ -231,6 +271,10 @@ fn render_card(finding: Finding, off_by_environment: bool) -> String {
         Finding::Checked | Finding::NoAnswer(_) => return String::new(),
         Finding::NotEncrypted => card.not_encrypted = true,
         Finding::CheckIsOff => card.check_is_off = true,
+        Finding::SwitchToSystemStore { missing_file } => {
+            card.switch_to_system_store = true;
+            card.missing_ca_file = missing_file;
+        }
         Finding::Confirm {
             sha256,
             is_server_cert,
@@ -455,5 +499,18 @@ mod tests {
         cfg.sssd.ldap_tls_cacert = Some("   ".into());
         cfg.sssd.ldap_tls_certificate = Some(certificate());
         assert!(!stored_certificates(&cfg).is_empty());
+    }
+
+    #[test]
+    fn switch_to_system_store_card_shows_plain_message_and_missing_path() {
+        let moved = render_card(Finding::SwitchToSystemStore { missing_file: None }, false);
+        assert!(moved.contains("standard authority") && moved.contains("Use built-in certificates"));
+        let missing = render_card(
+            Finding::SwitchToSystemStore {
+                missing_file: Some("/config/old-ca.pem".into()),
+            },
+            false,
+        );
+        assert!(missing.contains("/config/old-ca.pem") && missing.contains("could not be read"));
     }
 }

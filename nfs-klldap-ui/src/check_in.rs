@@ -126,6 +126,15 @@ impl CheckIn {
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = line;
     }
 
+    /// Drops any standing status line. A Settings save calls this when the
+    /// KLLDAP web address changed, so the panel stops showing a complaint about
+    /// an address the admin just corrected. The loop sets a fresh, accurate
+    /// status — a success or a renewed error for a still-bad address — within
+    /// one tick, so the clear is optimistic and never masks a real failure.
+    pub(crate) fn clear_status(&self) {
+        self.set_status(None);
+    }
+
     /// Records whether the directory offers a revision, so the Settings panel
     /// and the log can note a pre-0.8.6 KLLDAP. None (not asked yet, or a
     /// failed/unreachable read) is ignored, so a swapped client or a down

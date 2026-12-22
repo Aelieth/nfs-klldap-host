@@ -459,6 +459,137 @@ fn reload_config_and_fs_picks_up_share_edits() {
     assert_eq!(cfg.shares[1].name, "s2");
 }
 
+async fn post_settings_form(app: &Router, uri: &str, token: &str, body: String) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap();
+    let req = add_session_cookie(req, token);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+// N6 Tier B: a Settings save of klldap_web_url reaches the in-memory config at
+// once (so the check-in loop and status panel pick it up without a "Restart and
+// apply"), on both the structured form and the raw-TOML paths, while every
+// other setting stays staged. The success message says the web address applied
+// now only when it actually changed. Driven through the real handlers.
+#[tokio::test]
+async fn saving_the_klldap_web_address_hot_applies_only_that_field() {
+    const APPLIED_NOW: &str = "The KLLDAP web address applies now";
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (state, _mi) = acl_watch_state(&tmp, "", true);
+    assert!(
+        state.config.read().unwrap().klldap_web_url.is_none(),
+        "fixture starts with no web address"
+    );
+    let bind_before = state.config.read().unwrap().sssd.ldap_default_bind_dn.clone();
+
+    let cp = state.config_path.clone();
+    let token = state.auth.create_privileged_session("webadmin");
+    let probe = state.clone();
+    let app = router(state);
+
+    // Raw TOML save: set the address AND change the bind DN on disk in one
+    // save. Only the web address may reach memory; the bind DN stays staged.
+    let disk = std::fs::read_to_string(&cp).unwrap();
+    let raw = format!(
+        "klldap_web_url = \"https://klldap.raw.example\"\n{}",
+        disk.replace(
+            &format!("ldap_default_bind_dn = \"{bind_before}\""),
+            "ldap_default_bind_dn = \"uid=staged\"",
+        )
+    );
+    let (st, html) = post_settings_form(
+        &app,
+        "/settings/save-raw",
+        &token,
+        format!("raw_content={}", urlencoding::encode(&raw)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.raw.example"),
+        "raw save must hot-apply the web address into memory"
+    );
+    assert_eq!(
+        probe.config.read().unwrap().sssd.ldap_default_bind_dn,
+        bind_before,
+        "the bind DN changed on disk must stay staged in memory, not hot-applied"
+    );
+    assert!(html.contains(APPLIED_NOW), "a changed raw save must say the web address applied now");
+
+    // A rejected save changes nothing: invalid TOML never reaches the config.
+    let _ = post_settings_form(
+        &app,
+        "/settings/save-raw",
+        &token,
+        format!("raw_content={}", urlencoding::encode("[unclosed")),
+    )
+    .await;
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.raw.example"),
+        "a rejected save must not touch the in-memory web address"
+    );
+
+    // Structured form save sets a corrected address (the path a home admin
+    // uses); a re-save applies again, not just the first one.
+    let (st, html) = post_settings_form(
+        &app,
+        "/settings/save",
+        &token,
+        "klldap_web_url=https%3A%2F%2Fklldap.one.example".into(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.one.example"),
+        "form save must hot-apply the web address"
+    );
+    assert!(html.contains(APPLIED_NOW), "a changed form save must say the web address applied now");
+    let (st, _) = post_settings_form(
+        &app,
+        "/settings/save",
+        &token,
+        "klldap_web_url=https%3A%2F%2Fklldap.two.example".into(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.two.example"),
+        "a corrected address must hot-apply, not just the first save"
+    );
+
+    // Clearing the field back to blank also applies at once (TextOrClear).
+    let (st, _) = post_settings_form(&app, "/settings/save", &token, "klldap_web_url=".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        probe.config.read().unwrap().klldap_web_url.is_none(),
+        "clearing the address must hot-apply None, not keep the old value"
+    );
+
+    // A save that does not change the address (re-save blank) must NOT claim
+    // the web address applied now — it falls back to the staged wording.
+    let (st, html) = post_settings_form(&app, "/settings/save", &token, "klldap_web_url=".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !html.contains(APPLIED_NOW),
+        "an unchanged address must not claim it applied now"
+    );
+    assert!(
+        html.contains("take effect after"),
+        "an unchanged save keeps the staged wording"
+    );
+}
+
 fn write_watch_mountinfo(path: &std::path::Path, mount: &std::path::Path, capable: bool) {
     let fstype = if capable { "btrfs" } else { "vfat" };
     std::fs::write(

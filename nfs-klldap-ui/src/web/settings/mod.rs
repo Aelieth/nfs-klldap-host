@@ -632,11 +632,14 @@ pub(crate) async fn settings_save_raw(
             return Ok(Html(format!("<p class='alert alert-danger'>{}</p>", html_escape(&msg))));
         }
     };
-    let tpl = build_settings_template(
-        &state,
-        Some(user.0),
-        Some(format!("Raw TOML saved and validated. The watcher applies share/export changes gracefully; identity ([sssd]/kerberos) and core service settings are staged until 'Restart and apply'.{notes}")),
-    );
+    // N6: a corrected KLLDAP web address applies at once, no Restart needed.
+    let web_applied = state.hot_apply_klldap_web_url();
+    let msg = if web_applied {
+        format!("Raw TOML saved and validated. The KLLDAP web address applies now; the watcher applies share/export changes gracefully, and any other identity ([sssd]/kerberos) or core service changes take effect after 'Restart and apply'.{notes}")
+    } else {
+        format!("Raw TOML saved and validated. The watcher applies share/export changes gracefully; identity ([sssd]/kerberos) and core service settings are staged until 'Restart and apply'.{notes}")
+    };
+    let tpl = build_settings_template(&state, Some(user.0), Some(msg));
     Ok(Html(tpl.render().unwrap()))
 }
 pub(crate) async fn settings_save_structured(
@@ -683,11 +686,14 @@ pub(crate) async fn settings_save_structured(
             return Ok(Html(tpl.render().unwrap()));
         }
     };
-    let tpl = build_settings_template(
-        &state,
-        Some(user.0),
-        Some(format!("Structured settings saved (shares left untouched in TOML). Configs regenerate shortly; identity/TLS/WebUI settings take effect after 'Restart and apply'.{notes}")),
-    );
+    // N6: a corrected KLLDAP web address applies at once, no Restart needed.
+    let web_applied = state.hot_apply_klldap_web_url();
+    let msg = if web_applied {
+        format!("Structured settings saved (shares left untouched in TOML). The KLLDAP web address applies now; any other identity, TLS or WebUI changes take effect after 'Restart and apply'.{notes}")
+    } else {
+        format!("Structured settings saved (shares left untouched in TOML). Configs regenerate shortly; identity/TLS/WebUI settings take effect after 'Restart and apply'.{notes}")
+    };
+    let tpl = build_settings_template(&state, Some(user.0), Some(msg));
     Ok(Html(tpl.render().unwrap()))
 }
 /// Saves the shares editor form and mutates only [[shares]] in on-disk TOML.

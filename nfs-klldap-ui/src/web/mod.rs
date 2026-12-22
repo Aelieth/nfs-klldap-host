@@ -154,6 +154,42 @@ impl AppState {
         self.acl_caps.invalidate_all();
         Ok(())
     }
+
+    /// Narrow hot-apply for the KLLDAP web address (N6). After a Settings save
+    /// writes the config file, copy ONLY `klldap_web_url` from disk into the
+    /// in-memory config, so the check-in loop (which re-reads this config each
+    /// tick) and the Settings status panel pick up a corrected address without
+    /// a "Restart and apply". This deliberately does not call
+    /// `reload_config_and_fs`: every other setting — bind credentials,
+    /// identity, TLS — stays staged exactly as before. It runs on every
+    /// successful save, so a later correction of a typo, or a clear back to
+    /// blank, applies the same way.
+    ///
+    /// The in-container supervisor only reloads the WebUI when the exports or
+    /// shares fingerprint moves (see `plan_from_changes`); the web address
+    /// moves neither, so without this the address stays staged until a full
+    /// "Restart and apply" even in the full container, not only a bare WebUI.
+    ///
+    /// Returns whether the value changed, so a save handler can tell the admin
+    /// the web address applied now only when it actually did.
+    pub fn hot_apply_klldap_web_url(&self) -> bool {
+        let Ok(disk) = crate::config::load_config_from(&self.config_path) else {
+            return false;
+        };
+        let changed = {
+            let mut live = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let changed = live.klldap_web_url != disk.klldap_web_url;
+            live.klldap_web_url = disk.klldap_web_url;
+            changed
+        };
+        if changed {
+            // The standing status complained about the address that just
+            // changed; drop it so the panel stops nagging about an address the
+            // admin has fixed. The loop re-evaluates within one tick.
+            self.check_in.clear_status();
+        }
+        changed
+    }
 }
 
 /// Keytab hostname/realm/alert bundle passed into settings templates.

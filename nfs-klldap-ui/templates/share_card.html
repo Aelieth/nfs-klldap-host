@@ -1,6 +1,6 @@
 {# Single source for the Shares-pane card: settings.html includes it per row and
    GET /settings/share-card renders a blank one for "+ Add share". #}
-<div class="share-card-ed" data-idx="{{ row.idx }}" data-fs-limited="{% if row.fs_warning.is_some() %}1{% else %}0{% endif %}" data-acl-probed="{{ row.acl_probed }}">
+<div class="share-card-ed" data-idx="{{ row.idx }}" data-fs-limited="{% if row.disk_warning.is_some() || row.fs_warning.is_some() %}1{% else %}0{% endif %}" data-acl-probed="{{ row.acl_probed }}">
                     <div class="sc-hd">
                       <button type="button" class="sc-caret">&#9656;</button>
                       <span class="share-dot {% if row.effective_acl_capable %}acl{% else %}noacl{% endif %}"
@@ -17,6 +17,7 @@
                       </span>
                       <button type="button" class="sc-del" title="Remove share">&#10005;</button>
                     </div>
+                    {% if let Some(dw) = row.disk_warning %}<div class="alert alert-warning" style="font-size:.75em;padding:6px 8px;margin:8px 0 0">{{ dw }}</div>{% endif %}
                     <div class="sc-body">
                       {% if let Some(warn) = row.warning %}<div class="alert alert-warning" style="font-size:.75em;padding:6px 8px;margin:0 0 8px">{{ warn }}</div>{% endif %}
                       {% if let Some(fw) = row.fs_warning %}<div class="alert alert-warning" style="font-size:.75em;padding:6px 8px;margin:0 0 8px">{{ fw }}</div>{% endif %}

@@ -163,7 +163,7 @@ async fn settings_ganesha_roundtrip_cases() {
         let wmsg =
             nfs_klldap_config::share_fs_warning_message_with_mountinfo(&cfg, s0, Some(&mp_path));
         assert!(
-            wmsg.is_some() && wmsg.unwrap().contains("limited"),
+            wmsg.is_some_and(|w| w.contains("not be able to open this share")),
             "limited mountinfo must yield fs warning via shipped func"
         );
     }
@@ -178,7 +178,10 @@ async fn settings_ganesha_roundtrip_cases() {
     let grs = app.clone().oneshot(gr).await.unwrap();
     let gbody = axum::body::to_bytes(grs.into_body(), 1024*1024).await.unwrap();
     let ghtml = String::from_utf8_lossy(&gbody);
-    assert!(ghtml.contains("alert alert-warning") && (ghtml.contains("limited") || ghtml.contains("fs_warning") || ghtml.contains("NOACL")), "settings render must include limited fs warning badge via shipped template + mountinfo probe");
+    // The card is closed at first (its body is hidden), so the warning stands above the body.
+    let card = &ghtml[ghtml.find(r#"<div class="share-card-ed""#).expect("a share card")..];
+    let warning = card.find("not be able to open this share").expect("the disk warning is on the page");
+    assert!(warning < card.find(r#"<div class="sc-body">"#).unwrap(), "the disk warning must show on a closed card");
     // enable_acl unset (auto) must show Non-ACL status-dot — same as Share Permissions / Disable_ACL export.
     // (Legend also has bare share-dot.acl / .noacl keys; assert titled card dots only.)
     assert!(

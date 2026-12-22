@@ -500,8 +500,9 @@ pub(crate) async fn preview(
                     )
                 } else {
                     format!(
-                        "Creates the folder {host}. Members of {group} can open it and add \
-                         files; no one else can. Mount it as {mount}."
+                        "Creates the folder {host}. Members of {group} can open it, add files \
+                         and read them; no one else can. To change each other's files, their \
+                         computers must use umask 002. Mount it as {mount}."
                     )
                 };
             }

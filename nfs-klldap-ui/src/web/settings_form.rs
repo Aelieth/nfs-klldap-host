@@ -58,6 +58,8 @@ pub(crate) struct ShareTemplateRow {
     /// never hidden) with its explainer.
     pub navahi_global: bool,
     pub warning: Option<String>,
+    /// Set when clients cannot use the share because of its disk.
+    pub disk_warning: Option<String>,
     pub fs_warning: Option<String>,
     /// Set when the share is served without Kerberos.
     pub sys_warning: Option<&'static str>,
@@ -93,6 +95,7 @@ impl ShareTemplateRow {
             navahi_insecure: false,
             navahi_global: false,
             warning: None,
+            disk_warning: None,
             fs_warning: None,
             sys_warning: None,
             path_missing: None,

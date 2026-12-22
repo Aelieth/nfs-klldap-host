@@ -463,18 +463,16 @@ pub(crate) fn build_settings_template(
                 &s.name,
             )
             .map(|w| w.display_message()),
-            // Limited serve root first; otherwise flag ACL-incapable submounts
-            // hiding inside an ACL-serving tree (per-share model: a divergent
-            // submount is a config-health warning, not a per-directory state).
-            fs_warning: nfs_klldap_config::share_fs_warning_message_snapshot(&cfg, s, &snap)
-                .or_else(|| {
-                    nfs_klldap_config::share_divergent_submount_warning_snapshot(
-                        &cfg,
-                        s,
-                        &snap,
-                        status.effective_enable_acl,
-                    )
-                }),
+            disk_warning: nfs_klldap_config::share_fs_warning_message_snapshot(&cfg, s, &snap),
+            // ACL-incapable submounts hiding inside an ACL-serving tree
+            // (per-share model: a divergent submount is a config-health
+            // warning, not a per-directory state).
+            fs_warning: nfs_klldap_config::share_divergent_submount_warning_snapshot(
+                &cfg,
+                s,
+                &snap,
+                status.effective_enable_acl,
+            ),
             path_missing: {
                 let serve = cfg.serve_path_for(s);
                 if std::path::Path::new(&serve).is_dir() {

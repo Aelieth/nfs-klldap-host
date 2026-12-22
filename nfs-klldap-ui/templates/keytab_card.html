@@ -1,0 +1,34 @@
+<div class="alert{% if good.is_none() %} alert-warning{% endif %}" role="{% if good.is_none() %}alert{% else %}status{% endif %}" style="margin-bottom:0.75rem">
+{% if let Some(found) = good %}
+  <strong>Keytab found:</strong> <code style="word-break:break-all">{{ found }}</code>
+  {% if mounted %}
+  <div class="muted">It is mounted into the container. To change it, replace the file on the host and restart the container.</div>
+  {% endif %}
+{% else %}
+  <strong>Clients can't connect with Kerberos yet. This server needs its keytab.</strong>
+  {% if let Some(why) = problem %}
+  <div style="margin:.5rem 0">{{ why }}</div>
+  {% endif %}
+  {% if mounted %}
+  <div>This keytab is mounted into the container. Replace the file on the host and restart the container.</div>
+  {% endif %}
+{% endif %}
+{% if can_import %}
+  {% if good.is_some() %}<details style="margin-top:.5rem"><summary>Import a new keytab</summary>{% endif %}
+  <ol style="margin:.5rem 0">
+    <li>In KLLDAP, open Kerberos, then Principals.</li>
+    <li>Choose Add device and enter <code>{{ principal }}</code>
+      <button type="button" class="btn" data-name="{{ principal }}" onclick="navigator.clipboard.writeText(this.dataset.name)">Copy</button></li>
+    <li>Save the keytab it offers; it is shown only once.</li>
+    <li>Choose the file here.</li>
+  </ol>
+  <div class="muted">If the device exists already in KLLDAP, choose Rotate keys there to get a new keytab.</div>
+  <form method="post" action="/keytab" style="margin-top:.5rem">
+    <input type="hidden" name="keytab">
+    <input type="file" aria-label="Keytab file" required onchange="var i=this,f=i.files[0],h=i.form.elements.keytab;h.value='';i.setCustomValidity('');if(!f)return;if(f.size>65536){i.setCustomValidity('That file is too large to be a keytab.');i.reportValidity();return}var r=new FileReader();r.onload=function(){h.value=r.result.split(',')[1]||''};r.readAsDataURL(f)">
+    <button type="submit" class="btn btn-primary">Import keytab</button>
+    <span class="muted">Restarts the services. Shares are away for a few seconds.</span>
+  </form>
+  {% if good.is_some() %}</details>{% endif %}
+{% endif %}
+</div>

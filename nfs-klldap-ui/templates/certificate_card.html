@@ -1,0 +1,47 @@
+<div class="alert alert-warning" role="alert" style="margin-bottom:0.75rem">
+{% if check_is_off %}
+  <strong>KLLDAP's certificate is not being checked.</strong>
+  Someone on your network could pretend to be KLLDAP and read passwords.
+  {% if off_by_environment %}
+  The container setting <code>NFS_KLLDAP_SSSD_LDAP_TLS_REQCERT</code> turns the check off. Remove it and start the container again.
+  {% else %}
+  The certificate is in order, so you can turn the check on.
+  <form method="post" action="/certificate" style="margin-top:.5rem">
+    <button type="submit" class="btn btn-primary">Turn on the check</button>
+    <span class="muted">Restarts the services. Shares are away for a few seconds.</span>
+  </form>
+  {% endif %}
+{% endif %}
+{% if let Some(sha256) = fingerprint %}
+  <strong>KLLDAP's certificate is not trusted yet.</strong>
+  Until you trust it, someone on your network could pretend to be KLLDAP and read passwords.
+  <div style="margin:.5rem 0">Fingerprint (SHA-256):<br><code style="word-break:break-all">{{ sha256 }}</code></div>
+  <div class="muted">To compare it, run this on the KLLDAP server with {% if is_server_cert %}its certificate file{% else %}the certificate file of the authority that issued it{% endif %}:<br>
+  <code>openssl x509 -in cert.pem -noout -fingerprint -sha256</code></div>
+  {% if off_by_environment %}
+  <p>The container setting <code>NFS_KLLDAP_SSSD_LDAP_TLS_REQCERT</code> turns the check off. Remove it and start the container again.</p>
+  {% else %}
+  <form method="post" action="/certificate" style="margin-top:.5rem">
+    <input type="hidden" name="sha256" value="{{ sha256 }}">
+    <button type="submit" class="btn btn-primary">Trust this certificate</button>
+    <span class="muted">Restarts the services. Shares are away for a few seconds.</span>
+  </form>
+  {% endif %}
+{% endif %}
+{% if needs_ca_file %}
+  <strong>KLLDAP's certificate is not trusted yet.</strong>
+  It was issued by an authority this server does not know. Paste that authority's certificate here.
+  <form method="post" action="/certificate" style="margin-top:.5rem">
+    <textarea name="ca_text" rows="5" style="width:100%;font-family:monospace" placeholder="-----BEGIN CERTIFICATE-----" required></textarea>
+    <button type="submit" class="btn btn-primary">Trust this certificate</button>
+    <span class="muted">Restarts the services. Shares are away for a few seconds.</span>
+  </form>
+{% endif %}
+{% if not_encrypted %}
+  <strong>The connection to KLLDAP is not encrypted.</strong>
+  Someone on your network could read passwords. In Settings, change <code>ldap://</code> in KLLDAP's address to <code>ldaps://</code>, with KLLDAP's LDAPS port (usually 6360).
+{% endif %}
+{% if let Some(why) = refused %}
+  <strong>There is a problem with KLLDAP's certificate.</strong> {{ why }}
+{% endif %}
+</div>

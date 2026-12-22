@@ -1,16 +1,33 @@
 //! Share-array persistence helpers for the settings handlers.
 //! The scalar field surface lives in spec.rs (one FieldSpec row per field).
 
+/// Replaces nfs-klldap.conf. It holds the bind password, so it is private from
+/// the moment the new copy is created.
 pub(crate) fn atomic_write_config(path: &std::path::Path, content: &str) -> Result<(), String> {
-    let tmp = path.with_extension("conf.saving");
-    std::fs::write(&tmp, content.as_bytes()).map_err(|e| format!("Write failed: {}", e))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("Rename failed: {}", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    nfs_klldap_config::atomic_write_secret(path, content.as_bytes())
+        .map_err(|e| format!("Could not save {}: {e}", path.display()))
+}
+
+/// Saves new text for nfs-klldap.conf after the stricter check for saving.
+/// Only problems this save brings in stop it. Older ones come back as notes.
+pub(crate) fn save_config_text(path: &std::path::Path, text: &str) -> Result<Vec<String>, String> {
+    let label = path.display().to_string();
+    let parse = |t: &str| nfs_klldap_config::NfsKlldapConfig::parse_str(&label, t);
+    let new = parse(text).map_err(|e| format!("Not saved. {e}"))?;
+    let on_disk = std::fs::read_to_string(path).ok().and_then(|t| parse(&t).ok());
+    let notes = new
+        .check_for_save(on_disk.as_ref())
+        .map_err(|e| format!("Not saved. {e}"))?;
+    atomic_write_config(path, text)?;
+    Ok(notes)
+}
+
+/// What to add to a "saved" message for problems that were there before.
+pub(crate) fn notes_text(notes: &[String]) -> String {
+    if notes.is_empty() {
+        return String::new();
     }
-    Ok(())
+    format!(" Still to fix: {}", notes.join(" "))
 }
 
 /// Replace only the `[[shares]]` array in the raw TOML doc (shares-save path).
@@ -96,6 +113,9 @@ pub(crate) fn apply_shares_to_toml_doc(
         // Default-false economy (the rw idiom): only an explicit true writes.
         if s.navahi_insecure == Some(true) {
             t["navahi_insecure"] = toml_edit::value(true);
+        }
+        if let Some(g) = &s.collab_group {
+            t["collab_group"] = toml_edit::value(g.clone());
         }
         if let Some(sp) = &s.source_path {
             if !sp.trim().is_empty() {

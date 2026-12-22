@@ -14,6 +14,7 @@ use axum::http::header::CACHE_CONTROL;
 use axum::response::IntoResponse;
 use axum::Json;
 
+use super::share_list::share_list;
 use super::AppState;
 
 #[derive(serde::Serialize)]
@@ -39,11 +40,15 @@ struct ManifestShare {
     /// effective-exposure rule as the UI chip. Lets client tooling cross-check
     /// the advertised set it sees in avahi-browse against the flagged set.
     navahi: bool,
+    /// The KLLDAP group a group-share was made from, so the client kit can
+    /// set umask 002 for its members. Absent on an ordinary share.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collab_group: Option<String>,
 }
 
 /// GET /client-manifest.json. Deliberately unauthenticated (never calls
-/// require_auth) and exempt from the setup-wizard redirect: machine clients
-/// need JSON, not a 303 to an HTML wizard.
+/// require_auth) and exempt from the redirect to /setup: machine clients
+/// need JSON, not a 303 to an HTML page.
 pub(crate) async fn client_manifest(State(state): State<AppState>) -> impl IntoResponse {
     let snap =
         nfs_klldap_config::MountinfoSnapshot::capture(state.fs_probe_mountinfo_path.as_deref());
@@ -54,27 +59,17 @@ pub(crate) async fn client_manifest(State(state): State<AppState>) -> impl IntoR
         .config
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let shares: Vec<ManifestShare> = cfg
-        .shares
-        .iter()
-        .map(|s| {
-            let status = super::acl_status::share_acl_status(&state.acl_caps, &snap, &cfg, s);
-            ManifestShare {
-                name: s.name.clone(),
-                pseudo: nfs_klldap_config::derive_share_pseudo(s),
-                security: s
-                    .security
-                    .clone()
-                    .unwrap_or_else(|| cfg.ganesha.default_security.clone()),
-                rw: s.rw.unwrap_or(true),
-                acl: if status.effective_acl_capable {
-                    "acl"
-                } else {
-                    "noacl"
-                },
-                acl_state: status.state_label,
-                navahi: nfs_klldap_config::share_navahi_effective(&cfg, s),
-            }
+    let shares: Vec<ManifestShare> = share_list(&cfg, &state.acl_caps, &snap)
+        .into_iter()
+        .map(|s| ManifestShare {
+            name: s.name,
+            pseudo: s.pseudo,
+            security: s.security,
+            rw: s.rw,
+            acl: if s.acl { "acl" } else { "noacl" },
+            acl_state: s.acl_state,
+            navahi: s.navahi,
+            collab_group: s.collab_group,
         })
         .collect();
     let manifest = ClientManifest {

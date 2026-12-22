@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use crate::escape::escape_html;
 use crate::fs::ApplyProgress;
 
 use super::{AppState, require_auth};
@@ -517,7 +518,7 @@ fn acl_apply_gate(state: &AppState, host_path: &std::path::Path) -> AclGateView 
     // probe needs a directory, so file targets probe their parent.
     let node_real = {
         let fs = state.fs.read().unwrap_or_else(|p| p.into_inner());
-        fs.host_path_to_container_path(host_path).ok()
+        fs.node_container_path(host_path)
     };
     let node_path = node_real.unwrap_or_else(|| serve.clone());
     let node_dir = if node_path.is_dir() {
@@ -912,20 +913,13 @@ fn tree_fragment_html(state: &AppState, params: &TreeParams) -> String {
     }
 
     let diag = fs.diagnose_path(path);
-    let safe_path = params
-        .path
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    let safe_path = escape_html(&params.path);
     let mapped = diag
         .container_path
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(mapping failed)".into());
-    let safe_mapped = mapped
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    let safe_mapped = escape_html(&mapped);
     let hint: String = if !diag.allowed {
         "Path is outside configured share <code>host_path</code> roots.".to_string()
     } else if diag.container_path.is_none() {
@@ -934,7 +928,7 @@ fn tree_fragment_html(state: &AppState, params: &TreeParams) -> String {
         format!(
             "Mapped container path <code>{safe_mapped}</code> does not exist (configured serve path <code>{}</code>). \
              Set <code>container_path</code> to the real directory under <code>storage.container_root</code> and ensure the volume is mounted.",
-            diag.serve_path.replace('<', "&lt;"),
+            escape_html(&diag.serve_path),
         )
     } else {
         "Directory exists but could not be read (permissions?).".to_string()
@@ -1004,6 +998,9 @@ pub(crate) async fn dir_perms(
         owner_display = friendly_user_label(&l, owner).await;
         group_display = friendly_group_label(&l, group).await;
         drop(l);
+        if !state.directory_in_use() {
+            (owner_display, group_display) = (owner.to_string(), group.to_string());
+        }
         // Always carry the numeric ids — 0 included — so a root/nobody-owned
         // directory round-trips as 0:0 instead of decaying to "unset".
         owner_uid_hidden = owner.to_string();
@@ -1085,6 +1082,12 @@ pub(crate) async fn dir_perms(
             }
         }
     }
+    if !state.directory_in_use() {
+        // The number is all there is, and the row already shows it.
+        for list in [&mut users, &mut groups, &mut default_users, &mut default_groups] {
+            list.iter_mut().for_each(|v| (v.name, v.unknown) = (String::new(), false));
+        }
+    }
     let mask = table.mask_of(false).map(|m| AclMaskView { r: m.r, w: m.w, x: m.x });
     let default_mask = table.mask_of(true).map(|m| AclMaskView { r: m.r, w: m.w, x: m.x });
     let acl_extended = table.is_extended();
@@ -1156,6 +1159,9 @@ pub(crate) async fn search_users(
     if require_auth(&state, &headers).await.is_err() {
         return Html("<div class=\"suggestion\">Unauthorized</div>".to_string());
     }
+    if !state.directory_in_use() {
+        return Html(String::new());
+    }
 
     let mut html = String::new();
     if nobody_suggestion_matches(params.user_query_raw()) {
@@ -1170,8 +1176,8 @@ pub(crate) async fn search_users(
     for user in users.into_iter().filter(|u| u.uid_number.is_some()) {
         let uid = user.uid_number.unwrap_or(0);
         let name = user.display_name.unwrap_or(user.id.clone());
-        let safe_id = user.id.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-        let safe_name = name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let safe_id = escape_html(&user.id);
+        let safe_name = escape_html(&name);
         let label = format!("{} (UID {})", safe_name, uid);
         html.push_str(&format!(
             r#"<div class="suggestion" data-user-id="{}" data-uid="{}">{}</div>"#,
@@ -1192,6 +1198,9 @@ pub(crate) async fn search_groups(
     if require_auth(&state, &headers).await.is_err() {
         return Html("<div class=\"suggestion\">Unauthorized</div>".to_string());
     }
+    if !state.directory_in_use() {
+        return Html(String::new());
+    }
     let mut html = String::new();
     if nobody_suggestion_matches(params.group_query_raw()) {
         html.push_str(nobody_group_suggestion());
@@ -1205,8 +1214,8 @@ pub(crate) async fn search_groups(
     for group in groups.into_iter().filter(|g| g.gid_number.is_some()) {
         let gid = group.gid_number.unwrap_or(0);
         let name = group.display_name.unwrap_or(group.id.clone());
-        let safe_id = group.id.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-        let safe_name = name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let safe_id = escape_html(&group.id);
+        let safe_name = escape_html(&name);
         let label = format!("{} (GID {})", safe_name, gid);
         html.push_str(&format!(
             r#"<div class="suggestion" data-group-id="{}" data-gid="{}">{}</div>"#,
@@ -1222,10 +1231,7 @@ pub(crate) async fn search_groups(
 /// Inline panel alert for a failed LDAP owner/group resolution, with a Retry
 /// button that reloads the /dir-perms fragment. `kind` is "user" or "group".
 fn ldap_resolve_failure_alert(kind: &str, name: &str, path: &str) -> String {
-    let safe_name = name
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    let safe_name = escape_html(name);
     format!(
         r##"<div class="alert alert-danger alert-compact">
                             Could not find {kind} <strong>{safe_name}</strong> in LLDAP (or invalid number).
@@ -1281,6 +1287,12 @@ pub(crate) async fn apply_permissions(
         } else {
             needs_lock = true;
         }
+    }
+    if needs_lock && !state.directory_in_use() {
+        return Ok(Html(
+            r#"<div class="note-danger">Type the owner and group as numbers. Nothing was changed.</div>"#
+                .to_string(),
+        ));
     }
     if needs_lock {
         let lldap = state.lldap.read().await.clone();
@@ -1391,7 +1403,7 @@ pub(crate) async fn apply_permissions(
             if !gate.editable {
                 return Ok(Html(format!(
                     r#"<div class="note-danger">ACL editing is not available here: {} — nothing was changed.</div>"#,
-                    gate.short.replace('<', "&lt;").replace('>', "&gt;")
+                    escape_html(&gate.short)
                 )));
             }
         }
@@ -1428,11 +1440,7 @@ pub(crate) async fn apply_permissions(
                 }
             }
             if id == 0 && op != "mask" {
-                let safe_name = spec
-                    .name
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;")
-                    .replace('"', "&quot;");
+                let safe_name = escape_html(&spec.name);
                 return Ok(Html(format!(
                     r#"<div class="note-danger">Could not resolve ACL principal "{}" (unknown name or invalid id) — nothing was changed.</div>"#,
                     safe_name
@@ -1774,7 +1782,7 @@ pub(crate) async fn apply_permissions(
     });
     // Lands in #perm-panel .perm-body; the poller drives the Apply Log and, on finish, permissions.js
     // refetches /dir-perms for this data-path. data-attrs are the coordination points for the client.
-    let safe_path = form.path.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let safe_path = escape_html(&form.path);
     let placeholder = format!(
         r#"<div class="perm-applying" data-path="{}" data-applying="1">
     <span>⏳ Applying permissions — see the Apply Log below. Navigation locked until complete.</span>
@@ -1808,9 +1816,13 @@ fn apply_log_shell(inner_html: &str, active_cancel: bool, finished: bool, oob: b
 </div>"#
     )
 }
+/// `cmd` and `result_or_live` are plain text and are escaped here, once, for
+/// every caller: both carry file names as they are on disk.
 fn render_apply_status_oob(cmd: &str, result_or_live: &str, active_cancel: bool) -> String {
     let body = format!(
-        "<strong>Command</strong>\n{cmd}\n\n<strong>Status</strong>\n{result_or_live}"
+        "<strong>Command</strong>\n{}\n\n<strong>Status</strong>\n{}",
+        escape_html(cmd),
+        escape_html(result_or_live)
     );
     apply_log_shell(&body, active_cancel, !active_cancel, true)
 }
@@ -1995,7 +2007,7 @@ pub(crate) async fn acl_apply(
             StatusCode::UNPROCESSABLE_ENTITY,
             Html(format!(
                 r#"<div class="note-danger">ACL editing is not available here: {}</div>"#,
-                acl_short.replace('<', "&lt;").replace('>', "&gt;")
+                escape_html(&acl_short)
             )),
         )
             .into_response());
@@ -2219,7 +2231,7 @@ pub(crate) async fn acl_apply(
 
     let fb = format!(
         r#"<div class="note-success">ACL {} submitted — see Apply Log.</div>"#,
-        op
+        escape_html(&op)
     );
     let oob = render_apply_status_oob(&cmd, "Stand-by (ACL op)...", true);
     Ok(Html(format!("{}\n{}", fb, oob)).into_response())
@@ -2236,6 +2248,20 @@ fn finish_acl_progress(prog: &ApplyProgress, text: String) {
         *ft = Some(text);
     }
     prog.finished.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod apply_log_tests {
+    use super::render_apply_status_oob;
+
+    #[test]
+    fn apply_log_shows_file_names_as_text() {
+        let html = render_apply_status_oob("chmod 755 /s/<i>a & b</i>", "Errors:\n  /s/\"<b>\" — x", false);
+        assert!(html.contains("/s/&lt;i&gt;a &amp; b&lt;/i&gt;"), "{html}");
+        assert!(html.contains("/s/&quot;&lt;b&gt;&quot; — x"), "{html}");
+        assert!(html.contains("<strong>Command</strong>"), "the shell's own markup stays");
+        assert!(html.contains(r#"data-apply-finished="true""#));
+    }
 }
 
 #[cfg(test)]

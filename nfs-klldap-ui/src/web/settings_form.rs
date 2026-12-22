@@ -59,6 +59,8 @@ pub(crate) struct ShareTemplateRow {
     pub navahi_global: bool,
     pub warning: Option<String>,
     pub fs_warning: Option<String>,
+    /// Set when the share is served without Kerberos.
+    pub sys_warning: Option<&'static str>,
 }
 
 impl ShareTemplateRow {
@@ -89,6 +91,7 @@ impl ShareTemplateRow {
             navahi_global: false,
             warning: None,
             fs_warning: None,
+            sys_warning: None,
         }
     }
 }
@@ -226,6 +229,9 @@ pub(crate) fn collect_shares_from_structured_form(
         // No structured control yet; raw-TOML values are preserved by the
         // same passthrough that guards source_path.
         attr_expiration_secs: None,
+        // Set by the group-share feature; preserved across a structured save by
+        // the same old-share merge that guards source_path.
+        collab_group: None,
         navahi_insecure: r.navahi_insecure,
         // Explicit both ways: the default is root_squash, so an unchecked box
         // must emit no_root_squash to actually turn squashing off (None would

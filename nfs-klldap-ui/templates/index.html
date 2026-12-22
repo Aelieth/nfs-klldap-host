@@ -17,6 +17,8 @@
 {% endblock %}
 
 {% block content %}
+<div hx-get="/certificate" hx-trigger="load" hx-swap="outerHTML"></div>
+<div hx-get="/keytab" hx-trigger="load" hx-swap="outerHTML"></div>
 {% if let Some(acl_msg) = acl_alert %}
 <div class="acl-alert" role="alert" style="background: var(--warning-amber-bg); border:1px solid var(--warning-amber-border); padding:6px 12px; margin-bottom:0.75rem; border-radius:4px; font-size:0.9em; color: var(--warning-amber-text);">
     <strong>ACL capability changed:</strong> {{ acl_msg }}
@@ -114,8 +116,9 @@
   // in /assets/permissions.js, reached only through the window.PermUI surface.
   function selectShare(name, hostPath) {
     if (window.PermUI) PermUI.setShare(name);
-    document.getElementById('current-share-title').innerHTML =
-      'Directory tree for share <strong>' + name + '</strong>';
+    const strong = document.createElement('strong');
+    strong.textContent = name;
+    document.getElementById('current-share-title').replaceChildren('Directory tree for share ', strong);
     document.querySelectorAll('.share-card').forEach(c => {
       const on = c.dataset.name === name;
       c.classList.toggle('active', on);
@@ -146,7 +149,10 @@
   });
 
   document.addEventListener('DOMContentLoaded', function () {
-    const first = document.querySelector('.share-card');
+    // "?share=name" opens that share first.
+    const wanted = new URLSearchParams(location.search).get('share');
+    const first = [...document.querySelectorAll('.share-card')].find(c => c.dataset.name === wanted)
+      || document.querySelector('.share-card');
     if (first && first.dataset.hostPath) selectShareFromCard(first);
     else {
       const root = document.getElementById('tree-root');

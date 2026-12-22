@@ -5,14 +5,77 @@ use axum::{
     response::{Html, IntoResponse, Json, Redirect},
 };
 use serde::Deserialize;
-use super::setup::{run_bind_probe_blocking, validate_ldap_uri, BindForm, LdapUriForm, SetupTestResponse};
+use super::setup::{
+    read_ldap_uri_from_disk, run_bind_probe_blocking, validate_ldap_uri, BindForm, LdapUriForm,
+    SetupTestResponse,
+};
 use super::{AppState, require_auth};
+use crate::check_in::{WebAddress, PLAIN_HTTP_WARNING};
 
 mod apply;
 mod spec;
 
-pub(crate) use apply::{apply_shares_to_toml_doc, atomic_write_config};
+pub(crate) use apply::{apply_shares_to_toml_doc, notes_text, save_config_text};
 pub(crate) use spec::{apply_structured_form_to_config, apply_structured_form_to_toml_doc};
+
+/// What the KLLDAP status box and its buttons say on a standalone server.
+const STANDALONE_NOTE: &str = "This server runs without KLLDAP. Owners and groups are numbers.";
+
+fn standalone_status_box() -> Html<String> {
+    Html(format!("<div id='nfs-client-status'>{STANDALONE_NOTE}</div>"))
+}
+
+/// The warning for a share served without Kerberos. Every export is open to
+/// all addresses, so no client list can narrow it.
+fn open_share_warning(
+    cfg: &nfs_klldap_config::NfsKlldapConfig,
+    share: &nfs_klldap_config::Share,
+) -> Option<&'static str> {
+    if !cfg.share_is_exported(share) {
+        return None;
+    }
+    let security = share
+        .security
+        .as_deref()
+        .unwrap_or_else(|| cfg.effective_default_security());
+    if !security.split(',').any(|s| s.trim() == "sys")
+        && !nfs_klldap_config::share_navahi_effective(cfg, share)
+    {
+        return None;
+    }
+    let squash = share
+        .squash
+        .as_deref()
+        .unwrap_or(nfs_klldap_config::GANESHA_DEFAULT_SQUASH);
+    Some(open_share_text(share.rw.unwrap_or(true), squash))
+}
+
+fn open_share_text(rw: bool, squash: &str) -> &'static str {
+    match (rw, squash) {
+        (true, "no_root_squash") => {
+            "Any computer that can reach this server can read and change these files as any user, \
+             including root."
+        }
+        (false, "no_root_squash") => {
+            "Any computer that can reach this server can read these files as any user, including \
+             root."
+        }
+        (true, "all_squash") => {
+            "Any computer that can reach this server can read and change these files as the \
+             anonymous user."
+        }
+        (false, "all_squash") => {
+            "Any computer that can reach this server can read these files as the anonymous user."
+        }
+        (true, _) => {
+            "Any computer that can reach this server can read and change these files as any user \
+             except root."
+        }
+        (false, _) => {
+            "Any computer that can reach this server can read these files as any user except root."
+        }
+    }
+}
 
 #[derive(Template)]
 #[template(path = "settings.html")]
@@ -23,7 +86,7 @@ pub(crate) struct SettingsTemplate {
     config_path: String,
     message: Option<String>,
     /// Renders the message box as alert-danger instead of alert-success.
-    message_is_error: bool,
+    pub(crate) message_is_error: bool,
     /// The hostname the container will use for the NFS service principal.
     effective_hostname: String,
     /// The Kerberos realm for the NFS service principal.
@@ -34,7 +97,19 @@ pub(crate) struct SettingsTemplate {
     acl_alert: Option<String>,
     /// NFS principals from keytab (template underline highlight).
     keytab_found_principals: Vec<String>,
+    /// Hides the directory-only parts and offers the way back to KLLDAP.
+    standalone: bool,
+    standalone_note: &'static str,
     ldap_uri: String,
+    klldap_web_url: String,
+    /// The address a blank klldap_web_url stands for.
+    klldap_web_url_default: String,
+    /// A plain http address the admin may choose to save; empty hides it.
+    klldap_web_url_suggestion: String,
+    klldap_web_url_missing: bool,
+    plain_http_warning: &'static str,
+    /// True shows the unencrypted-password warning beside the field.
+    klldap_web_url_is_http: bool,
     storage_container_root: String,
     server_hostname: String,
     sssd_bind_dn: String,
@@ -103,6 +178,9 @@ pub(crate) async fn share_card_blank(
     row.navahi_global = nfs_klldap_config::NfsKlldapConfig::load(&state.config_path)
         .map(|c| c.navahi_discovery)
         .unwrap_or(false);
+    if !state.directory_in_use() {
+        row.sys_warning = Some(open_share_text(true, nfs_klldap_config::GANESHA_DEFAULT_SQUASH));
+    }
     let tpl = ShareCardTemplate { row };
     Ok(Html(tpl.render().unwrap()))
 }
@@ -354,6 +432,7 @@ pub(crate) fn build_settings_template(
             manage_gids_expiration: s.manage_gids_expiration,
             navahi_insecure: s.navahi_insecure == Some(true),
             navahi_global: cfg.navahi_discovery,
+            sys_warning: open_share_warning(&cfg, s),
             warning: nfs_klldap_config::ShareFieldWarning::for_share(
                 &cfg.share_warnings,
                 idx,
@@ -390,6 +469,32 @@ pub(crate) fn build_settings_template(
         .iter()
         .filter(|s| nfs_klldap_config::share_navahi_effective(&cfg, s))
         .count();
+    let klldap_web_url = cfg.klldap_web_url.clone().unwrap_or_default();
+    let klldap_web_url_is_http = klldap_web_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("http://");
+    // While the field is blank it shows what the search for KLLDAP found.
+    let found = if klldap_web_url.is_empty() {
+        state.check_in.web_address()
+    } else {
+        WebAddress::default()
+    };
+    let mut klldap_web_url_suggestion = String::new();
+    let mut klldap_web_url_missing = false;
+    let klldap_web_url_default = match found {
+        WebAddress::Secure(url) => url,
+        WebAddress::PlainOnly(url) => {
+            klldap_web_url_suggestion = url.clone();
+            url
+        }
+        WebAddress::NotFound => {
+            klldap_web_url_missing = true;
+            String::new()
+        }
+        WebAddress::NotSearched => crate::check_in::default_web_url(&cfg.ldap_uri)
+            .unwrap_or_else(|| "https://klldap.example.com".to_string()),
+    };
     SettingsTemplate {
         current_user,
         raw_toml,
@@ -400,9 +505,21 @@ pub(crate) fn build_settings_template(
         effective_realm: keytab.realm.clone(),
         keytab_alert: keytab.alert.clone(),
         acl_alert,
-        keytab_found_principals: nfs_klldap_config::get_keytab_info(&keytab.hostname, &keytab.realm)
-            .found_nfs_principals,
+        keytab_found_principals: if cfg.standalone {
+            Vec::new()
+        } else {
+            nfs_klldap_config::get_keytab_info(&keytab.hostname, &keytab.realm)
+                .found_nfs_principals
+        },
+        standalone: cfg.standalone,
+        standalone_note: STANDALONE_NOTE,
         ldap_uri: cfg.ldap_uri,
+        klldap_web_url,
+        klldap_web_url_default,
+        klldap_web_url_is_http,
+        klldap_web_url_suggestion,
+        klldap_web_url_missing,
+        plain_http_warning: PLAIN_HTTP_WARNING,
         storage_container_root: cfg.storage.container_root.clone(),
         server_hostname: cfg.server.hostname.clone().unwrap_or_default(),
         sssd_bind_dn: cfg.sssd.ldap_default_bind_dn.clone(),
@@ -488,24 +605,27 @@ pub(crate) async fn settings_save_raw(
     Form(form): Form<RawSaveForm>,
 ) -> Result<impl IntoResponse, Redirect> {
     let user = require_auth(&state, &headers).await?;
-    let tmp_path = state.config_path.with_extension("tmp-validate");
-    if let Err(e) = std::fs::write(&tmp_path, &form.raw_content) {
-        let msg = format!("Failed to write temp file for validation: {}", e);
-        return Ok(Html(format!("<p class='alert alert-danger'>{}</p>", msg)));
-    }
-    let validation = nfs_klldap_config::NfsKlldapConfig::load(&tmp_path);
-    let _ = std::fs::remove_file(&tmp_path);
-    if let Err(e) = validation {
-        let msg = format!("Validation failed — not saving: {}", e);
-        return Ok(Html(format!("<p class='alert alert-danger'>{}</p>", msg)));
-    }
-    if let Err(msg) = atomic_write_config(&state.config_path, &form.raw_content) {
-        return Ok(Html(format!("<p class='alert alert-danger'>{}</p>", msg)));
-    }
+    // The same checks as NfsKlldapConfig::load, without a copy of the text on
+    // disk: it holds the bind password.
+    let validation = nfs_klldap_config::NfsKlldapConfig::parse_str(
+        &state.config_path.display().to_string(),
+        &form.raw_content,
+    )
+    .and_then(|mut cfg| cfg.validate_and_derive());
+    let saved = match validation {
+        Err(e) => Err(format!("Validation failed — not saving: {e}")),
+        Ok(()) => save_config_text(&state.config_path, &form.raw_content),
+    };
+    let notes = match saved {
+        Ok(notes) => notes_text(&notes),
+        Err(msg) => {
+            return Ok(Html(format!("<p class='alert alert-danger'>{}</p>", html_escape(&msg))));
+        }
+    };
     let tpl = build_settings_template(
         &state,
         Some(user.0),
-        Some("Raw TOML saved and validated. The watcher applies share/export changes gracefully; identity ([sssd]/kerberos) and core service settings are staged until 'Restart and apply'.".into()),
+        Some(format!("Raw TOML saved and validated. The watcher applies share/export changes gracefully; identity ([sssd]/kerberos) and core service settings are staged until 'Restart and apply'.{notes}")),
     );
     Ok(Html(tpl.render().unwrap()))
 }
@@ -522,6 +642,17 @@ pub(crate) async fn settings_save_structured(
     )
     .and_then(|mut c| c.validate_and_derive().map(|_| c))
     .unwrap_or_default();
+    // Two addresses can count as the current one: the environment may override
+    // the one on disk, and the form shows the effective value.
+    let on_disk = read_ldap_uri_from_disk(&state.config_path);
+    if spec::changes_ldap_uri_without_password(&form, &[cfg.ldap_uri.as_str(), on_disk.as_str()]) {
+        let msg = "Not saved. You changed ldap_uri, so type the service account's password \
+                   (sssd.bind_pw) again as well. The stored password is only used with the \
+                   address it was saved for.";
+        let mut tpl = build_settings_template(&state, Some(user.0.clone()), Some(msg.into()));
+        tpl.message_is_error = true;
+        return Ok(Html(tpl.render().unwrap()));
+    }
     apply_structured_form_to_config(&form, &mut cfg);
     if let Err(e) = cfg.validate_and_derive() {
         let msg = format!("Validation error: {}", e);
@@ -534,14 +665,18 @@ pub(crate) async fn settings_save_structured(
         .unwrap_or_default();
     apply_structured_form_to_toml_doc(&form, &mut doc);
     let text = doc.to_string();
-    if let Err(msg) = atomic_write_config(&state.config_path, &text) {
-        let tpl = build_settings_template(&state, Some(user.0.clone()), Some(msg));
-        return Ok(Html(tpl.render().unwrap()));
-    }
+    let notes = match save_config_text(&state.config_path, &text) {
+        Ok(notes) => notes_text(&notes),
+        Err(msg) => {
+            let mut tpl = build_settings_template(&state, Some(user.0.clone()), Some(msg));
+            tpl.message_is_error = true;
+            return Ok(Html(tpl.render().unwrap()));
+        }
+    };
     let tpl = build_settings_template(
         &state,
         Some(user.0),
-        Some("Structured settings saved (shares left untouched in TOML). Configs regenerate shortly; identity/TLS/WebUI settings take effect after 'Restart and apply'.".into()),
+        Some(format!("Structured settings saved (shares left untouched in TOML). Configs regenerate shortly; identity/TLS/WebUI settings take effect after 'Restart and apply'.{notes}")),
     );
     Ok(Html(tpl.render().unwrap()))
 }
@@ -589,6 +724,11 @@ pub(crate) async fn settings_save_shares(
         if new_share.attr_expiration_secs.is_none() {
             new_share.attr_expiration_secs = old.attr_expiration_secs;
         }
+        // collab_group (group-share umask-002 marker) has no structured control;
+        // preserve it so a structured save does not silently drop it.
+        if new_share.collab_group.is_none() {
+            new_share.collab_group = old.collab_group.clone();
+        }
         // navahi_insecure is muted (disabled → never submitted) while the
         // global toggle is off: absence then means "untouched", not cleared.
         // With the global on, absence is a real uncheck and clears the key.
@@ -635,10 +775,14 @@ pub(crate) async fn settings_save_shares(
     let mut doc = doc;
     apply_shares_to_toml_doc(&mut doc, &cfg.shares);
     let text = doc.to_string();
-    if let Err(msg) = atomic_write_config(&state.config_path, &text) {
-        let tpl = build_settings_template(&state, Some(user.0.clone()), Some(msg));
-        return Ok(Html(tpl.render().unwrap()));
-    }
+    let notes = match save_config_text(&state.config_path, &text) {
+        Ok(notes) => notes_text(&notes),
+        Err(msg) => {
+            let mut tpl = build_settings_template(&state, Some(user.0.clone()), Some(msg));
+            tpl.message_is_error = true;
+            return Ok(Html(tpl.render().unwrap()));
+        }
+    };
     let reload_msg = match state.reload_config_and_fs() {
         Ok(()) => String::new(),
         Err(e) => format!(" (in-memory reload failed: {e})"),
@@ -653,7 +797,7 @@ pub(crate) async fn settings_save_shares(
         &state,
         Some(user.0),
         Some(format!(
-            "Shares saved (SSSD and other sections left untouched in TOML).{reload_msg} Graceful apply scheduled — Ganesha rereads its exports and the WebUI refreshes in place (no restart, sessions unaffected)."
+            "Shares saved (SSSD and other sections left untouched in TOML).{reload_msg} Graceful apply scheduled — Ganesha rereads its exports and the WebUI refreshes in place (no restart, sessions unaffected).{notes}"
         )),
     );
     Ok(Html(tpl.render().unwrap()))
@@ -663,6 +807,9 @@ pub(crate) async fn lldap_status(State(state): State<AppState>, headers: HeaderM
         return Html(
             "<div id='nfs-client-status' class='alert alert-danger'>Unauthorized</div>".to_string(),
         );
+    }
+    if !state.directory_in_use() {
+        return standalone_status_box();
     }
     let client = state.lldap.read().await.clone();
     let auth_as = client.authenticated_as().unwrap_or("(none)");
@@ -688,7 +835,7 @@ pub(crate) async fn lldap_status(State(state): State<AppState>, headers: HeaderM
             "<div class='alert alert-warning' style='margin:6px 0;'>"
         );
         n.push_str("<strong>Bind credentials changed on disk.</strong><br>");
-        n.push_str(&format!("On-disk now uses <code>{}</code>, but the running NFS permission client is still using <code>{}</code> (loaded at startup or last reload).<br>", disk_user, auth_as));
+        n.push_str(&format!("On-disk now uses <code>{}</code>, but the running NFS permission client is still using <code>{}</code> (loaded at startup or last reload).<br>", html_escape(&disk_user), html_escape(auth_as)));
         n.push_str(
             "Use the button below to reconnect with the current values from nfs-klldap.conf.</div>",
         );
@@ -700,8 +847,11 @@ pub(crate) async fn lldap_status(State(state): State<AppState>, headers: HeaderM
         "<div id='nfs-client-status' style='border:1px solid var(--border); background:var(--bg-alt); padding:10px; margin:14px 0 0; border-radius:6px;'>"
     );
     html.push_str("<strong>NFS Permission Client (KLLDAP/LLDAP connection)</strong><br>");
-    html.push_str(&format!("Authenticated as: <code>{}</code><br>", auth_as));
+    html.push_str(&format!("Authenticated as: <code>{}</code><br>", html_escape(auth_as)));
     html.push_str(&format!("Last connected: {}<br>", last_str));
+    if let Some(line) = state.check_in.status_line() {
+        html.push_str(&format!("{}<br>", html_escape(&line)));
+    }
     html.push_str(&notice_html);
     if !username_differs {
         html.push_str("<span style='font-size:0.8em;color:var(--text-light);'>Reload always reads the latest bind credentials + ldap_uri from disk/env.</span><br>");
@@ -738,13 +888,16 @@ pub(crate) async fn reload_nfs_client(
             "<div id='nfs-client-status' class='alert alert-danger'>Unauthorized</div>".to_string(),
         );
     }
+    if !state.directory_in_use() {
+        return standalone_status_box();
+    }
     let fresh = match crate::config::load_config_from(&state.config_path) {
         Ok(c) => c,
         Err(e) => {
             let mut err = String::from("<div id='nfs-client-status' class='alert alert-danger'>");
             err.push_str(&format!(
                 "<strong>Failed to read config:</strong> {}<br>",
-                e
+                html_escape(&e.to_string())
             ));
             err.push_str("<button type='button' hx-get='/settings/lldap-status' hx-target='#nfs-client-status' hx-swap='outerHTML'>Try again</button>");
             err.push_str("</div>");
@@ -754,7 +907,7 @@ pub(crate) async fn reload_nfs_client(
     let (user, pass) = crate::config::ldap_service_creds(&fresh);
     if pass.trim().is_empty() || pass == "SET_ME" || pass == "CHANGE_THIS_TO_A_STRONG_SECRET" {
         let mut msg = String::from("<div id='nfs-client-status' class='alert alert-warning'>");
-        msg.push_str(&format!("<strong>Cannot reload:</strong> No valid password present for <code>{}</code> in the current config (or env).<br>", user));
+        msg.push_str(&format!("<strong>Cannot reload:</strong> No valid password present for <code>{}</code> in the current config (or env).<br>", html_escape(&user)));
         msg.push_str("<button type='button' hx-get='/settings/lldap-status' hx-target='#nfs-client-status' hx-swap='outerHTML'>Refresh</button>");
         msg.push_str("</div>");
         return Html(msg);
@@ -767,7 +920,7 @@ pub(crate) async fn reload_nfs_client(
             }
             let mut ok = String::from("<div id='nfs-client-status' class='alert alert-success'>");
             ok.push_str("<strong>NFS client reloaded successfully.</strong><br>");
-            ok.push_str(&format!("Now authenticated as <code>{}</code> using current values from nfs-klldap.conf.<br>", user));
+            ok.push_str(&format!("Now authenticated as <code>{}</code> using current values from nfs-klldap.conf.<br>", html_escape(&user)));
             ok.push_str("<button type='button' hx-get='/settings/lldap-status' hx-target='#nfs-client-status' hx-swap='outerHTML' style='margin-top:4px;'>Show updated status</button>");
             ok.push_str("</div>");
             Html(ok)
@@ -776,7 +929,7 @@ pub(crate) async fn reload_nfs_client(
             let mut err = String::from("<div id='nfs-client-status' class='alert alert-danger'>");
             err.push_str(&format!(
                 "<strong>Re-authentication failed:</strong> {}<br>",
-                e
+                html_escape(&e.to_string())
             ));
             err.push_str("<small>Verify the bind DN/password (or NFS_KLLDAP_LLDAP_* variables) and that LLDAP/KLLDAP is reachable on the management port.</small><br>");
             err.push_str("<button type='button' hx-get='/settings/lldap-status' hx-target='#nfs-client-status' hx-swap='outerHTML' style='margin-top:4px;'>Retry status</button>");
@@ -793,6 +946,9 @@ pub(crate) async fn clear_ldap_cache(
         return Html(
             "<div id='nfs-client-status' class='alert alert-danger'>Unauthorized</div>".to_string(),
         );
+    }
+    if !state.directory_in_use() {
+        return standalone_status_box();
     }
     {
         let client = state.lldap.read().await.clone();
@@ -860,9 +1016,7 @@ pub(crate) async fn settings_change_password(
     let user = require_auth(&state, &headers).await?;
 
     let authz: Result<(), String> = if user.0 == "localhost" {
-        state
-            .auth
-            .validate_simple_password("localhost", form.current_password.as_deref().unwrap_or(""))
+        super::check_localhost_password(&state, form.current_password.unwrap_or_default()).await
     } else {
         let client = state.lldap.read().await.clone();
         client
@@ -878,7 +1032,7 @@ pub(crate) async fn settings_change_password(
             if new_pw != form.confirm_password.trim() {
                 Err("new password and confirmation do not match.".to_string())
             } else {
-                state.auth.set_simple_password(new_pw).map(|()| {
+                super::store_localhost_password(&state, new_pw.to_string()).await.map(|()| {
                     let keep =
                         super::current_session_token(&state, &headers).unwrap_or_default();
                     let dropped = state
@@ -901,10 +1055,16 @@ pub(crate) async fn settings_change_password(
     Ok(Html(tpl.render().unwrap()))
 }
 
-/// Minimal HTML escape for share names interpolated into the JSON log field
-/// (the Diagnostics panel assigns it via innerHTML).
-fn html_escape(s: &str) -> String {
+/// Escapes text for use between tags. It is not enough inside an attribute.
+pub(crate) fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Escapes a probe transcript. Only its own <strong> headings stay markup.
+pub(crate) fn transcript_html(raw: &str) -> String {
+    html_escape(raw)
+        .replace("&lt;strong&gt;", "<strong>")
+        .replace("&lt;/strong&gt;", "</strong>")
 }
 
 /// POST /settings/reprobe-filesystems — drop every cached ACL write-probe
@@ -938,7 +1098,7 @@ pub(crate) async fn settings_reprobe_filesystems(
                     super::acl_status::share_acl_status(&blocking_state.acl_caps, &snap, &cfg, s);
                 format!(
                     "share '{}': {} (probe: {})",
-                    html_escape(&s.name),
+                    s.name,
                     status.state_label,
                     status.probed
                 )
@@ -976,6 +1136,14 @@ pub(crate) async fn settings_refresh_identity(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Redirect> {
     require_auth(&state, &headers).await?;
+    if !state.directory_in_use() {
+        return Ok(Json(SetupTestResponse {
+            ok: false,
+            message: None,
+            error: Some(STANDALONE_NOTE.into()),
+            log: Some(STANDALONE_NOTE.into()),
+        }));
+    }
     let client = state.lldap.read().await.clone();
     Ok(match client.refresh_identity_data().await {
         Some(n) => Json(SetupTestResponse {
@@ -1041,8 +1209,9 @@ pub(crate) async fn settings_test_ldap(
     }))
 }
 
-/// POST /settings/test-bind — diagnostic ldapsearch bind with SSSD attributes.
-/// Blank password reuses the stored authtok; never blocks Save.
+/// POST /settings/test-bind — signs in to KLLDAP with the account on the page and reports the outcome.
+/// Blank password reuses the stored authtok, against the saved ldap_uri only
+/// (settings_save_structured keeps those two together); never blocks Save.
 pub(crate) async fn settings_test_bind(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1061,14 +1230,15 @@ pub(crate) async fn settings_test_bind(
     }
     let config_path = state.config_path.clone();
     let dn = form.ldap_default_bind_dn.clone();
-    let pw = form.ldap_default_authtok.clone();
-    let (result, log) =
-        tokio::task::spawn_blocking(move || run_bind_probe_blocking(&config_path, &dn, &pw))
-            .await
-            .unwrap_or((
-                Err("Bind probe task failed".into()),
-                "<strong>Status</strong>\nBind probe task failed".to_string(),
-            ));
+    let pw = Some(form.ldap_default_authtok.clone()).filter(|p| !p.is_empty());
+    let (result, log) = tokio::task::spawn_blocking(move || {
+        run_bind_probe_blocking(&config_path, &dn, pw.as_deref())
+    })
+    .await
+    .unwrap_or((
+        Err("Bind probe task failed".into()),
+        "<strong>Status</strong>\nBind probe task failed".to_string(),
+    ));
     let (ok, error) = match result {
         Ok(()) => (true, None),
         Err(e) => (false, Some(e)),

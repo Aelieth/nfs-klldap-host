@@ -253,9 +253,10 @@
         const perms = addFormPerms(form);
         if (!name || perms === '---') return;
         const typ = form.dataset.typ || 'user';
-        const idm = name.match(/(\d+)/);
+        // Only a bare number or a picked "(UID n)" label is an id; "user2" is a name.
+        const idm = name.match(/^(\d+)$/) || name.match(/\((?:[UG]ID )?(\d+)\)$/);
         const id = inp.dataset.pickId || (idm ? idm[1] : '');
-        const clean = name.replace(/\s*\(?\d+\)?\s*$/, '').trim() || name;
+        const clean = name.replace(/\s*\((?:[UG]ID )?\d+\)$/, '').trim() || name;
         const cat = pane.querySelector('.acl-cat[data-cat="' + typ + '"]');
         const rows = cat && cat.nextElementSibling;
         if (!rows) return;

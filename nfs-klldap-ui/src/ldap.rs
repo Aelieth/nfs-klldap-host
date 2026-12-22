@@ -1,11 +1,13 @@
 //! LdapClient wraps IdLdapResolver with UI search caches and admin verify.
 
-use ldap3::{LdapConn, LdapConnSettings};
-use nfs_klldap_config::{IdLdapResolver, PosixAttributeMapping};
+use ldap3::LdapConnSettings;
+use nfs_klldap_config::{IdLdapResolver, IdMapSnapshot, PosixAttributeMapping};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::sign_in::{check_sign_in, LdapDirectory, SignInError};
 
 #[derive(Debug)]
 pub enum LdapError {
@@ -22,12 +24,27 @@ impl std::fmt::Display for LdapError {
 
 impl std::error::Error for LdapError {}
 
+/// Why a live membership check did not say yes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MembershipError {
+    /// The directory answered: not in the group, or no such POSIX user.
+    NotMember(String),
+    /// No answer: unreachable, no service account, or the group was not found.
+    Unknown(String),
+}
+
+impl std::fmt::Display for MembershipError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotMember(why) | Self::Unknown(why) => f.write_str(why),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct LdapClient {
     /// LDAP URI from central config (ldap:// or ldaps://, same as SSSD).
     ldap_uri: String,
-    /// Effective search base for users (supports child OUs via Subtree scope).
-    user_base: String,
 
     username: Option<String>,
     password: Option<String>,
@@ -40,21 +57,20 @@ pub struct LdapClient {
     // queries are matched locally against these. Main POSIX caches live in identity_resolver.
     full_user_list: Mutex<Option<CachedSearch>>,
     full_group_list: Mutex<Option<CachedSearch>>,
-    last_verified_memberofs: Mutex<Option<(String, Vec<String>, Instant)>>,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     cache_clears: AtomicU64,
     last_cache_clear: Mutex<Option<Instant>>,
-    /// When the periodic refresher last did a full bulk reload; skips a tick
-    /// that would duplicate a very recent login-warm or manual refresh.
-    last_full_refresh: Mutex<Option<Instant>>,
-
     /// Shared IdLdapResolver (caches + resolve). Deduped from prior UI mirrors.
     // Lock-free handle (2026-07-17 audit): IdLdapResolver is &self with
     // per-cache internal mutexes and a 15s LDAP op timeout — an outer Mutex
     // held across every round-trip serialized ALL identity resolution behind
     // one slow bind (dir-perms alone issues 2+K resolves per panel).
     identity_resolver: Arc<IdLdapResolver>,
+
+    /// Answers the live membership check in tests, which have no directory.
+    #[cfg(test)]
+    pub live_check_answer: Mutex<Option<Result<(), MembershipError>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,7 +148,6 @@ impl LdapClient {
         ));
         Self {
             ldap_uri: ldap_uri.to_string(),
-            user_base: user_base.to_string(),
             username: None,
             password: None,
             last_auth_time: None,
@@ -141,13 +156,13 @@ impl LdapClient {
             tls_cacert,
             full_user_list: Mutex::new(None),
             full_group_list: Mutex::new(None),
-            last_verified_memberofs: Mutex::new(None),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             cache_clears: AtomicU64::new(0),
             last_cache_clear: Mutex::new(None),
-            last_full_refresh: Mutex::new(None),
             identity_resolver,
+            #[cfg(test)]
+            live_check_answer: Mutex::new(None),
         }
     }
 
@@ -160,10 +175,11 @@ impl LdapClient {
         let posix_attrs = resolver.posix_attributes().clone();
         let user_base = resolver.user_base().to_string();
         let group_base = resolver.group_base().to_string();
+        let ca_file = cfg.sssd.tls_ca_file();
         let (no_tls_verify, start_tls) = nfs_klldap_config::ldap_tls_policy(
             &cfg.ldap_uri,
             cfg.sssd.ldap_tls_reqcert.as_deref(),
-            cfg.sssd.ldap_tls_cacert.as_deref(),
+            ca_file.as_deref(),
             cfg.sssd.ldap_id_use_start_tls,
         );
         let client = Self::new_with_attributes(
@@ -173,7 +189,7 @@ impl LdapClient {
             posix_attrs,
             no_tls_verify,
             start_tls,
-            cfg.sssd.ldap_tls_cacert.clone(),
+            ca_file,
         );
         (client, no_tls_verify)
     }
@@ -198,15 +214,6 @@ impl LdapClient {
         .flatten()
     }
 
-    async fn fetch_entry_dn(&self, base: &str, filter: &str) -> Option<String> {
-        let base = base.to_string();
-        let filter = filter.to_string();
-        self.with_identity(move |resolver, bind_dn, bind_pw| {
-            resolver.lookup_first_dn(&base, &filter, bind_dn, bind_pw)
-        })
-        .await
-    }
-
     // Connection settings (sync ldap3).
 
     fn build_conn_settings(&self) -> LdapConnSettings {
@@ -221,19 +228,13 @@ impl LdapClient {
     // These tests cover cache helpers (private). all callers must have.
 
     fn evict_expired(&self) {
-        // Delegate POSIX user/group caches to shared IdLdapResolver (dedup). Keep UI-only full lists + memberof here.
+        // Delegate POSIX user/group caches to shared IdLdapResolver (dedup). Keep UI-only full lists here.
         self.identity_resolver.evict_expired();
         let now = Instant::now();
         for slot in [&self.full_user_list, &self.full_group_list] {
             let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.as_ref().is_some_and(|c| now.duration_since(c.fetched_at) >= SEARCH_CACHE_TTL) {
                 *guard = None;
-            }
-        }
-        let mut mem = self.last_verified_memberofs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, _, t)) = mem.as_ref() {
-            if now.duration_since(*t) >= Duration::from_secs(120) {
-                *mem = None;
             }
         }
     }
@@ -269,7 +270,6 @@ impl LdapClient {
         self.identity_resolver.clear_caches();
         *self.full_user_list.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         *self.full_group_list.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        *self.last_verified_memberofs.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.cache_clears.fetch_add(1, Ordering::Relaxed);
         *self.last_cache_clear.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
     }
@@ -296,19 +296,6 @@ impl LdapClient {
         }
     }
 
-    fn record_verified_memberofs(&self, username: &str, memberofs: Vec<String>) {
-        *self.last_verified_memberofs.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((username.to_string(), memberofs, Instant::now()));
-    }
-
-    fn has_recent_memberof(&self, username: &str, group_dn: &str) -> bool {
-        if let Some((u, list, _)) = &*self.last_verified_memberofs.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
-            if u.eq_ignore_ascii_case(username) {
-                return list.iter().any(|m| m.eq_ignore_ascii_case(group_dn));
-            }
-        }
-        false
-    }
-
     async fn get_or_bind_service(&mut self) -> Result<(), LdapError> {
         // Only validates + records service creds. The resolver owns the actual
         // connection: it binds lazily on first use and pools the bound conn, so
@@ -318,10 +305,6 @@ impl LdapClient {
         }
         self.last_auth_time = Some(Instant::now());
         Ok(())
-    }
-
-    fn user_filter_by_name(&self, name: &str) -> String {
-        self.identity_resolver.user_filter_by_name(name)
     }
 
     /// Strip permission-editor values like `Alice (1000)` down to `1000` or `Alice`.
@@ -394,33 +377,6 @@ impl LdapClient {
             .collect()
     }
 
-    /// Strict fail-closed mapping of the blocking-task outcome onto a bind
-    /// verdict: only a task that ran to completion AND proved the bind is a
-    /// success. Anything else (connect failure, bind failure, task panic)
-    /// must authenticate as false — never trust the join result alone.
-    fn bind_verdict<E>(joined: Result<bool, E>) -> bool {
-        joined.unwrap_or(false)
-    }
-
-    async fn try_simple_bind(&self, dn: &str, pw: &str) -> bool {
-        let uri = self.ldap_uri.clone();
-        let settings = self.build_conn_settings();
-        let dn = dn.to_string();
-        let pw = pw.to_string();
-
-        let joined = tokio::task::spawn_blocking(move || {
-            let Ok(mut ldap) = LdapConn::with_settings(settings, &uri) else {
-                return false;
-            };
-            // Best-effort clean TLS shutdown via unbind even on bind failure.
-            let bind_ok = ldap.simple_bind(&dn, &pw).ok().and_then(|r| r.success().ok()).is_some();
-            let _ = ldap.unbind();
-            bind_ok
-        })
-        .await;
-        Self::bind_verdict(joined)
-    }
-
     pub async fn authenticate(&mut self, username: &str, password: &str) -> Result<(), LdapError> {
         self.username = Some(username.to_string());
         self.password = Some(password.to_string());
@@ -440,11 +396,6 @@ impl LdapClient {
 
         let (uid, _, display) = resolved;
         Some((uid, display))
-    }
-
-    pub async fn resolve_user_dn(&self, name: &str) -> Option<String> {
-        let filter = self.user_filter_by_name(name);
-        self.fetch_entry_dn(&self.user_base, &filter).await
     }
 
     // List/resolve (Subtree + shared PosixAttributeMapping).
@@ -523,26 +474,82 @@ impl LdapClient {
         Some(rows)
     }
 
+    /// Looks at directoryRevision and reloads when `schedule` says so. Returns
+    /// the revision of a reload that has just succeeded.
+    pub async fn follow_directory(
+        &self,
+        schedule: &mut nfs_klldap_identity::ReloadSchedule,
+    ) -> Option<String> {
+        let read = self
+            .with_identity(|resolver, dn, pw| Some(resolver.read_directory_revision(dn, pw)))
+            .await?;
+        let held = self.identity_resolver.held_revision().value;
+        schedule.due(&read, held.as_deref(), Instant::now())?;
+        let loaded = self.refresh_identity_data().await.unwrap_or(0) > 0;
+        schedule.record(loaded, read.is_ok(), Instant::now());
+        if !loaded {
+            return None;
+        }
+        let revision = read.ok().flatten();
+        self.identity_resolver.hold_revision(revision.clone());
+        revision
+    }
+
+    /// Whether KLLDAP has a directoryRevision. None until it was asked.
+    pub fn revision_offered(&self) -> Option<bool> {
+        self.identity_resolver.revision_offered()
+    }
+
     /// Bulk-reload the resolver's identity caches (which keeps the pooled
-    /// connection bound — this doubles as a keepalive) and force-refresh the
-    /// autocomplete full lists. Returns the resolver's loaded identity count,
-    /// or `None` when no service credentials are configured.
+    /// connection bound — this doubles as a keepalive) and rebuild the
+    /// autocomplete lists from them, without another search. Returns the
+    /// resolver's loaded identity count, or `None` when no service credentials
+    /// are configured.
     pub async fn refresh_identity_data(&self) -> Option<usize> {
-        let loaded = self
+        let (loaded, snapshot) = self
             .with_identity(|resolver, bind_dn, bind_pw| {
-                Some(resolver.load_full_identities(bind_dn, bind_pw))
+                let loaded = resolver.load_full_identities(bind_dn, bind_pw);
+                Some((loaded, resolver.snapshot()))
             })
             .await?;
-        // Repopulate the autocomplete lists; tolerate an individual failure.
-        let _ = self.fetch_and_store_full_list(true).await;
-        let _ = self.fetch_and_store_full_list(false).await;
-        *self.last_full_refresh.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+        let (users, groups) = Self::list_rows_from_snapshot(&snapshot);
+        // Nothing loaded may mean an outage: keep the lists that are there.
+        if !users.is_empty() {
+            self.store_full_list(true, &users);
+        }
+        if !groups.is_empty() {
+            self.store_full_list(false, &groups);
+        }
         Some(loaded)
     }
 
-    /// When the last full refresh completed (periodic loop skip-window check).
-    pub fn last_full_refresh(&self) -> Option<Instant> {
-        *self.last_full_refresh.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Pure: the user and group lists out of a resolver snapshot. The resolver
+    /// also keys a user by Kerberos principal (name@REALM); such a second name
+    /// for a uid that has a plain one is no row of its own.
+    fn list_rows_from_snapshot(snapshot: &IdMapSnapshot) -> (Vec<ListRow>, Vec<ListRow>) {
+        let plain_uids: HashSet<i32> = snapshot
+            .users
+            .iter()
+            .filter(|(name, _)| !name.contains('@'))
+            .map(|(_, user)| user.uid)
+            .collect();
+        let users = snapshot
+            .users
+            .iter()
+            .filter(|(name, user)| !name.contains('@') || !plain_uids.contains(&user.uid))
+            .map(|(name, user)| (name.clone(), Some(user.uid), user.display.clone(), String::new()))
+            .collect();
+        let groups = snapshot
+            .groups
+            .iter()
+            .map(|(name, group)| (name.clone(), Some(group.gid), group.display.clone(), String::new()))
+            .collect();
+        let build = |raw| {
+            let mut rows = Self::build_full_rows(raw);
+            rows.truncate(FULL_LIST_FETCH_LIMIT);
+            rows
+        };
+        (build(users), build(groups))
     }
 
     /// Autocomplete rows for the permission editor. Queries are matched locally
@@ -578,37 +585,6 @@ impl LdapClient {
         )
     }
 
-    pub async fn verify_user_credentials(
-        &self,
-        username: &str,
-        password: &str,
-    ) -> Result<(), LdapError> {
-        let name = username.to_string();
-        let lookup_name = name.clone();
-        let (user_dn, memberofs) = match self
-            .with_identity(move |resolver, bind_dn, bind_pw| {
-                resolver.lookup_user_dn_and_memberof(&lookup_name, bind_dn, bind_pw)
-            })
-            .await
-        {
-            Some(v) => v,
-            None => {
-                return Err(LdapError::Auth(
-                    "user not found or service account lacks permission to search".into(),
-                ));
-            }
-        };
-
-        if self.try_simple_bind(&user_dn, password).await {
-            self.record_verified_memberofs(&name, memberofs);
-            Ok(())
-        } else {
-            Err(LdapError::Auth(
-                "Invalid username or password (KLLDAP/LDAP bind failed)".into(),
-            ))
-        }
-    }
-
     pub fn authenticated_as(&self) -> Option<&str> {
         self.username.as_deref()
     }
@@ -617,110 +593,78 @@ impl LdapClient {
         self.last_auth_time
     }
 
-    pub async fn user_is_member_of_group(&self, username: &str, group_name: &str) -> bool {
-        self.user_is_member_of(username, group_name).await
-    }
-
-    /// Verify password and admin-group membership for WebUI login.
+    /// Checks the password and the admin group for a WebUI sign-in, on a
+    /// connection of its own and without any cache. A check that could not
+    /// finish is an Err like any other.
     pub async fn verify_user_is_admin(
         &self,
         username: &str,
         password: &str,
         admin_group: &str,
-    ) -> Result<(), LdapError> {
-        self.verify_user_credentials(username, password).await?;
-
-        if self.user_is_member_of_group(username, admin_group).await {
-            Ok(())
-        } else {
-            Err(LdapError::Auth(format!(
-                "Access denied: '{}' is not a member of the '{}' group.",
-                username, admin_group
-            )))
-        }
-    }
-
-    async fn user_is_member_of(&self, username: &str, group_name: &str) -> bool {
-        let group_name = group_name.to_string();
-        let group_dn = match self
-            .with_identity(move |resolver, bind_dn, bind_pw| {
-                resolver.lookup_group_dn(&group_name, bind_dn, bind_pw)
-            })
-            .await
-        {
-            Some(dn) if !dn.is_empty() => dn,
-            _ => return false,
-        };
-
-        if self.has_recent_memberof(username, &group_dn) {
-            return true;
-        }
-
-        let user_dn = match self.resolve_user_dn(username).await {
-            Some(dn) => dn,
-            None => return false,
-        };
-
-        let user_dn = user_dn.clone();
-        let group_dn = group_dn.clone();
-        self.with_identity(move |resolver, bind_dn, bind_pw| {
-            Some(resolver.user_dn_has_memberof(&user_dn, &group_dn, bind_dn, bind_pw))
+    ) -> Result<(), SignInError> {
+        let service = self
+            .service_bind_creds()
+            .filter(|(dn, pw)| !dn.trim().is_empty() && !pw.trim().is_empty())
+            .ok_or(SignInError::NoServiceAccount)?;
+        let uri = self.ldap_uri.clone();
+        let settings = self.build_conn_settings();
+        let resolver = Arc::clone(&self.identity_resolver);
+        let user = username.to_string();
+        let password = password.to_string();
+        let group = admin_group.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut dir = LdapDirectory::connect(&uri, settings, resolver, service)?;
+            let verdict = check_sign_in(&mut dir, &user, &password, &group);
+            dir.close();
+            verdict
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or_else(|e| Err(SignInError::Internal(e.to_string())))
     }
 
-    /// Live admin-group re-check for privileged actions on an existing
-    /// session (no user password involved). Bypasses the recent-memberOf
-    /// shortcut and the resolver identity caches by construction: group DN,
-    /// user DN, and the memberOf filter search are all fresh directory
-    /// queries over the service bind. Err means the check could not complete
-    /// or membership is absent — callers must fail closed either way.
+    /// Live admin-group re-check for an existing session (no user password
+    /// involved). Two uncached searches over the service bind: the group's DN,
+    /// which also proves that it is still a POSIX group, then the user with
+    /// that group in memberOf. Callers that grant something must refuse on
+    /// both errors; only `NotMember` is an answer from the directory.
     pub async fn verify_admin_group_membership_live(
         &self,
         username: &str,
         admin_group: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), MembershipError> {
         #[cfg(test)]
-        if let Ok(mode) = std::env::var("TEST_LIVE_ADMIN_CHECK") {
-            return match mode.as_str() {
-                "member" => Ok(()),
-                "not-member" => Err(format!("'{username}' is not a member of '{admin_group}'")),
-                _ => Err("LDAP unreachable (test)".to_string()),
-            };
+        if let Some(answer) = self.live_check_answer.lock().unwrap().clone() {
+            return answer;
         }
         if self.service_bind_creds().is_none() {
-            return Err(
+            return Err(MembershipError::Unknown(
                 "LDAP service credentials are not configured; cannot verify admin membership"
                     .to_string(),
-            );
+            ));
         }
+        let user = username.to_string();
         let group = admin_group.to_string();
-        let group_dn = self
-            .with_identity(move |resolver, bind_dn, bind_pw| {
-                resolver.lookup_group_dn(&group, bind_dn, bind_pw)
+        self.with_identity(move |resolver, bind_dn, bind_pw| {
+            let group_dn = resolver
+                .lookup_group_dn(&group, bind_dn, bind_pw)
+                .filter(|dn| !dn.is_empty());
+            Some(match group_dn {
+                None => Err(MembershipError::Unknown(format!(
+                    "could not resolve admin group '{group}' (LDAP unreachable or group missing)"
+                ))),
+                Some(dn) => match resolver.user_memberof_check(&user, &dn, bind_dn, bind_pw) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(MembershipError::NotMember(format!(
+                        "'{user}' is not a member of '{group}'"
+                    ))),
+                    Err(e) => Err(MembershipError::Unknown(format!(
+                        "LDAP membership check failed: {e}"
+                    ))),
+                },
             })
-            .await
-            .filter(|dn| !dn.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "could not resolve admin group '{admin_group}' (LDAP unreachable or group missing)"
-                )
-            })?;
-        let user_dn = self.resolve_user_dn(username).await.ok_or_else(|| {
-            format!("could not resolve user '{username}' (LDAP unreachable or user missing)")
-        })?;
-        let membership = self
-            .with_identity(move |resolver, bind_dn, bind_pw| {
-                Some(resolver.user_dn_memberof_check(&user_dn, &group_dn, bind_dn, bind_pw))
-            })
-            .await
-            .ok_or_else(|| "LDAP membership query failed".to_string())?;
-        match membership {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!("'{username}' is not a member of '{admin_group}'")),
-            Err(e) => Err(format!("LDAP membership check failed: {e}")),
-        }
+        })
+        .await
+        .unwrap_or_else(|| Err(MembershipError::Unknown("LDAP membership query failed".into())))
     }
 }
 
@@ -759,7 +703,10 @@ mod list_search_tests {
             .verify_admin_group_membership_live("someadmin", "lldap_admin")
             .await
             .unwrap_err();
-        assert!(err.contains("service credentials"), "{err}");
+        assert!(
+            matches!(&err, MembershipError::Unknown(why) if why.contains("service credentials")),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -769,10 +716,17 @@ mod list_search_tests {
         let mut client = crate::create_test_lldap();
         client.authenticate("uid=admin,dc=test", "pw").await.unwrap();
         assert_eq!(client.refresh_identity_data().await, Some(1), "one stub user");
-        assert!(client.last_full_refresh().is_some(), "refresh must stamp the time");
         // The uid now resolves straight from the cache the bulk load filled.
         let resolved = client.resolve_user_by_uid(3002).await;
         assert_eq!(resolved.map(|(id, _)| id), Some("testuser1".to_string()));
+        // The lists came out of the same load, so they need no search either.
+        let users = client.list_users(None).await.expect("user list is cached");
+        assert_eq!(users.len(), 1);
+        assert_eq!((users[0].id.as_str(), users[0].uid_number), ("testuser1", Some(3002)));
+        let groups = client.list_groups(None).await.expect("group list is cached");
+        assert_eq!(groups.len(), 1);
+        assert_eq!((groups[0].id.as_str(), groups[0].gid_number), ("staff", Some(3000)));
+        assert_eq!(client.cache_stats_summary().binds, 0, "nothing went to a server");
         std::env::remove_var("TEST_REBULK_POPULATE");
     }
 
@@ -797,15 +751,6 @@ mod list_search_tests {
         let after = Arc::as_ptr(&client.identity_resolver);
         assert_eq!(before, after, "clear_cache must not rebuild the resolver");
         assert_eq!(client.cache_stats_summary().clears, 2);
-    }
-
-    #[test]
-    fn bind_verdict_is_fail_closed() {
-        // Regression: `.await.is_ok()` on spawn_blocking once accepted ANY
-        // password because the join result is Ok unless the task panicked.
-        assert!(LdapClient::bind_verdict::<()>(Ok(true)));
-        assert!(!LdapClient::bind_verdict::<()>(Ok(false)));
-        assert!(!LdapClient::bind_verdict(Err(())));
     }
 
     #[test]
@@ -889,6 +834,26 @@ mod list_search_tests {
         assert_eq!(rows[0], ("alice".to_string(), Some(1), "alice".to_string()));
         assert_eq!(rows[1].0, "zed");
         assert_eq!(rows[1].2, "Zed");
+    }
+
+    #[test]
+    fn snapshot_lists_show_each_user_once_under_the_plain_name() {
+        let user = |uid, display: &str| nfs_klldap_config::PosixUserEntry {
+            uid,
+            gid: uid,
+            display: display.into(),
+        };
+        let mut snapshot = IdMapSnapshot::default();
+        snapshot.users.insert("zoe".into(), user(1001, "Zoe"));
+        snapshot.users.insert("zoe@EXAMPLE.TEST".into(), user(1001, "Zoe"));
+        snapshot.users.insert("ann".into(), user(1002, ""));
+        // A login name that is an address stays: it is this uid's only name.
+        snapshot.users.insert("bob@mail.test".into(), user(1003, "Bob"));
+
+        let (users, groups) = LdapClient::list_rows_from_snapshot(&snapshot);
+        let ids: Vec<&str> = users.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, ["ann", "bob@mail.test", "zoe"]);
+        assert!(groups.is_empty());
     }
 
     #[test]

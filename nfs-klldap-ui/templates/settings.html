@@ -19,7 +19,7 @@
     POST /settings/reprobe-filesystems {}                        -> JSON (Overview FS ACL probe)
     POST /settings/refresh-identity {}                           -> JSON (endpoint only; no button —
                                        the Overview client card's Reload/Clear covers the UI need)
-  Reuse the probe logic from /setup/2/test and /setup/3/test. A failing test never blocks Save.
+  Reuse the bind-probe logic from the first-run page. A failing test never blocks Save.
 #}
 
 {% block tabrow %}
@@ -32,6 +32,8 @@
 {% endblock %}
 
 {% block content %}
+<div hx-get="/certificate" hx-trigger="load" hx-swap="outerHTML"></div>
+<div hx-get="/keytab?always=1" hx-trigger="load" hx-swap="outerHTML"></div>
 {% if let Some(acl_msg) = acl_alert %}
 <div class="acl-alert" role="alert" style="background: var(--warning-amber-bg); border:1px solid var(--warning-amber-border); padding:6px 12px; margin-bottom:0.75rem; border-radius:4px; font-size:0.9em; color: var(--warning-amber-text);">
     <strong>ACL capability changed:</strong> {{ acl_msg }}
@@ -179,13 +181,13 @@
 
           <div class="ov-card">
             <div class="ov-row"><span class="ov-k">config</span><code>{{ config_path }}</code></div>
-            <div class="ov-row"><span class="ov-k">nfs host</span><strong>{{ effective_hostname }}</strong><span class="muted">@ {{ effective_realm }}</span></div>
-            <div class="ov-row"><span class="ov-k">keytab</span>
+            <div class="ov-row"><span class="ov-k">nfs host</span><strong>{{ effective_hostname }}</strong>{% if !standalone %}<span class="muted">@ {{ effective_realm }}</span>{% endif %}</div>
+            {% if !standalone %}<div class="ov-row"><span class="ov-k">keytab</span>
               <span>
                 {% for p in keytab_found_principals %}<code class="kp">{{ p }}</code>{% endfor %}
                 {% if keytab_found_principals.is_empty() %}<span class="muted">expects nfs/&lt;short&gt;@{{ effective_realm }}, nfs/{{ effective_hostname }}@{{ effective_realm }}</span>{% endif %}
               </span>
-            </div>
+            </div>{% endif %}
             <div class="ov-row"><span class="ov-k">version</span><code>{{ app_version }}</code></div>
             <div class="ov-row"><span class="ov-k">webui</span>{% for u in webui_urls %}<code>{{ u }}</code>{% endfor %}</div>
             <div class="ov-row"><span class="ov-k">mode</span>
@@ -200,10 +202,17 @@
 
           {# LLDAP NFS client status — htmx-loaded (unchanged endpoint) #}
           {# outerHTML swap: the fragment brings its own #nfs-client-status wrapper #}
+          {% if standalone %}
+          <div id="nfs-client-status" style="border:1px solid var(--border);background:var(--bg-alt);padding:10px;margin:14px 0 0;border-radius:6px">
+            {{ standalone_note }}
+            <div class="derived-note">To add KLLDAP: fill in ldap_uri (Core) and the bind account and password (SSSD), set standalone to No, save, then use Restart and apply.</div>
+          </div>
+          {% else %}
           <div id="nfs-client-status" hx-get="/settings/lldap-status" hx-trigger="load" hx-swap="outerHTML"
                style="border:1px solid var(--border);background:var(--bg-alt);padding:10px;margin:14px 0 0;border-radius:6px">
             <em>Loading NFS client status…</em>
           </div>
+          {% endif %}
 
           {# Filesystem ACL probe — relocated from the Admin Maintenance block; same
              #reprobe-fs-* ids so the runProbe listener below is untouched. #}
@@ -225,9 +234,32 @@
           <section class="set-section" data-pane-content="core" hidden>
             <div class="sec-hd"><h3>Core</h3></div>
             <div class="fld-grid">
+              {% if standalone %}
+              <div class="fld">
+                <label class="fld-lab" title="Run this server without KLLDAP.&#10;&rarr; standalone">standalone <span class="ico">i</span></label>
+                <select name="standalone" id="standalone">
+                  <option value="true" selected>Yes, without KLLDAP</option>
+                  <option value="false">No, use KLLDAP</option>
+                </select>
+                <div class="derived-note">To add KLLDAP: fill in ldap_uri (Core) and the bind account and password (SSSD), set standalone to No, save, then use Restart and apply.</div>
+              </div>
+              {% endif %}
               <div class="fld">
                 <label class="fld-lab" title="LLDAP server used to resolve uid/gid on shares.&#10;&rarr; sssd.conf ldap_uri">ldap_uri <span class="ico">i</span></label>
                 <input type="text" name="ldap_uri" id="ldap_uri" value="{{ ldap_uri }}" placeholder="ldaps://klldap.example.com:6360">
+              </div>
+              <div class="fld">
+                <label class="fld-lab" title="KLLDAP's web address, where this host reports its shares. Blank = search the ldap_uri host; only https is used without asking.&#10;&rarr; klldap_web_url">klldap_web_url <span class="ico">i</span></label>
+                <input type="text" name="klldap_web_url" id="klldap_web_url" value="{{ klldap_web_url }}" placeholder="{{ klldap_web_url_default }}"
+                       oninput="document.getElementById('klldap-web-url-warn').hidden = !/^\s*http:\/\//i.test(this.value)">
+                <div class="derived-note" id="klldap-web-url-warn" {% if !klldap_web_url_is_http %}hidden{% endif %}>{{ plain_http_warning }}</div>
+                {% if !klldap_web_url_suggestion.is_empty() %}
+                <div class="derived-note">{{ plain_http_warning }}
+                  <button type="button" class="btn" data-url="{{ klldap_web_url_suggestion }}"
+                          onclick="var f=document.getElementById('klldap_web_url'); f.value=this.dataset.url; f.dispatchEvent(new Event('input',{bubbles:true})); this.parentElement.hidden=true">Use {{ klldap_web_url_suggestion }}</button>
+                  then save.</div>
+                {% endif %}
+                {% if klldap_web_url_missing %}<div class="derived-note">No KLLDAP web address was found. Check-in is off until you enter one.</div>{% endif %}
               </div>
               <div class="fld">
                 <label class="fld-lab" title="Base path in the container under which shares are served.&#10;&rarr; [storage] container_root">storage.container_root <span class="ico">i</span></label>
@@ -317,6 +349,7 @@
               </div>
             </div>
 
+            {% if !standalone %}
             <div class="diag">
               <div class="diag-hd">Diagnostics</div>
               <div class="test-row">
@@ -326,6 +359,7 @@
               <div class="test-hint">DNS resolution + TCP reachability (getent + nc).</div>
               <div id="test-ldap-log" class="mono-log-panel"><em style="color:var(--text-light)">Enter ldap_uri and run the test.</em></div>
             </div>
+            {% endif %}
           </section>
 
           {# ---------- SSSD ---------- #}
@@ -334,10 +368,10 @@
             <div class="fld-grid">
               <div class="fld">
                 <label class="fld-lab" title="Service account DN that SSSD binds with.&#10;&rarr; sssd.conf ldap_default_bind_dn">sssd.bind_dn <span class="ico">i</span></label>
-                <input type="text" name="sssd_bind_dn" id="sssd_bind_dn" value="{{ sssd_bind_dn }}" required>
+                <input type="text" name="sssd_bind_dn" id="sssd_bind_dn" value="{{ sssd_bind_dn }}" {% if !standalone %}required{% endif %}>
               </div>
               <div class="fld">
-                <label class="fld-lab" title="Bind password (secret). Blank keeps the current value.&#10;&rarr; sssd.conf ldap_default_authtok">sssd.bind_pw <span class="ico">i</span></label>
+                <label class="fld-lab" title="Bind password (secret). Blank keeps the current value; type it again when you change ldap_uri.&#10;&rarr; sssd.conf ldap_default_authtok">sssd.bind_pw <span class="ico">i</span></label>
                 <input type="password" name="sssd_bind_pw" id="sssd_bind_pw" placeholder="leave blank to keep current" autocomplete="new-password">
               </div>
 
@@ -351,15 +385,17 @@
               </label>
             </div>
 
+            {% if !standalone %}
             <div class="diag">
               <div class="diag-hd">Diagnostics</div>
               <div class="test-row">
                 <button type="button" id="test-bind-btn" class="btn btn-primary">Test bind</button>
                 <span id="test-bind-pill" class="tpill">not tested</span>
               </div>
-              <div class="test-hint">ldapsearch bind using the same POSIX attributes as SSSD.</div>
+              <div class="test-hint">Signs in to KLLDAP with the account and password above.</div>
               <div id="test-bind-log" class="mono-log-panel"><em style="color:var(--text-light)">Enter bind credentials and run the test.</em></div>
             </div>
+            {% endif %}
           </section>
 
           {# ---------- TLS & SECURITY ---------- #}
@@ -409,6 +445,7 @@
                 </div>
 
                 <button type="button" id="add-share" class="add-share">+ Add share</button>
+                {% if !standalone %}{% include "group_share.html" %}{% endif %}
               </div>
 
               <aside class="toml-side">

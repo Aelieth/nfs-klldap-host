@@ -26,6 +26,12 @@ pub(crate) enum FieldKind {
     /// Optional u16: parse-ok writes both sides; a blank submission clears
     /// (config None + key removed); absent or unparsable leaves state alone.
     U16OrClear,
+    /// Optional text: trimmed; a blank submission clears (config None + key
+    /// removed); absent leaves state alone.
+    TextOrClear,
+    /// Bool written only when the form carries it; a page without the control
+    /// leaves the file alone.
+    BoolIfSent,
     /// Checkbox persisted both ways on every save.
     BoolAlways,
     /// Auto/Custom text pair gated by the override_<name> checkbox; Auto
@@ -59,6 +65,28 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
         set: |c, v| {
             if let FieldValue::Str(Some(s)) = v {
                 c.ldap_uri = s;
+            }
+        },
+    },
+    FieldSpec {
+        name: "standalone",
+        section: "",
+        key: "standalone",
+        kind: FieldKind::BoolIfSent,
+        set: |c, v| {
+            if let FieldValue::Bool(Some(b)) = v {
+                c.standalone = b;
+            }
+        },
+    },
+    FieldSpec {
+        name: "klldap_web_url",
+        section: "",
+        key: "klldap_web_url",
+        kind: FieldKind::TextOrClear,
+        set: |c, v| {
+            if let FieldValue::Str(s) = v {
+                c.klldap_web_url = s;
             }
         },
     },
@@ -409,6 +437,20 @@ fn remove_key(doc: &mut toml_edit::DocumentMut, section: &str, key: &str) {
     }
 }
 
+/// True when the form changes ldap_uri but leaves the bind password blank,
+/// which would pair the stored password with an address it was not saved for.
+/// `current` lists the addresses that count as unchanged.
+pub(crate) fn changes_ldap_uri_without_password(
+    form: &StructuredSettingsForm,
+    current: &[&str],
+) -> bool {
+    let Some(uri) = form_str(form, "ldap_uri").map(str::trim) else {
+        return false;
+    };
+    let retyped = form_str(form, "sssd_bind_pw").is_some_and(|pw| !pw.trim().is_empty());
+    !retyped && !current.iter().any(|c| c.trim() == uri)
+}
+
 /// Apply the submitted form to the validated config side.
 pub(crate) fn apply_structured_form_to_config(
     form: &StructuredSettingsForm,
@@ -419,6 +461,13 @@ pub(crate) fn apply_structured_form_to_config(
             FieldKind::Text => {
                 if let Some(v) = form_str(form, spec.name) {
                     (spec.set)(cfg, FieldValue::Str(Some(v.to_string())));
+                }
+            }
+            FieldKind::TextOrClear => {
+                if let Some(v) = form_str(form, spec.name) {
+                    let v = v.trim();
+                    let val = (!v.is_empty()).then(|| v.to_string());
+                    (spec.set)(cfg, FieldValue::Str(val));
                 }
             }
             FieldKind::Password => {
@@ -461,6 +510,11 @@ pub(crate) fn apply_structured_form_to_config(
                     (spec.set)(cfg, FieldValue::Bool(form_bool(form, spec.name)));
                 }
             }
+            FieldKind::BoolIfSent => {
+                if let Some(v) = form_bool(form, spec.name) {
+                    (spec.set)(cfg, FieldValue::Bool(Some(v)));
+                }
+            }
             FieldKind::BoolAlways => {
                 (spec.set)(cfg, FieldValue::Bool(Some(form_flag(form, spec.name))));
             }
@@ -494,6 +548,15 @@ pub(crate) fn apply_structured_form_to_toml_doc(
             FieldKind::Text => {
                 if let Some(v) = form_str(form, spec.name) {
                     set_key(doc, spec.section, spec.key, v);
+                }
+            }
+            FieldKind::TextOrClear => {
+                if let Some(v) = form_str(form, spec.name) {
+                    if v.trim().is_empty() {
+                        remove_key(doc, spec.section, spec.key);
+                    } else {
+                        set_key(doc, spec.section, spec.key, v.trim());
+                    }
                 }
             }
             FieldKind::Password => {
@@ -542,6 +605,11 @@ pub(crate) fn apply_structured_form_to_toml_doc(
                     );
                 } else {
                     remove_key(doc, spec.section, spec.key);
+                }
+            }
+            FieldKind::BoolIfSent => {
+                if let Some(v) = form_bool(form, spec.name) {
+                    set_key(doc, spec.section, spec.key, v);
                 }
             }
             FieldKind::BoolAlways => {
@@ -776,6 +844,21 @@ mod spec_tests {
         let out2 = d.to_string();
         assert!(out2.contains("default_security = \"krb5p\""));
         assert!(!out2.contains("hostname = \"nas\""), "{out2}");
+    }
+
+    #[test]
+    fn a_new_ldap_uri_needs_the_bind_password_typed_again() {
+        let current = ["ldaps://env.test:6360", "ldaps://disk.test:6360"];
+        let ask = |pairs: &[(&str, &str)]| changes_ldap_uri_without_password(&form_of(pairs), &current);
+
+        assert!(ask(&[("ldap_uri", "ldaps://new.test:6360")]));
+        assert!(ask(&[("ldap_uri", "ldaps://new.test:6360"), ("sssd_bind_pw", " ")]));
+        assert!(ask(&[("ldap_uri", "ldap://disk.test:6360")]), "dropping TLS is a change too");
+
+        assert!(!ask(&[("ldap_uri", "ldaps://new.test:6360"), ("sssd_bind_pw", "typed")]));
+        assert!(!ask(&[("ldap_uri", " ldaps://env.test:6360 ")]));
+        assert!(!ask(&[("ldap_uri", "ldaps://disk.test:6360")]));
+        assert!(!ask(&[("server_hostname", "nas")]), "a form without the field changes nothing");
     }
 
     #[test]

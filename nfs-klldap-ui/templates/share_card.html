@@ -19,6 +19,7 @@
                     <div class="sc-body">
                       {% if let Some(warn) = row.warning %}<div class="alert alert-warning" style="font-size:.75em;padding:6px 8px;margin:0 0 8px">{{ warn }}</div>{% endif %}
                       {% if let Some(fw) = row.fs_warning %}<div class="alert alert-warning" style="font-size:.75em;padding:6px 8px;margin:0 0 8px">{{ fw }}</div>{% endif %}
+                      {% if let Some(sw) = row.sys_warning %}<div class="alert alert-warning" style="font-size:.75em;padding:6px 8px;margin:0 0 8px">{{ sw }}</div>{% endif %}
                       <div class="fld-grid">
                         <div class="fld wide">
                           <label class="fld-lab" title="Path on the host that backs this share.&#10;&rarr; host_path (required)">host_path <span class="ico">i</span></label>
@@ -40,6 +41,7 @@
                             <label class="fld-lab" title="Per-share SecType override; blank = default from [ganesha].&#10;&rarr; security / EXPORT SecType">security <span class="ico">i</span></label>
                             <select data-f="security" name="share_security_{{ row.idx }}">
                               <option value="">default</option>
+                              {% if row.security == "sys" %}<option value="sys" selected>sys</option>{% endif %}
                               <option value="krb5p" {% if row.security == "krb5p" %}selected{% endif %}>krb5p</option>
                               <option value="krb5i" {% if row.security == "krb5i" %}selected{% endif %}>krb5i</option>
                               <option value="krb5" {% if row.security == "krb5" %}selected{% endif %}>krb5</option>

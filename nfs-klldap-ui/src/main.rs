@@ -53,6 +53,7 @@ fn spawn_webui_ldap_refresh(
             if let Some(revision) = client.follow_directory(&mut schedule).await {
                 check_in.check_in_now(&revision);
             }
+            check_in.note_revision_offered(client.revision_offered());
             tokio::time::sleep(schedule.wait(client.revision_offered())).await;
         }
     });

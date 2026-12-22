@@ -862,6 +862,9 @@ pub(crate) async fn lldap_status(State(state): State<AppState>, headers: HeaderM
     if let Some(line) = state.check_in.status_line() {
         html.push_str(&format!("{}<br>", html_escape(&line)));
     }
+    if state.check_in.klldap_lacks_host_list() {
+        html.push_str(&format!("{}<br>", crate::check_in::KLLDAP_NO_HOST_LIST));
+    }
     html.push_str(&notice_html);
     if !username_differs {
         html.push_str("<span style='font-size:0.8em;color:var(--text-light);'>Reload always reads the latest bind credentials + ldap_uri from disk/env.</span><br>");

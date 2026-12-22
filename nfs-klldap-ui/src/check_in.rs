@@ -74,6 +74,7 @@ pub struct CheckIn {
     revision: Arc<watch::Sender<Option<String>>>,
     status: Arc<Mutex<Option<String>>>,
     address: Arc<Mutex<WebAddress>>,
+    offered: Arc<Mutex<Option<bool>>>,
 }
 
 impl Default for CheckIn {
@@ -82,9 +83,15 @@ impl Default for CheckIn {
             revision: Arc::new(watch::Sender::new(None)),
             status: Arc::new(Mutex::new(None)),
             address: Arc::default(),
+            offered: Arc::new(Mutex::new(None)),
         }
     }
 }
+
+/// Shown in the Settings panel and logged once when KLLDAP predates the
+/// NFS-host list (no directoryRevision). The shares work without it.
+pub(crate) const KLLDAP_NO_HOST_LIST: &str =
+    "This KLLDAP has no list of NFS servers; needs KLLDAP 0.8.6+. The shares work without it.";
 
 impl CheckIn {
     /// Asks for a check-in that reports this KLLDAP revision. Cheap to call
@@ -117,6 +124,25 @@ impl CheckIn {
 
     fn set_status(&self, line: Option<String>) {
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = line;
+    }
+
+    /// Records whether the directory offers a revision, so the Settings panel
+    /// and the log can note a pre-0.8.6 KLLDAP. None (not asked yet, or a
+    /// failed/unreachable read) is ignored, so a swapped client or a down
+    /// server never clears the flag or re-logs the line.
+    pub fn note_revision_offered(&self, offered: Option<bool>) {
+        let Some(has) = offered else { return };
+        let mut slot = self.offered.lock().unwrap_or_else(|p| p.into_inner());
+        let was = *slot;
+        *slot = Some(has);
+        if !has && was != Some(false) {
+            eprintln!("INFO: check-in: {KLLDAP_NO_HOST_LIST}");
+        }
+    }
+
+    /// True once KLLDAP has answered but offers no NFS-host list (before 0.8.6).
+    pub fn klldap_lacks_host_list(&self) -> bool {
+        *self.offered.lock().unwrap_or_else(|p| p.into_inner()) == Some(false)
     }
 }
 

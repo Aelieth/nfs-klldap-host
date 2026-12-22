@@ -36,7 +36,7 @@ pub fn sssd_resolver_inputs(ldap_uri: &str, sssd: &SssdSection, realm: &str) -> 
             kllldap_ignored_attributes: sssd.kllldap_ignored_attributes,
         },
         ldap_tls_reqcert: sssd.ldap_tls_reqcert.clone(),
-        ldap_tls_cacert: sssd.ldap_tls_cacert.clone(),
+        ldap_tls_cacert: sssd.tls_ca_file(),
         ldap_id_use_start_tls: sssd.ldap_id_use_start_tls,
     }
 }
@@ -44,17 +44,6 @@ pub fn sssd_resolver_inputs(ldap_uri: &str, sssd: &SssdSection, realm: &str) -> 
 /// Build IdLdapResolver from ldap_uri + [sssd] + Kerberos realm.
 pub fn from_sssd_section(ldap_uri: &str, sssd: &SssdSection, realm: &str) -> IdLdapResolver {
     IdLdapResolver::from_inputs(&sssd_resolver_inputs(ldap_uri, sssd, realm))
-}
-
-/// Resolved POSIX attribute names from one sssd_resolver_inputs pass.
-pub(crate) fn posix_mapping_from_sssd(
-    ldap_uri: &str,
-    sssd: &SssdSection,
-    realm: &str,
-) -> nfs_klldap_identity::PosixAttributeMapping {
-    nfs_klldap_identity::resolve_posix_attribute_mapping(
-        &sssd_resolver_inputs(ldap_uri, sssd, realm).posix_mapping,
-    )
 }
 
 #[cfg(test)]

@@ -16,18 +16,17 @@ pub use constants::{
     MACHINE_GID, MACHINE_PRINCIPAL_PREFIXES, MACHINE_UID,
 };
 pub use krb5::{
-    classify_principal, derive_realm_from_uri, extract_host_from_uri, format_nfs_principal_list,
-    get_keytab_info, host_is_ip, looks_like_docker_default_hostname, machine_short_name,
+    classify_principal, choose_realm, derive_realm_from_uri, extract_host_from_uri, format_nfs_principal_list,
+    get_keytab_info, host_is_ip, keytab_principals, looks_like_docker_default_hostname, machine_short_name,
     nfs_keytab_host_matches, nfs_keytab_host_variants, parse_klist_nfs_hosts,
     canonicalize_principal, is_numeric_local_principal, parse_klist_nfs_principals,
     normalize_principal, principal_has_realm, principal_local_part,
-    read_keytab_nfs_principals, resolve_nfs_host_identity, KeytabInfo, NfsHostIdentity,
+    read_keytab_nfs_principals, read_keytab_realms, resolve_nfs_host_identity, KeytabInfo, NfsHostIdentity,
 };
 pub use ldap::{
-    effective_ldap_search_bases, escape_ldap_filter, IdLdapResolver,
-    IdMapSnapshot, ldap_conn_settings, ldap_tls_policy, LdapResolverInputs, LdapSearchBasesInput,
+    BindProblem, CertRefusal, certs_from_pem, holds_root, check_bind, check_bind_with_bases, effective_ldap_search_bases, escape_ldap_filter, HeldRevision, IdentityCounts, IdLdapResolver, IdMapSnapshot, ldap_conn_settings, ldap_conn_settings_trusting, ldap_tls_policy, LdapResolverInputs, LdapSearchBasesInput, probe_server, probe_server_with_custom_ca, ServerTrust, to_pem,
     machine_group_gids_for_principal, machine_supplemental_gids_from_snapshot,
     PosixAttributeMapping, PosixGroupEntry, PosixMappingInput, PosixUserEntry,
-    resolve_posix_attribute_mapping,
+    ReloadReason, ReloadSchedule, resolve_posix_attribute_mapping,
 };
 pub use nss::{parse_getent_passwd, parse_group_row, parse_passwd_row};

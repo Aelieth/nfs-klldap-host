@@ -413,9 +413,9 @@ mod tests {
     #[test]
     fn nss_lookup_names_covers_principal_short_and_host_segment() {
         let names = nss_lookup_names("host/client-a@TEST.COM");
-        assert!(names.contains(&"host/client-a@TEST.COM".to_string()));
-        assert!(names.contains(&"host/client-a".to_string()));
-        assert!(names.contains(&"client-a".to_string()));
+        assert!(names.iter().any(|i| i == "host/client-a@TEST.COM"));
+        assert!(names.iter().any(|i| i == "host/client-a"));
+        assert!(names.iter().any(|i| i == "client-a"));
     }
 
     #[test]

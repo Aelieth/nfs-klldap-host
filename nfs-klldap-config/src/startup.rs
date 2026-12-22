@@ -4,7 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::idmap::posix_mapping_from_sssd;
+use nfs_klldap_identity::{
+    certs_from_pem, check_bind_with_bases, ldap_conn_settings, ldap_conn_settings_trusting,
+    ldap_tls_policy, BindProblem, CertRefusal,
+};
+
 use crate::{extract_host_from_uri, host_is_ip, is_persistent_config, NfsKlldapConfig};
 
 /// Default Kerberos keytab path inside the container image.
@@ -15,6 +19,36 @@ pub fn resolve_keytab_path() -> PathBuf {
     std::env::var("NFS_KLLDAP_KEYTAB_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_KEYTAB_PATH))
+}
+
+/// Where the WebUI puts an uploaded keytab: beside the setup file, so that it
+/// is on the same volume.
+pub fn uploaded_keytab_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("krb5.keytab")
+}
+
+/// Makes every program read the uploaded keytab, by a link at `system`.
+/// A keytab that was mounted there always wins. True when the link is in place.
+pub fn use_uploaded_keytab(config_path: &Path, system: &Path) -> std::io::Result<bool> {
+    let raw = uploaded_keytab_path(config_path);
+    if !raw.is_file() {
+        return Ok(false);
+    }
+    // Resolve relative paths to absolute so the symlink at `system` never
+    // points relative to `system`'s own parent directory (symlink loop).
+    let uploaded = if raw.is_relative() {
+        std::env::current_dir()?.join(&raw)
+    } else {
+        raw
+    };
+    match std::fs::symlink_metadata(system) {
+        Ok(_) => Ok(std::fs::read_link(system).is_ok_and(|to| to == uploaded)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::os::unix::fs::symlink(&uploaded, system)?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Marker written when the WebUI setup wizard completes.
@@ -149,16 +183,26 @@ impl LdapReachability {
     }
 }
 
-/// Default LDAP/LDAPS port from ldap_uri (636 when omitted).
+/// Default LDAP/LDAPS port from ldap_uri (389 for ldap://, 636 for ldaps://).
 pub fn ldap_uri_port(uri: &str) -> u16 {
-    uri.split(':')
-        .next_back()
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let default_port = if lower.starts_with("ldap://") { 389 } else { 636 };
+    let after_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let port_str = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once("]:").map(|(_, p)| p)
+    } else {
+        authority.rsplit_once(':').map(|(_, p)| p)
+    };
+    port_str
         .and_then(|s| {
-            s.trim_end_matches(|c: char| !c.is_ascii_digit())
-                .parse()
-                .ok()
+            let digits = s.trim_end_matches(|c: char| !c.is_ascii_digit());
+            (!digits.is_empty()).then(|| digits.parse::<u16>().ok()).flatten()
         })
-        .unwrap_or(636)
+        .unwrap_or(default_port)
 }
 
 /// Formats an apply-log-style reachability report with setup-wizard hints.
@@ -185,39 +229,68 @@ pub fn format_reachability_probe(host: &str, uri: &str, result: &LdapReachabilit
     out
 }
 
-/// Formats an apply-log-style bind probe report with SSSD hints (no password).
-pub fn format_bind_probe(cfg: &NfsKlldapConfig, result: Result<(), String>) -> String {
-    let dn = cfg.sssd.ldap_default_bind_dn.trim();
-    let uri = cfg.ldap_uri.trim();
-    let mapping = posix_mapping_from_sssd(&cfg.ldap_uri, &cfg.sssd, &cfg.display_realm());
-    let mut out = format!(
-        "<strong>Command</strong>\nldapsearch -H {uri} -D \"{dn}\" -w ******** -s base -b \"{dn}\" ...\n\n<strong>Status</strong>\n"
-    );
-    match &result {
-        Ok(()) => out.push_str("✓ Bind successful!"),
-        Err(err) => {
-            out.push_str(err);
-            out.push_str("\n\n→ Verify the DN exactly matches what is in your LDAP server.");
-            out.push_str("\n→ Make sure the password has no extra spaces or newlines.");
-            if err.contains("Invalid credentials") || err.contains("(49)") {
-                out.push_str("\n→ Double-check ldap_default_bind_dn and ldap_default_authtok.");
-            }
-            if err.contains("TLS") || err.contains("certificate") || err.contains("contact") {
-                out.push_str("\n→ Common causes: wrong port, self-signed cert, or firewall.");
-            }
+/// What a failed account test means, and what to do about it.
+pub fn bind_problem_text(problem: &BindProblem) -> String {
+    match problem {
+        BindProblem::NoPassword => "The password is empty. Enter the account's password.".into(),
+        BindProblem::NotAccepted => "KLLDAP did not accept this account. Check the name and the \
+             password. If both are right, look in KLLDAP whether the account is locked, or limited \
+             to certain hours or networks."
+            .into(),
+        BindProblem::CannotReadDirectory => "This account signed in, but it can only see itself \
+             in KLLDAP. Add it to the lldap_strict_readonly group in KLLDAP and try again."
+            .into(),
+        BindProblem::Certificate(refusal) => certificate_problem_text(refusal),
+        BindProblem::Unreachable(detail) => format!(
+            "KLLDAP could not be reached. Check that it is running, and that the address and port \
+             are right. ({detail})"
+        ),
+        BindProblem::Refused { code, text } => format!(
+            "KLLDAP answered with an error: {} (code {code}).",
+            if text.is_empty() { "no further detail" } else { text }
+        ),
+    }
+}
+
+/// Why KLLDAP's certificate was refused, and what to do about it.
+pub fn certificate_problem_text(refusal: &CertRefusal) -> String {
+    match refusal {
+        CertRefusal::UnknownIssuer => {
+            "KLLDAP's certificate is not trusted yet. Trust it on the overview page.".into()
+        }
+        CertRefusal::Expired => {
+            "KLLDAP's certificate has expired. Give KLLDAP a new one, then try again.".into()
+        }
+        CertRefusal::NotYetValid => {
+            "KLLDAP's certificate is not valid yet. Check the date and time on both servers.".into()
+        }
+        CertRefusal::WrongName { presented } if presented.is_empty() => {
+            "KLLDAP's certificate is made out to another name. Use the name it was made for as \
+             the address, or give KLLDAP a certificate for this address."
+                .into()
+        }
+        CertRefusal::WrongName { presented } => format!(
+            "KLLDAP's certificate is made out to another name: {}. Use that name as the address, \
+             or give KLLDAP a certificate for this address.",
+            presented.join(", ")
+        ),
+        CertRefusal::Other(detail) => {
+            format!("KLLDAP's certificate could not be checked. ({detail})")
         }
     }
-    out.push_str(&format!(
-        "\n\n<strong>SSSD</strong>\nDefaults: ldap_schema=rfc2307bis, enumerate=false, ldap_id_mapping=false\nPOSIX attrs: uid={}, uidNumber={}, gidNumber={}, member={}",
-        mapping.user_name, mapping.user_uid_number, mapping.user_gid_number, mapping.group_member
-    ));
-    if uri.starts_with("ldaps://") && cfg.sssd.ldap_tls_reqcert.is_none() {
-        out.push_str("\nFor self-signed LLDAP/KLLDAP certs add to [sssd]:\n  ldap_tls_reqcert = \"never\"");
-    }
-    if cfg.sssd.enumerate == Some(true) {
-        out.push_str("\nWARNING: enumerate=true can overload KLLDAP — default is false.");
-    }
-    out
+}
+
+/// Report on an account test, as plain text without the password.
+pub fn format_bind_probe(cfg: &NfsKlldapConfig, result: Result<(), String>) -> String {
+    let outcome = match result {
+        Ok(()) => "✓ KLLDAP accepted the account.".to_string(),
+        Err(problem) => format!("❌ {problem}"),
+    };
+    format!(
+        "Sign in to {} as {}\n\n{outcome}",
+        cfg.ldap_uri.trim(),
+        cfg.sssd.ldap_default_bind_dn.trim()
+    )
 }
 
 /// Apply-log-style persistent volume check for setup step 1.
@@ -287,86 +360,89 @@ pub fn check_ldap_reachability(host: &str, uri: &str) -> LdapReachability {
     }
 }
 
-/// Runs an ldapsearch base probe against the bind DN.
-/// Uses the same POSIX attrs as SSSD/WebUI.
-pub fn check_ldap_bind(cfg: &NfsKlldapConfig) -> Result<(), String> {
-    let uri = &cfg.ldap_uri;
-    let dn = &cfg.sssd.ldap_default_bind_dn;
-    let pw = &cfg.sssd.ldap_default_authtok;
-    let is_ldaps = uri.starts_with("ldaps://");
-    let mapping = posix_mapping_from_sssd(&cfg.ldap_uri, &cfg.sssd, &cfg.display_realm());
+/// Signs in with the service account, with the same certificate rules as the
+/// running services. Blocking: call it off the async runtime.
+pub fn check_ldap_bind(cfg: &NfsKlldapConfig) -> Result<(), BindProblem> {
+    let s = &cfg.sssd;
+    let ca_file = s.tls_ca_file();
+    let (no_verify, start_tls) = ldap_tls_policy(
+        &cfg.ldap_uri,
+        s.ldap_tls_reqcert.as_deref(),
+        ca_file.as_deref(),
+        s.ldap_id_use_start_tls,
+    );
+    let has_explicit_cacert = s
+        .ldap_tls_cacert
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
+    let confirmed = match (has_explicit_cacert, &s.ldap_tls_certificate) {
+        (false, Some(pem)) if !no_verify => certs_from_pem(pem.as_bytes()),
+        _ => Vec::new(),
+    };
+    let settings = if confirmed.is_empty() {
+        ldap_conn_settings(no_verify, start_tls, ca_file.as_deref())
+    } else {
+        ldap_conn_settings_trusting(start_tls, &confirmed)
+            .map_err(|e| BindProblem::Certificate(CertRefusal::Other(e)))?
+    };
+    let fallback_dc = fallback_domain_base(cfg);
+    let user_base = s
+        .ldap_user_search_base
+        .as_deref()
+        .or(s.ldap_search_base.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| fallback_dc.as_deref().map(|dc| format!("ou=people,{dc}")));
+    let group_base = s
+        .ldap_group_search_base
+        .as_deref()
+        .or(s.ldap_search_base.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| fallback_dc.as_deref().map(|dc| format!("ou=groups,{dc}")));
+    check_bind_with_bases(
+        cfg.ldap_uri.trim(),
+        settings,
+        s.ldap_default_bind_dn.trim(),
+        &s.ldap_default_authtok,
+        user_base.as_deref(),
+        group_base.as_deref(),
+    )
+}
 
-    let mut attrs: Vec<&str> = vec![
-        &mapping.user_name,
-        &mapping.user_uid_number,
-        &mapping.user_gid_number,
-        &mapping.user_home_directory,
-        &mapping.user_shell,
-        "objectClass",
-    ];
-    if let Some(f) = cfg
-        .sssd
-        .ldap_user_fullname
-        .as_ref()
-        .filter(|v| !v.trim().is_empty())
-    {
-        let f = f.trim();
-        if !attrs.iter().any(|a| a.eq_ignore_ascii_case(f)) {
-            attrs.push(f);
+/// Derives a `dc=...` base for lenient/unvalidated configs (such as first-run
+/// setup or Settings bind tests) so the reader-permission check still runs
+/// even when `[sssd] ldap_user_search_base` was not written explicitly.
+fn fallback_domain_base(cfg: &NfsKlldapConfig) -> Option<String> {
+    let bind_dn = cfg.sssd.ldap_default_bind_dn.trim();
+    if let Some(pos) = bind_dn.to_ascii_lowercase().find("dc=") {
+        let suffix = bind_dn[pos..].trim();
+        if !suffix.is_empty() {
+            return Some(suffix.to_string());
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    let attr_list: Vec<&str> = attrs.into_iter().filter(|a| seen.insert(*a)).collect();
-
-    let mut cmd = Command::new("timeout");
-    cmd.args(["10", "ldapsearch"]).args([
-        "-H",
-        uri,
-        "-D",
-        dn,
-        "-w",
-        pw,
-        "-s",
-        "base",
-        "-b",
-        dn,
-        "-o",
-        "nettimeout=5",
-    ]);
-    for a in &attr_list {
-        cmd.arg(a);
-    }
-    if is_ldaps {
-        cmd.env("LDAPTLS_REQCERT", "never");
-    }
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Could not execute ldapsearch: {e}"))?;
-
-    if output.status.success() {
-        return Ok(());
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let raw = if !stderr.is_empty() { stderr } else { stdout };
-
-    if raw.contains("Invalid credentials") || raw.contains("(49)") {
-        Err(format!(
-            "BIND FAILED: Invalid credentials (error 49). Check ldap_default_bind_dn and ldap_default_authtok. Raw: {raw}"
-        ))
-    } else if raw.contains("Can't contact LDAP server")
-        || raw.contains("(-1)")
-        || raw.contains("TLS")
-        || raw.contains("certificate")
-    {
-        Err(format!(
-            "BIND FAILED: Cannot contact LDAP server or TLS issue. Raw: {raw}"
-        ))
-    } else {
-        Err(format!("BIND FAILED: {raw}"))
-    }
+    let realm = cfg
+        .kerberos
+        .realm
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("YOUR.REALM"))
+        .map(str::to_string)
+        .or_else(|| nfs_klldap_identity::derive_realm_from_uri(&cfg.ldap_uri))
+        .or_else(|| {
+            let host = extract_host_from_uri(&cfg.ldap_uri);
+            (!host.is_empty() && !host_is_ip(&host)).then_some(host)
+        });
+    realm.map(|r| {
+        r.to_ascii_lowercase()
+            .split('.')
+            .filter(|part| !part.is_empty())
+            .map(|part| format!("dc={part}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    })
 }
 
 /// Wizard step from on-disk structure only (no live LDAP probes).
@@ -385,6 +461,10 @@ pub fn compute_wizard_step(config_path: &Path) -> StartupStep {
         Err(_) => return StartupStep::SetLdapUri,
     };
 
+    if cfg.standalone {
+        return StartupStep::Ready;
+    }
+
     if !ldap_uri_is_structurally_valid(&cfg.ldap_uri) {
         return StartupStep::SetLdapUri;
     }
@@ -402,7 +482,27 @@ pub fn compute_wizard_step(config_path: &Path) -> StartupStep {
     StartupStep::AddBindCredentials
 }
 
+/// True when the setup file holds everything a start needs. This alone decides
+/// whether services start. A directory that is down, slow or refuses the
+/// account is a problem to report, never a reason to keep the shares offline.
+///
+/// The setup page saves the account only after it has worked once, so a
+/// complete file also means that setup was completed.
+///
+/// A mistake elsewhere in the file does not undo that, not even one that makes
+/// it unreadable. The start then fails with the reason in the log, and the
+/// admin gets the normal WebUI to fix it, not a first run.
+pub fn setup_is_finished(config_path: &Path) -> bool {
+    check_persistent_writable(config_path)
+        && match NfsKlldapConfig::load_lenient(config_path) {
+            Ok(cfg) => cfg.standalone || config_has_required_startup_fields(&cfg),
+            Err(crate::ConfigError::Parse { .. }) => true,
+            Err(_) => false,
+        }
+}
+
 /// Current step from persistent volume, ldap_uri reachability, and bind probe.
+/// For diagnostics only: the supervisor asks `setup_is_finished`.
 pub fn compute_startup_step(config_path: &Path) -> StartupStep {
     if !check_persistent_writable(config_path) {
         return StartupStep::WaitForPersistentVolume;
@@ -412,6 +512,10 @@ pub fn compute_startup_step(config_path: &Path) -> StartupStep {
         Ok(c) => c,
         Err(_) => return StartupStep::SetLdapUri,
     };
+
+    if cfg.standalone {
+        return StartupStep::Ready;
+    }
 
     // Lightweight id resolution check on the main startup path (compute_startup_step)
     {
@@ -448,7 +552,7 @@ pub fn compute_startup_step(config_path: &Path) -> StartupStep {
 /// rejects a first-run URI just because the realm auto-derives to a placeholder.
 pub fn ldap_uri_is_structurally_valid(uri: &str) -> bool {
     let uri = uri.trim();
-    if uri.is_empty() || (!uri.starts_with("ldap://") && !uri.starts_with("ldaps://")) {
+    if uri.is_empty() || !crate::has_ldap_scheme(uri) {
         return false;
     }
     let host = extract_host_from_uri(uri);
@@ -526,17 +630,7 @@ pub fn effective_startup_step(config_path: &Path, keytab_path: &Path) -> Startup
 
 /// True when keytab and complete config skip the wizard (structural only).
 pub fn is_preconfigured_deployment(config_path: &Path, keytab_path: &Path) -> bool {
-    if !keytab_path.is_file() {
-        return false;
-    }
-    if !check_persistent_writable(config_path) {
-        return false;
-    }
-    let cfg = match NfsKlldapConfig::load(config_path) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    config_has_required_startup_fields(&cfg)
+    keytab_path.is_file() && setup_is_finished(config_path)
 }
 
 /// Short operator-facing hint for the active wizard step.
@@ -568,7 +662,7 @@ pub fn attempt_realm_from_config(config_path: &Path) -> Option<String> {
                 let val = rest[eq_pos + 1..]
                     .trim()
                     .trim_matches(|c| c == '"' || c == '\'');
-                if !val.is_empty() && (val.starts_with("ldap://") || val.starts_with("ldaps://")) {
+                if crate::has_ldap_scheme(val) {
                     if let Some(r) = crate::derive_realm_from_uri(val) {
                         if !r.eq_ignore_ascii_case("EXAMPLE.COM")
                             && !r.eq_ignore_ascii_case("EXAMPLE")
@@ -588,23 +682,6 @@ pub fn default_config_path() -> PathBuf {
     std::env::var("NFS_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/config/nfs-klldap.conf"))
-}
-
-/// Operator-facing WebUI setup URL (scheme follows NFS_KLLDAP_WEBUI_TLS).
-pub fn webui_setup_url() -> String {
-    let host = crate::get_consistent_hostname()
-        .map(|c| c.hostname)
-        .ok()
-        .or_else(|| {
-            std::env::var("HOSTNAME")
-                .ok()
-                .map(|h| h.trim().to_string())
-                .filter(|h| !h.is_empty())
-        })
-        .unwrap_or_else(|| "localhost".to_string());
-    let tls_off = crate::webui_tls_disabled();
-    let scheme = if tls_off { "http" } else { "https" };
-    format!("{scheme}://{host}:9630/setup")
 }
 
 #[cfg(test)]
@@ -697,6 +774,7 @@ mod tests {
 
     #[test]
     fn compute_startup_step_non_persistent_stays_before_ready() {
+        let _env = TestPersistentEnv::unset();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nfs-klldap.conf");
         fs::write(&path, "ldap_uri = \"ldaps://x.test:6360\"\n").unwrap();
@@ -713,6 +791,7 @@ mod tests {
 
     #[test]
     fn compute_startup_step_missing_ldap_uri_is_step_two() {
+        let _env = TestPersistentEnv::unset();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nfs-klldap.conf");
         fs::write(&path, "[sssd]\nldap_default_bind_dn = \"uid=a,dc=x\"\n").unwrap();
@@ -724,33 +803,19 @@ mod tests {
     }
 
     #[test]
-    fn check_ldap_bind_rejects_empty_credentials_without_running_search() {
+    fn check_ldap_bind_refuses_an_empty_password_before_connecting() {
         let cfg = NfsKlldapConfig {
-            ldap_uri: "ldaps://klldap.test:6360".into(),
+            // Nothing listens here, so reaching it would give another message.
+            ldap_uri: "ldap://127.0.0.1:9".into(),
             sssd: crate::SssdSection {
-                ldap_default_bind_dn: String::new(),
+                ldap_default_bind_dn: "uid=nas,ou=people,dc=test".into(),
                 ldap_default_authtok: String::new(),
                 ..Default::default()
             },
             ..Default::default()
         };
-        // Empty DN still invokes ldapsearch on CI without LDAP it fails — we.
-        let step_path = {
-            let tmp = tempfile::tempdir().unwrap();
-            let p = tmp.path().join("c.conf");
-            let toml = r#"
-                ldap_uri = "ldaps://klldap.test:6360"
-                [sssd]
-                ldap_default_bind_dn = ""
-                ldap_default_authtok = ""
-            "#;
-            fs::write(&p, toml).unwrap();
-            p
-        };
-        // Ephemeral → step 1 the empty-cred branch is tested when persistent.
-        assert!(cfg.sssd.ldap_default_bind_dn.trim().is_empty());
-        assert!(check_ldap_bind(&cfg).is_err() || cfg.sssd.ldap_default_authtok.is_empty());
-        let _ = step_path;
+        let problem = check_ldap_bind(&cfg).unwrap_err();
+        assert!(matches!(problem, BindProblem::NoPassword), "{}", bind_problem_text(&problem));
     }
 
     fn complete_preconf_toml() -> &'static str {
@@ -762,12 +827,23 @@ ldap_default_authtok = "sekret"
 "#
     }
 
-    struct TestPersistentEnv;
+    struct TestPersistentEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
 
     impl TestPersistentEnv {
         fn set() -> Self {
+            let unset = Self::unset();
             std::env::set_var("NFS_KLLDAP_TEST_PERSISTENT", "1");
-            Self
+            unset
+        }
+
+        /// Keeps the variable away for as long as this lives.
+        fn unset() -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            std::env::remove_var("NFS_KLLDAP_TEST_PERSISTENT");
+            Self { _lock: lock }
         }
     }
 
@@ -957,6 +1033,48 @@ ldap_default_authtok = "sekret"
     }
 
     #[test]
+    fn an_uploaded_keytab_is_linked_but_never_replaces_a_mounted_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("nfs-klldap.conf");
+        let system = tmp.path().join("system.keytab");
+        assert!(!use_uploaded_keytab(&config, &system).unwrap());
+        assert!(!system.exists());
+
+        fs::write(uploaded_keytab_path(&config), "uploaded").unwrap();
+        assert!(use_uploaded_keytab(&config, &system).unwrap());
+        assert!(use_uploaded_keytab(&config, &system).unwrap(), "a second start is fine");
+        assert_eq!(fs::read_to_string(&system).unwrap(), "uploaded");
+
+        fs::remove_file(&system).unwrap();
+        fs::write(&system, "mounted").unwrap();
+        assert!(!use_uploaded_keytab(&config, &system).unwrap());
+        assert_eq!(fs::read_to_string(&system).unwrap(), "mounted");
+    }
+
+    #[test]
+    fn setup_is_finished_needs_no_keytab_no_marker_and_no_live_directory() {
+        let _parallel = crate::ENV_TEST_LOCK.lock().unwrap();
+        let _persist = TestPersistentEnv::set();
+        let _env = TestCoreEnvClean::set();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nfs-klldap.conf");
+        let finished = |toml: &str| {
+            fs::write(&path, toml).unwrap();
+            setup_is_finished(&path)
+        };
+        assert!(finished(complete_preconf_toml()));
+        assert!(finished("standalone = true\n"));
+        assert!(!finished(""), "an untouched file is not a finished setup");
+        assert!(!finished("ldap_uri = \"ldaps://x.test:6360\"\n"), "the account is missing");
+        assert!(!finished("standalone = false\n"));
+        let mistake = format!("{}\n[[shares]]\nname = \"a\"\nsecurity = \"krb5x\"\n", complete_preconf_toml());
+        assert!(finished(&mistake), "a mistake in a share is not a first run");
+        assert!(finished("this is not toml"), "neither is a file that can't be read");
+        fs::remove_file(&path).unwrap();
+        assert!(!setup_is_finished(&path));
+    }
+
+    #[test]
     fn is_preconfigured_false_without_keytab() {
         let _persist = TestPersistentEnv::set();
         let tmp = tempfile::tempdir().unwrap();
@@ -1015,10 +1133,9 @@ ldap_default_authtok = "sekret"
             },
             ..Default::default()
         };
-        let log = format_bind_probe(&cfg, Err("BIND FAILED: test".into()));
-        assert!(log.contains("********"));
+        let log = format_bind_probe(&cfg, Err("no".into()));
+        assert!(log.contains("uid=admin,dc=test"));
         assert!(!log.contains("sekret"));
-        assert!(log.contains("SSSD"));
     }
 
     #[test]
@@ -1043,5 +1160,14 @@ ldap_default_authtok = "sekret"
             attempt_realm_from_config(&path).as_deref(),
             Some("MYREALM.EXAMPLE")
         );
+    }
+
+    #[test]
+    fn ldap_uri_port_honors_scheme_defaults_and_ipv6() {
+        assert_eq!(ldap_uri_port("ldap://dir.test"), 389);
+        assert_eq!(ldap_uri_port("ldaps://dir.test"), 636);
+        assert_eq!(ldap_uri_port("ldaps://dir.test:6360"), 6360);
+        assert_eq!(ldap_uri_port("ldap://[::1]"), 389);
+        assert_eq!(ldap_uri_port("ldaps://[::1]:6360"), 6360);
     }
 }

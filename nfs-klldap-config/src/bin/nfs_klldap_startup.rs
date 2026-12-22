@@ -99,7 +99,7 @@ Usage:
   nfs-klldap-startup check           One-shot diagnostics and exit
   nfs-klldap-startup wait-ready      Poll until setup steps pass (no UI)
 
-First-run setup is handled by the WebUI wizard at https:// <host>:9630/setup.
+First-run setup happens in the WebUI. The container log prints the link to open.
 ",
         env!("NFS_KLLDAP_BUILD_VERSION")
     );

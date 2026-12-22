@@ -1,0 +1,149 @@
+{# A share made from a KLLDAP group. No form element and no field names: this sits inside the shares form. #}
+<div id="group-share" data-nosave style="margin-top:8px">
+  <button type="button" id="gs-open" class="add-share">+ Share for a group</button>
+  <div id="gs-box" hidden style="margin-top:10px;max-width:520px">
+    <label>Group
+      <input type="text" id="gs-group" autocomplete="off" placeholder="Search KLLDAP groups">
+      <div class="suggestions" id="gs-suggestions"></div>
+    </label>
+    <div id="gs-host-row" hidden>
+      <label><span id="gs-host-question"></span>
+        <input type="text" id="gs-host" autocomplete="off">
+      </label>
+      <span class="muted" id="gs-guess" hidden>Filled in from this system. Check it before you continue.</span>
+    </div>
+    <p class="muted" id="gs-line"></p>
+    <button type="button" id="gs-create" class="btn btn-primary" disabled>Create share</button>
+  </div>
+  <p id="gs-done" role="status" hidden><span id="gs-done-text"></span> <a id="gs-done-link" href="/">Open its permissions</a></p>
+</div>
+<script>
+(() => {
+  const el = id => document.getElementById(id);
+  const group = el('gs-group'), host = el('gs-host'), line = el('gs-line');
+  const createBtn = el('gs-create'), suggestions = el('gs-suggestions');
+  let asked = 0, searched = 0, timer = null, hostTimer = null, checked = null;
+
+  // The page is loaded again after a creation, so that the list holds the new share.
+  try {
+    const made = JSON.parse(sessionStorage.getItem('group-share-made') || 'null');
+    sessionStorage.removeItem('group-share-made');
+    if (made) {
+      el('gs-done-text').textContent = made.message;
+      el('gs-done-link').href = '/?share=' + encodeURIComponent(made.name);
+      el('gs-done').hidden = false;
+    }
+  } catch (e) {}
+
+  function typed() {
+    return new URLSearchParams({ group: group.value.trim(), host_folder: host.value.trim() }).toString();
+  }
+
+  // A click on the button takes the focus from a field. Checking the same text
+  // again would switch the button off under the mouse, and the click is lost.
+  function previewIfChanged() {
+    if (typed() !== checked) preview();
+  }
+
+  function preview() {
+    const mine = ++asked;
+    clearTimeout(hostTimer);
+    createBtn.disabled = true;
+    checked = typed();
+    fetch('/settings/group-share?' + checked, { credentials: 'include' })
+      .then(r => r.json())
+      .then(d => {
+        if (mine !== asked) return;
+        if (d.message) { line.textContent = d.message; return; }
+        el('gs-host-row').hidden = !d.ask;
+        el('gs-host-question').textContent = 'Which folder on the host is mounted at ' + d.container_root + '?';
+        if (d.ask && d.guess && !host.value) { host.value = d.guess; el('gs-guess').hidden = false; checked = typed(); }
+        line.textContent = d.line;
+        createBtn.disabled = !d.ok;
+      })
+      .catch(() => { if (mine === asked) { checked = null; line.textContent = 'The server did not answer.'; } });
+  }
+
+  function search() {
+    const mine = ++searched;
+    fetch('/groups/search?owner_group=' + encodeURIComponent(group.value.trim()), { credentials: 'include' })
+      .then(r => r.text())
+      .then(html => {
+        if (mine !== searched) return;
+        suggestions.innerHTML = html;
+        suggestions.querySelectorAll('.suggestion').forEach(s => {
+          if (s.dataset.gid === '0') { s.remove(); return; }
+          if (!s.dataset.groupId) return;
+          s.addEventListener('mousedown', ev => {
+            ev.preventDefault();
+            searched++;
+            group.value = s.dataset.groupId;
+            suggestions.innerHTML = '';
+            preview();
+          });
+        });
+      })
+      .catch(() => {});
+  }
+
+  el('gs-open').addEventListener('click', () => {
+    const box = el('gs-box');
+    if (!box.hidden) { box.hidden = true; return; }
+    // Creating loads the page again, which would drop edits that are not saved.
+    if (document.querySelector('.rail-item[data-pane="shares"].dirty')) {
+      el('gs-done-text').textContent = 'Save your share changes first, or reload the page to drop them.';
+      el('gs-done-link').hidden = true;
+      el('gs-done').hidden = false;
+      return;
+    }
+    el('gs-done').hidden = true;
+    box.hidden = false;
+    group.focus();
+    preview();
+  });
+
+  group.addEventListener('input', () => {
+    asked++;
+    checked = null;
+    createBtn.disabled = true;
+    line.textContent = '';
+    clearTimeout(timer);
+    timer = setTimeout(search, 200);
+  });
+  group.addEventListener('focus', search);
+  group.addEventListener('blur', () => setTimeout(() => { searched++; suggestions.innerHTML = ''; }, 150));
+  group.addEventListener('change', previewIfChanged);
+  host.addEventListener('input', () => {
+    asked++;
+    checked = null;
+    el('gs-guess').hidden = true;
+    createBtn.disabled = true;
+    clearTimeout(hostTimer);
+    hostTimer = setTimeout(preview, 400);
+  });
+  host.addEventListener('change', previewIfChanged);
+  // Enter here must not save the shares form around this.
+  [group, host].forEach(f => f.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') { ev.preventDefault(); suggestions.innerHTML = ''; preview(); }
+  }));
+
+  createBtn.addEventListener('click', () => {
+    if (document.querySelector('.rail-item[data-pane="shares"].dirty')) {
+      line.textContent = 'Save your share changes first, or reload the page to drop them.';
+      return;
+    }
+    createBtn.disabled = true;
+    line.textContent = 'Creating...';
+    const body = new URLSearchParams({ group: group.value.trim(), host_folder: host.value.trim() });
+    fetch('/settings/group-share', { method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body })
+      .then(r => r.json())
+      .then(d => {
+        if (!d.ok) { line.textContent = d.message; createBtn.disabled = false; return; }
+        sessionStorage.setItem('group-share-made', JSON.stringify(d));
+        location.reload();
+      })
+      .catch(() => { line.textContent = 'The server did not answer. Reload the page to see whether the share was made.'; });
+  });
+})();
+</script>

@@ -58,7 +58,14 @@ pub(crate) struct ShareTemplateRow {
     /// never hidden) with its explainer.
     pub navahi_global: bool,
     pub warning: Option<String>,
+    /// Set when clients cannot use the share because of its disk.
+    pub disk_warning: Option<String>,
     pub fs_warning: Option<String>,
+    /// Set when the share is served without Kerberos.
+    pub sys_warning: Option<&'static str>,
+    /// Set when the serve folder does not exist / cannot be read yet: the save
+    /// succeeds but the export will not mount until the folder is created.
+    pub path_missing: Option<String>,
 }
 
 impl ShareTemplateRow {
@@ -88,7 +95,10 @@ impl ShareTemplateRow {
             navahi_insecure: false,
             navahi_global: false,
             warning: None,
+            disk_warning: None,
             fs_warning: None,
+            sys_warning: None,
+            path_missing: None,
         }
     }
 }
@@ -161,10 +171,20 @@ fn share_field_nonblank(
         .filter(|s| !s.trim().is_empty())
 }
 
-pub(crate) fn collect_shares_from_structured_form(
+pub(crate) struct SubmittedShare {
+    /// Original name rendered on the card (from `share_orig_name_<idx>`).
+    /// `Some("")` means a newly added card; `None` means the field was omitted.
+    pub(crate) orig_name: Option<String>,
+    /// True when the `share_pseudo_<idx>` input was submitted (editable on the
+    /// form); false when disabled/omitted so raw-TOML pseudo_path is preserved.
+    pub(crate) pseudo_submitted: bool,
+    pub(crate) share: nfs_klldap_config::Share,
+}
+
+pub(crate) fn collect_submitted_shares_from_structured_form(
     extra: &std::collections::HashMap<String, String>,
-) -> Vec<nfs_klldap_config::Share> {
-    let mut rows: Vec<ShareFormRow> = vec![];
+) -> Vec<SubmittedShare> {
+    let mut rows: Vec<(Option<String>, bool, ShareFormRow)> = vec![];
     for (k, v) in extra {
         if let Some(suf) = k.strip_prefix("share_name_") {
             if let Ok(idx) = suf.parse::<usize>() {
@@ -180,7 +200,9 @@ pub(crate) fn collect_shares_from_structured_form(
                     .trim()
                     .to_string();
                 if nm.is_empty() || ht.is_empty() || cp.is_empty() { continue; }
-                rows.push(ShareFormRow {
+                let orig_name = share_field(extra, "orig_name", idx).map(|s| s.trim().to_string());
+                let pseudo_submitted = share_field(extra, "pseudo", idx).is_some();
+                rows.push((orig_name, pseudo_submitted, ShareFormRow {
                     idx,
                     name: nm,
                     host: ht,
@@ -198,38 +220,45 @@ pub(crate) fn collect_shares_from_structured_form(
                     container_path: cp,
                     source_path: share_field_nonblank(extra, "source_path", idx),
                     navahi_insecure: share_field(extra, "navahi_insecure", idx).is_some().then_some(true),
-                });
+                }));
             }
         }
     }
-    rows.sort_by_key(|r| r.idx);
-    rows.into_iter().map(|r| nfs_klldap_config::Share {
-        name: r.name,
-        host_path: std::path::PathBuf::from(r.host),
-        pseudo_path: r.pseudo_path,
-        // Blank select = "default from [ganesha]": stay None so no security key is
-        // written and the share keeps following default_security wherever it moves.
-        security: r.security,
-        rw: Some(r.rw),
-        cache_profile: Some(r.cache_profile.unwrap_or_else(|| "Default".to_string())),
-        pref_read: r.pref_read.and_then(|s| s.parse().ok()),
-        pref_write: r.pref_write.and_then(|s| s.parse().ok()),
-        enable_acl: r.enable_acl,
-        manage_gids: r.manage_gids,
-        read_access_policy: r.read_access_policy,
-        manage_gids_expiration: r.manage_gids_expiration,
-        container_path: r.container_path,
-        source_path: r.source_path,
-        // umask is retired (2.4): structured saves drop the key so old configs
-        // migrate on their next save instead of tripping the generate error.
-        umask: None,
-        // No structured control yet; raw-TOML values are preserved by the
-        // same passthrough that guards source_path.
-        attr_expiration_secs: None,
-        navahi_insecure: r.navahi_insecure,
-        // Explicit both ways: the default is root_squash, so an unchecked box
-        // must emit no_root_squash to actually turn squashing off (None would
-        // fall through to the safe default and the checkbox would be inert).
-        squash: if r.root_squash { Some("root_squash".to_string()) } else { Some("no_root_squash".to_string()) },
+    rows.sort_by_key(|(_, _, r)| r.idx);
+    rows.into_iter().map(|(orig_name, pseudo_submitted, r)| SubmittedShare {
+        orig_name,
+        pseudo_submitted,
+        share: nfs_klldap_config::Share {
+            name: r.name,
+            host_path: std::path::PathBuf::from(r.host),
+            pseudo_path: r.pseudo_path,
+            // Blank select = "default from [ganesha]": stay None so no security key is
+            // written and the share keeps following default_security wherever it moves.
+            security: r.security,
+            rw: Some(r.rw),
+            cache_profile: Some(r.cache_profile.unwrap_or_else(|| "Default".to_string())),
+            pref_read: r.pref_read.and_then(|s| s.parse().ok()),
+            pref_write: r.pref_write.and_then(|s| s.parse().ok()),
+            enable_acl: r.enable_acl,
+            manage_gids: r.manage_gids,
+            read_access_policy: r.read_access_policy,
+            manage_gids_expiration: r.manage_gids_expiration,
+            container_path: r.container_path,
+            source_path: r.source_path,
+            // umask is retired (2.4): structured saves drop the key so old configs
+            // migrate on their next save instead of tripping the generate error.
+            umask: None,
+            // No structured control yet; raw-TOML values are preserved by the
+            // same passthrough that guards source_path.
+            attr_expiration_secs: None,
+            // Set by the group-share feature; preserved across a structured save by
+            // the same old-share merge that guards source_path.
+            collab_group: None,
+            navahi_insecure: r.navahi_insecure,
+            // Explicit both ways: the default is root_squash, so an unchecked box
+            // must emit no_root_squash to actually turn squashing off (None would
+            // fall through to the safe default and the checkbox would be inert).
+            squash: if r.root_squash { Some("root_squash".to_string()) } else { Some("no_root_squash".to_string()) },
+        },
     }).collect()
 }

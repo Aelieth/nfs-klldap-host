@@ -281,6 +281,31 @@ fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
     entries
 }
 
+/// Unescapes kernel mountinfo octal sequences (`\040` space, `\011` tab,
+/// `\012` newline, `\134` backslash) so mount paths with spaces match.
+fn unescape_mountinfo_field(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &bytes[i + 1..i + 4];
+            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let val = ((oct[0] - b'0') << 6) | ((oct[1] - b'0') << 3) | (oct[2] - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 10 {
@@ -290,9 +315,9 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
     if dash + 3 >= parts.len() {
         return None;
     }
-    let mount_point = parts.get(4)?.to_string();
+    let mount_point = unescape_mountinfo_field(parts.get(4)?);
     let fstype = parts[dash + 1].to_string();
-    let mount_source = parts[dash + 2].to_string();
+    let mount_source = unescape_mountinfo_field(parts[dash + 2]);
     let super_options: Vec<String> = parts[dash + 3..]
         .iter()
         .flat_map(|s| s.split(','))
@@ -393,17 +418,40 @@ pub fn serve_path_posix_acl_write_probe(dir: &Path) -> Option<bool> {
     let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let probe = dir.join(format!(".nfs-klldap-aclprobe-{}-{}", std::process::id(), seq));
     reap_stale_probe_files(dir);
-    if std::fs::File::create(&probe).is_err() {
+    // Always a new file: a name that is already taken, by a link or anything
+    // else, makes the probe inconclusive.
+    let Ok(file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) else {
         return None;
-    }
-    let verdict = write_probe_round_trip(&probe);
+    };
+    // The tools get the open file, not its name, so they reach this one only.
+    let handle = format!("/proc/{}/fd/{}", std::process::id(), std::os::fd::AsRawFd::as_raw_fd(&file));
+    let verdict = write_probe_round_trip(Path::new(&handle));
+    drop(file);
     let _ = std::fs::remove_file(&probe);
     verdict
 }
 
 /// Best-effort cleanup of probe files a crashed/killed process left behind
-/// (>1h old). Probes are verdict-cached (TTL 300s), so this readdir is rare.
+/// (>1h old). Rate-limited in-memory per process (once per 10 minutes per
+/// directory) so long-lived callers like the WebUI do not rescan huge share
+/// roots on repeated probes.
 fn reap_stale_probe_files(dir: &Path) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static LAST_REAP: OnceLock<Mutex<HashMap<std::path::PathBuf, Instant>>> = OnceLock::new();
+    let map = LAST_REAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    {
+        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .get(dir)
+            .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(600))
+        {
+            return;
+        }
+        guard.insert(dir.to_path_buf(), now);
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -524,6 +572,13 @@ mod tests {
     }
 
     #[test]
+    fn write_probe_leaves_nothing_behind() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _ = serve_path_posix_acl_write_probe(tmp.path());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn write_probe_missing_dir_is_inconclusive() {
         let verdict =
             serve_path_posix_acl_write_probe(Path::new("/nonexistent-nfs-klldap-probe-dir"));
@@ -580,6 +635,14 @@ mod tests {
         assert_eq!(caps.fstype, "btrfs");
         assert!(!caps.acl_capable);
         assert!(caps.mount_options.iter().any(|o| o == "noacl"));
+    }
+
+    #[test]
+    fn mountinfo_unescapes_octal_spaces_in_mount_point() {
+        let fixture = "41 36 0:64 / /export/my\\040media rw,relatime - vfat /dev/sdf1 rw\n";
+        let caps = probe_from_mountinfo(fixture, Path::new("/export/my media/sub"));
+        assert_eq!(caps.fstype, "vfat");
+        assert!(!caps.acl_capable);
     }
 
     #[test]
@@ -821,5 +884,23 @@ mod tests {
         assert!(eff.enable_acl);
         assert!(eff.manage_gids);
         assert!(!eff.auto_applied);
+    }
+
+    #[test]
+    fn the_write_probe_never_follows_a_link_that_is_already_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "mine").unwrap();
+        let share = tmp.path().join("share");
+        std::fs::create_dir(&share).unwrap();
+        // More names than all tests in this process can use up.
+        let taken = 2000;
+        for seq in 0..taken {
+            let name = format!(".nfs-klldap-aclprobe-{}-{seq}", std::process::id());
+            std::os::unix::fs::symlink(&victim, share.join(name)).unwrap();
+        }
+        assert_eq!(serve_path_posix_acl_write_probe(&share), None);
+        assert_eq!(std::fs::read_dir(&share).unwrap().count(), taken, "no link was removed");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine");
     }
 }

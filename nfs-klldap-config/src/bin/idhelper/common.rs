@@ -37,8 +37,17 @@ pub(crate) const NSS_GROUP_PATH: &str = "/var/lib/nfs-klldap/nss_group";
 pub(crate) const EXTRAUSERS_PASSWD: &str = "/var/lib/extrausers/passwd";
 pub(crate) const EXTRAUSERS_GROUP: &str = "/var/lib/extrausers/group";
 
-/// Default LDAP→nss rebulk interval (secs). Override NFS_KLLDAP_IDHELPER_REBULK_INTERVAL_SECS (0=off).
+/// Default LDAP→nss rebulk interval (secs) for a server without directoryRevision.
+/// Override NFS_KLLDAP_IDHELPER_REBULK_INTERVAL_SECS (0=off, the revision poll too).
 pub(crate) const DEFAULT_REBULK_INTERVAL_SECS: u64 = 180;
+
+/// How often directoryRevision is read (secs): one small search on the open
+/// connection.
+pub(crate) const REVISION_POLL_SECS: u64 = 30;
+
+/// Reload this often (secs) even when the revision stands still, because an
+/// edit made directly in KLLDAP's database does not move it.
+pub(crate) const REVISION_SAFETY_RELOAD_SECS: u64 = 900;
 
 /// Debug logging enabled via KLLDAP_IDHELPER_DEBUG=true (or 1/yes/on).
 static DEBUG_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -225,12 +234,28 @@ impl IdCache {
     }
 
     pub(crate) fn write_to_file(&self, path: &Path) -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension("tmp");
-        {
-            let f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+        let (f, tmp) = {
+            let mut attempts = 0u32;
+            loop {
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+                tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+                let candidate = path.with_file_name(tmp_name);
+                match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                    Ok(file) => break (file, candidate),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
+                        attempts += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let write_res: io::Result<()> = (|| {
             let mut w = BufWriter::new(f);
             writeln!(w, "# nfs-klldap-idhelper cache v{}", CACHE_VERSION)?;
             writeln!(w, "# principal|uid|gid|kind|source|supplemental (comma sep, may be empty)")?;
@@ -245,8 +270,19 @@ impl IdCache {
                     e.principal, e.uid, e.gid, e.kind.as_str(), e.source, supps
                 )?;
             }
+            w.flush()?;
+            let f = w.into_inner().map_err(io::Error::from)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        fs::rename(tmp, path)?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(())
     }
 }

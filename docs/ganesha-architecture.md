@@ -2,7 +2,7 @@
 
 **Purpose:** serve-path contract, ACL vs NOACL generation, identity/runtime hardening.
 
-Ganesha **9.13-1+klldap3** — one ACL-capable binary; NOACL per-export via `Disable_ACL`. klldap2 fixes nsswitch `getgrouplist` return; klldap3 single-flights uid2grp cache-miss fetches. Packaging: [container/ganesha/README.md](../container/ganesha/README.md).
+Ganesha **9.13-1+klldap4** — one ACL-capable binary; NOACL per-export via `Disable_ACL`. klldap2 fixes nsswitch `getgrouplist` return; klldap3 single-flights uid2grp cache-miss fetches; klldap4 adds upstream backports and leaves out the unused NFSv3 ACL side protocol. Packaging: [container/ganesha/README.md](../container/ganesha/README.md).
 
 Single TOML (`nfs-klldap.conf`) is source of truth. `nfs-klldap-config` validates and generates sssd/krb5/idmapd/nfs/ganesha. `nfs-klldap-startup supervise` is pid 1 (SIGHUP graceful apply, SIGUSR1 full recycle). WebUI HTTPS :9630 edits TOML and chowns/chmods allowed `host_path` trees.
 
@@ -12,14 +12,14 @@ Single TOML (`nfs-klldap.conf`) is source of truth. `nfs-klldap-config` validate
 |----------|------|
 | Serve path | `host_path` = host absolute (UI allow-list + ownership). **`container_path` required** = in-container serve dir (Ganesha `Path=`, probes, permission tree). `pseudo_path` (default `/<name>`) = client Pseudo only. Example: bind `/var/data:/export`, `host_path=/var/data/users` → `container_path=/export/users`. |
 | Hostname | `hostname(1)` == `/proc/sys/kernel/hostname`. Prefer `--uts=host`. |
-| Realm / ldap_uri | Realm required (from `ldap_uri` host or env). DNS hostname only (no raw IP). Keytab: `nfs/<short>@REALM` and `nfs/<fqdn>@REALM` when they differ. |
+| Realm / ldap_uri | Realm comes from the setting, else the keytab, else the `ldap_uri` host; spelled as in the keytab. DNS hostname only (no raw IP). Keytab: `nfs/<short>@REALM` and `nfs/<fqdn>@REALM` when they differ. Not used with `standalone = true`. |
 | Reload | **SIGHUP** → generate + `plan_from_changes`: Ganesha export reread, WebUI in-process reload, identity **staged**. **SIGUSR1** → `plan_full_recycle`: restart SSSD/idhelper/WebUI + Ganesha stop/start; only path that applies staged identity and main-conf/nfs.conf/WebUI settings. |
 
 ## Volumes (typical)
 
 ```yaml
 volumes:
-  - /media/:/export:rw
+  - /srv/nfs:/export:rw
   - ./config:/config:rw
   - ./secrets/krb5.keytab:/etc/krb5.keytab:ro
   - ./ganesha-recovery:/var/lib/nfs/ganesha:rw  # NFSv4 recovery across recreate
@@ -59,7 +59,8 @@ Generated `ganesha.conf` sets load-bearing parameters (override under `[ganesha]
 
 Three caches: SSSD `entry_cache_timeout`, idhelper materialization, Ganesha uid2grp. Flushing only `sss_cache -E` is insufficient.
 
-- **Natural:** defaults 180s each layer → ~3 min typical.
+- **KLLDAP 0.8.6 or later:** `directoryRevision` is read every 30s; a change reloads users and groups and flushes the SSSD and Ganesha group caches.
+- **Older:** reload every 180s, about 3 min.
 - **Instant:** `ganesha-ctl refresh-identity [user]` — sss_cache + idhelper REBULK + DBus `purge_gids`. Nonzero exit = a layer did not confirm.
 
 UI chown/chmod/ACL visible within server `Attr_Expiration_Time` + client attr cache. Live export gate: `scripts/ganesha-export-reload-smoke.sh`.
@@ -79,11 +80,11 @@ UI chown/chmod/ACL visible within server `Attr_Expiration_Time` + client attr ca
 - Class is per **share**; clients use `GET /client-manifest.json` (no session). Wire ACLs use numeric owners (`Only_Numeric_Owners`).
 - Backups: preserve **numeric** ownership (`rsync -aAX --numeric-ids`, `tar --acls --numeric-owner`).
 
-## NFS create inheritance
+## NFS create inheritance, umask and ACL default entries
 
 New files/dirs: `(mode & ~umask)` + parent default ACLs. **No per-export FSAL Umask** on 9.13.
 
-- `[[shares]] umask` is **retired** (hard generate error). Use share group + setgid + Inherit-tab default ACLs.
+- `[[shares]] umask` is not accepted (generate error). Use share group + setgid + Inherit-tab default ACLs.
 - Named access ACLs do not inherit without default entries (Inherit tab → `setfacl -d`).
 
 See [nfs-klldap-ui/docs/ui-design.md](../nfs-klldap-ui/docs/ui-design.md).

@@ -21,13 +21,20 @@ fn test_acl_alert() -> Arc<StdMutex<Option<String>>> {
     Arc::new(StdMutex::new(None))
 }
 
-/// The one AppState literal for router tests: scenario config path, setup
-/// marker, and mountinfo fixture vary; every other field is fixed.
-fn test_app_state(
-    cp: &std::path::Path,
-    setup_marker: PathBuf,
-    mountinfo: Option<PathBuf>,
-) -> AppState {
+/// Setup counts as finished only on a kept folder, which a temp folder is not
+/// on every machine. The variable is the same for all tests and never unset.
+fn setup_state(cp: &std::path::Path) -> Arc<setup::SetupState> {
+    static KEPT_FOLDER: std::sync::Once = std::sync::Once::new();
+    KEPT_FOLDER.call_once(|| std::env::set_var("NFS_KLLDAP_TEST_PERSISTENT", "1"));
+    let mut state = setup::SetupState::new(cp);
+    // Never the keytab of the machine that runs the tests.
+    state.keytab_path = cp.with_file_name("system.keytab");
+    Arc::new(state)
+}
+
+/// The one AppState literal for router tests: scenario config path and
+/// mountinfo fixture vary; every other field is fixed.
+fn test_app_state(cp: &std::path::Path, mountinfo: Option<PathBuf>) -> AppState {
     let cfg_val = nfs_klldap_config::NfsKlldapConfig::load(cp).expect("load test config");
     let cfg = Arc::new(RwLock::new(cfg_val.clone()));
     let fs = Arc::new(RwLock::new(FsManager::new(cfg_val)));
@@ -42,23 +49,21 @@ fn test_app_state(
         keytab_alert: Arc::new(StdMutex::new(None)),
         apply_progress: Arc::new(Mutex::new(None)),
         restart_requested: Arc::new(Mutex::new(None)),
+        restart_generation: Arc::default(),
         direct_tls: true,
         webui_bind: "0.0.0.0:9630".into(),
         webui_ip: Some(std::net::IpAddr::from([192, 0, 2, 7])),
-        setup_marker_override: Some(setup_marker),
-        setup_test: Arc::new(StdMutex::new(setup::SetupTestState::default())),
+        setup: setup_state(cp),
+        setup_access: Arc::new(crate::setup_access::SetupAccess::new(cp, true).0),
+        tries: Arc::new(crate::throttle::Throttle::default()),
         host_nfs_mode: false,
         fs_probe_mountinfo_path: mountinfo,
         acl_caps: test_acl_caps(),
         acl_alert: test_acl_alert(),
+        webui_cert_alert: Arc::new(StdMutex::new(None)),
+        config_write_lock: Arc::new(Mutex::new(())),
+        check_in: Default::default(),
     }
-}
-
-/// Writes the standard "ok" setup marker and returns its path.
-fn write_setup_marker(tmp: &tempfile::TempDir, name: &str) -> PathBuf {
-    let sm = tmp.path().join(name);
-    std::fs::write(&sm, "ok\n").ok();
-    sm
 }
 
 // The claim is the authoritative apply-concurrency gate: check-and-set in ONE
@@ -74,8 +79,7 @@ async fn apply_slot_claim_is_atomic_and_reclaimable_after_finish() {
         "ldap_uri = \"ldaps://klldap.test:6360\"\n[storage]\ncontainer_root = \"/tmp\"\n[sssd]\nldap_default_bind_dn = \"uid=admin\"\nldap_default_authtok = \"s\"\n",
     )
     .unwrap();
-    let sm = write_setup_marker(&tmp, ".s");
-    let st = test_app_state(&cp, sm, None);
+    let st = test_app_state(&cp, None);
     let p1 = Arc::new(crate::fs::ApplyProgress::default());
     let p2 = Arc::new(crate::fs::ApplyProgress::default());
     assert!(
@@ -113,12 +117,18 @@ fn write_capable_mountinfo(
     mi
 }
 
+/// Puts the untouched setup file of a new host in place.
+fn reopen_setup(state: &mut AppState) {
+    let template = nfs_klldap_config::generate_default_template();
+    std::fs::write(&state.config_path, template).unwrap();
+    state.setup = setup_state(&state.config_path);
+}
+
 fn make_test_state_with_limited_fs_mountinfo() -> (AppState, tempfile::TempDir) {
     let tmp = tempfile::TempDir::new().unwrap();
     let mp = tmp.path().join("m");
     std::fs::write(&mp, "24 1 8:1 / /data rw - ext4 /dev/sda1 rw,noacl\n").ok();
     let cp = tmp.path().join("c");
-    let sm = write_setup_marker(&tmp, ".s");
     let min = r#"ldap_uri = "ldaps://klldap.test:6360"
 [storage]
 container_root = "/"
@@ -131,7 +141,7 @@ host_path = "/foo/data"
 container_path = "/data"
 "#;
     std::fs::write(&cp, min).ok();
-    let st = test_app_state(&cp, sm, Some(mp));
+    let st = test_app_state(&cp, Some(mp));
     (st, tmp)
 }
 
@@ -153,7 +163,7 @@ async fn settings_ganesha_roundtrip_cases() {
         let wmsg =
             nfs_klldap_config::share_fs_warning_message_with_mountinfo(&cfg, s0, Some(&mp_path));
         assert!(
-            wmsg.is_some() && wmsg.unwrap().contains("limited"),
+            wmsg.is_some_and(|w| w.contains("not be able to open this share")),
             "limited mountinfo must yield fs warning via shipped func"
         );
     }
@@ -168,7 +178,10 @@ async fn settings_ganesha_roundtrip_cases() {
     let grs = app.clone().oneshot(gr).await.unwrap();
     let gbody = axum::body::to_bytes(grs.into_body(), 1024*1024).await.unwrap();
     let ghtml = String::from_utf8_lossy(&gbody);
-    assert!(ghtml.contains("alert alert-warning") && (ghtml.contains("limited") || ghtml.contains("fs_warning") || ghtml.contains("NOACL")), "settings render must include limited fs warning badge via shipped template + mountinfo probe");
+    // The card is closed at first (its body is hidden), so the warning stands above the body.
+    let card = &ghtml[ghtml.find(r#"<div class="share-card-ed""#).expect("a share card")..];
+    let warning = card.find("not be able to open this share").expect("the disk warning is on the page");
+    assert!(warning < card.find(r#"<div class="sc-body">"#).unwrap(), "the disk warning must show on a closed card");
     // enable_acl unset (auto) must show Non-ACL status-dot — same as Share Permissions / Disable_ACL export.
     // (Legend also has bare share-dot.acl / .noacl keys; assert titled card dots only.)
     assert!(
@@ -373,6 +386,32 @@ async fn recycle_latch_releases_after_marker_and_reschedules() {
     std::env::remove_var("NFS_KLLDAP_RECYCLE_MARKER");
 }
 
+// The signature tells the file watcher that the WebUI reloads by itself. When
+// that reload is refused, the watcher must still send its own.
+#[tokio::test]
+async fn a_save_whose_reload_was_refused_leaves_no_signature() {
+    use std::os::unix::fs::MetadataExt;
+    std::env::set_var("NFS_KLLDAP_SUPERVISOR_PID", "0");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (state, _mi) = acl_watch_state(&tmp, "", true);
+    let run = tempfile::tempdir().unwrap();
+    let signature = run.path().join("sig");
+    std::env::set_var("NFS_KLLDAP_WEBUI_SIGHUP_SIG", &signature);
+    *state.restart_requested.lock().await = Some(super::RecycleKind::FullRestart);
+    let conf = state.config_path.clone();
+    let token = state.auth.create_privileged_session("webadmin");
+    let form = format!(
+        "share_orig_name_0=s1&share_name_0=s1&share_host_0=%2Fs1&share_container_path_0={}&share_rw_0=true",
+        urlencoding::encode(&tmp.path().join("serve").display().to_string())
+    );
+    let (_, page) = post_settings_form(&router(state), "/settings/save-shares", &token, form).await;
+    std::env::remove_var("NFS_KLLDAP_WEBUI_SIGHUP_SIG");
+    assert!(page.contains("Shares saved"), "{page}");
+    let ino = std::fs::metadata(&conf).unwrap().ino();
+    let text = std::fs::read_to_string(&signature).unwrap_or_default();
+    assert!(!text.starts_with(&format!("{ino}:")), "{text}");
+}
+
 // A "Restart and apply" arriving while a graceful shares apply is in flight
 // must never be silently dropped: the latch upgrades to FullRestart and the
 // call reports success; anything else arriving while latched is deduped.
@@ -452,6 +491,226 @@ fn reload_config_and_fs_picks_up_share_edits() {
     assert_eq!(cfg.shares[1].name, "s2");
 }
 
+async fn post_settings_form(app: &Router, uri: &str, token: &str, body: String) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap();
+    let req = add_session_cookie(req, token);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+// N6 Tier B: a Settings save of klldap_web_url reaches the in-memory config at
+// once (so the check-in loop and status panel pick it up without a "Restart and
+// apply"), on both the structured form and the raw-TOML paths, while every
+// other setting stays staged. The success message says the web address applied
+// now only when it actually changed. Driven through the real handlers.
+#[tokio::test]
+async fn saving_the_klldap_web_address_hot_applies_only_that_field() {
+    const APPLIED_NOW: &str = "The KLLDAP web address applies now";
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (state, _mi) = acl_watch_state(&tmp, "", true);
+    assert!(
+        state.config.read().unwrap().klldap_web_url.is_none(),
+        "fixture starts with no web address"
+    );
+    let bind_before = state.config.read().unwrap().sssd.ldap_default_bind_dn.clone();
+
+    let cp = state.config_path.clone();
+    let token = state.auth.create_privileged_session("webadmin");
+    let probe = state.clone();
+    let app = router(state);
+
+    // Raw TOML save: changing klldap_web_url while the running account and
+    // ldap_uri match hot-applies klldap_web_url right away.
+    let disk = std::fs::read_to_string(&cp).unwrap();
+    let raw = format!("klldap_web_url = \"https://klldap.raw.example\"\n{disk}");
+    let (st, html) = post_settings_form(
+        &app,
+        "/settings/save-raw",
+        &token,
+        format!("raw_content={}", urlencoding::encode(&raw)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.raw.example"),
+        "raw save with matching account must hot-apply the web address into memory"
+    );
+    assert!(html.contains(APPLIED_NOW), "a changed raw save must say the web address applied now");
+
+    // Raw TOML save that ALSO changes the bind DN must NOT hot-apply a new web
+    // address into the running check-in client (both stay staged until restart).
+    let raw_other_acct = format!(
+        "klldap_web_url = \"https://klldap.staged.example\"\n{}",
+        disk.replace(
+            &format!("ldap_default_bind_dn = \"{bind_before}\""),
+            "ldap_default_bind_dn = \"uid=staged\"",
+        )
+    );
+    let (st, html) = post_settings_form(
+        &app,
+        "/settings/save-raw",
+        &token,
+        format!("raw_content={}", urlencoding::encode(&raw_other_acct)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.raw.example"),
+        "changing the bind DN alongside klldap_web_url must keep both staged"
+    );
+    assert_eq!(
+        probe.config.read().unwrap().sssd.ldap_default_bind_dn,
+        bind_before,
+        "the bind DN changed on disk must stay staged in memory, not hot-applied"
+    );
+    assert!(!html.contains(APPLIED_NOW));
+    // Restore original bind DN on disk for structured-save assertions below.
+    let _ = post_settings_form(
+        &app,
+        "/settings/save-raw",
+        &token,
+        format!("raw_content={}", urlencoding::encode(&raw)),
+    )
+    .await;
+
+    // A rejected save changes nothing: invalid TOML never reaches the config
+    // and preserves the user's draft inside the full settings page.
+    let (st, bad_html) = post_settings_form(
+        &app,
+        "/settings/save-raw",
+        &token,
+        format!("raw_content={}", urlencoding::encode("[unclosed")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(bad_html.contains("alert-danger") && bad_html.contains("[unclosed"));
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.raw.example"),
+        "a rejected save must not touch the in-memory web address"
+    );
+
+    // Structured form save changing klldap_web_url WITHOUT re-entering the bind
+    // password is refused (Decision #2 / #13).
+    let (st, html) = post_settings_form(
+        &app,
+        "/settings/save",
+        &token,
+        "klldap_web_url=https%3A%2F%2Fklldap.one.example".into(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(html.contains("alert-danger") && html.contains("sssd.bind_pw"), "{html}");
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.raw.example"),
+        "refused save must not change the in-memory web address"
+    );
+
+    // Structured form save WITH the bind password sets and hot-applies the
+    // corrected address; a re-save applies again, not just the first one.
+    let pw = probe.config.read().unwrap().sssd.ldap_default_authtok.clone();
+    let (st, html) = post_settings_form(
+        &app,
+        "/settings/save",
+        &token,
+        format!(
+            "klldap_web_url=https%3A%2F%2Fklldap.one.example&sssd_bind_pw={}",
+            urlencoding::encode(&pw)
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.one.example"),
+        "form save with bind password must hot-apply the web address"
+    );
+    assert!(html.contains(APPLIED_NOW), "a changed form save must say the web address applied now");
+    let (st, _) = post_settings_form(
+        &app,
+        "/settings/save",
+        &token,
+        format!(
+            "klldap_web_url=https%3A%2F%2Fklldap.two.example&sssd_bind_pw={}",
+            urlencoding::encode(&pw)
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        probe.config.read().unwrap().klldap_web_url.as_deref(),
+        Some("https://klldap.two.example"),
+        "a corrected address must hot-apply, not just the first save"
+    );
+
+    // Clearing the field back to blank also applies at once without re-entering the password.
+    let (st, _) = post_settings_form(&app, "/settings/save", &token, "klldap_web_url=".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        probe.config.read().unwrap().klldap_web_url.is_none(),
+        "clearing the address must hot-apply None, not keep the old value"
+    );
+
+    // A save that does not change the address (re-save blank) must NOT claim
+    // the web address applied now — it falls back to the staged wording.
+    let (st, html) = post_settings_form(&app, "/settings/save", &token, "klldap_web_url=".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !html.contains(APPLIED_NOW),
+        "an unchanged address must not claim it applied now"
+    );
+    assert!(
+        html.contains("take effect after"),
+        "an unchanged save keeps the staged wording"
+    );
+}
+
+#[tokio::test]
+async fn settings_save_shares_matches_by_name_preserves_all_squash_and_refuses_corrupt_toml() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (state, _mi) = acl_watch_state(&tmp, "", true);
+    let cp = state.config_path.clone();
+    // Seed two shares: first has source_path + collab_group; second has all_squash and no squash default.
+    let base = "ldap_uri = \"ldaps://klldap.test:6360\"\n\
+         [storage]\ncontainer_root = \"/export\"\n\
+         [sssd]\nldap_default_bind_dn = \"uid=admin,ou=people,dc=test\"\nldap_default_authtok = \"sekret\"\n\
+         [[shares]]\nname = \"first\"\nhost_path = \"/srv/first\"\ncontainer_path = \"/export/first\"\nsource_path = \"/export/first-src\"\ncollab_group = \"team1\"\n\
+         [[shares]]\nname = \"second\"\nhost_path = \"/srv/second\"\ncontainer_path = \"/export/second\"\nsquash = \"all_squash\"\n";
+    std::fs::write(&cp, base).unwrap();
+    let token = state.auth.create_privileged_session("localhost");
+    let app = router(state);
+
+    // Delete `first` and keep only `second` at index 0: `second` must NOT inherit
+    // `first`'s source_path/collab_group (#1) and must keep `all_squash` (#3).
+    let form = "share_name_0=second&share_host_0=%2Fsrv%2Fsecond&share_container_path_0=%2Fexport%2Fsecond&share_rw_0=true";
+    let (st, html) = post_settings_form(&app, "/settings/save-shares", &token, form.into()).await;
+    assert_eq!(st, StatusCode::OK, "{html}");
+    let after = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
+    assert_eq!(after.shares.len(), 1);
+    assert_eq!(after.shares[0].name, "second");
+    assert_eq!(after.shares[0].source_path, None, "deleted share's source_path must not leak");
+    assert_eq!(after.shares[0].collab_group, None, "deleted share's collab_group must not leak");
+    assert_eq!(after.shares[0].squash.as_deref(), Some("all_squash"), "all_squash must survive");
+
+    // Corrupt TOML on disk must NEVER be wiped by structured or shares save (#2).
+    let broken = "[unclosed\nldap_uri = \"ldaps://klldap.test:6360\"\n";
+    std::fs::write(&cp, broken).unwrap();
+    let (st, html) = post_settings_form(&app, "/settings/save", &token, "webui_session_timeout_minutes=45".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(html.contains("alert-danger") && html.contains("TOML syntax error"), "{html}");
+    assert_eq!(std::fs::read_to_string(&cp).unwrap(), broken);
+}
+
 fn write_watch_mountinfo(path: &std::path::Path, mount: &std::path::Path, capable: bool) {
     let fstype = if capable { "btrfs" } else { "vfat" };
     std::fs::write(
@@ -491,8 +750,7 @@ container_path = "{serve}"
         acl = enable_acl_line
     );
     std::fs::write(&cp, cfg_txt).unwrap();
-    let sm = write_setup_marker(tmp, ".s");
-    let st = test_app_state(&cp, sm, Some(mi.clone()));
+    let st = test_app_state(&cp, Some(mi.clone()));
     (st, mi)
 }
 
@@ -648,8 +906,7 @@ container_path = "{}"
         real_root.display()
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(&tmp, ".s");
-    let st = test_app_state(&cp, sm, Some(mi));
+    let st = test_app_state(&cp, Some(mi));
     let fs_for_assert = st.fs.clone();
     // Keep handle to progress slot before moving state into router so we can wait on it.
     let progress_slot = st.apply_progress.clone();
@@ -752,8 +1009,7 @@ container_path = "{}"
         share_extra
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(tmp, ".s");
-    let st = test_app_state(&cp, sm, Some(mi));
+    let st = test_app_state(&cp, Some(mi));
     let fs_for_assert = st.fs.clone();
     let progress_slot = st.apply_progress.clone();
     let token = st.auth.create_privileged_session("acltest");
@@ -868,8 +1124,7 @@ container_path = "{}"
         real_root.display()
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(tmp, ".s");
-    let st = test_app_state(&cp, sm, Some(mi));
+    let st = test_app_state(&cp, Some(mi));
     let token = st.auth.create_privileged_session("acltest");
     (token, router(st))
 }
@@ -981,15 +1236,12 @@ async fn client_manifest_acl_share_reports_acl() {
 }
 
 // Pre-setup the manifest must answer JSON (the empty/default share set), not
-// redirect a machine client into the HTML wizard.
+// redirect a machine client to the setup page.
 #[tokio::test]
 async fn client_manifest_bypasses_setup_gate() {
-    let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
-    let marker = state.setup_marker_override.clone();
+    let (mut state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    reopen_setup(&mut state);
     let app = router(state);
-    if let Some(m) = &marker {
-        std::fs::remove_file(m).ok();
-    }
     let req = Request::builder()
         .uri("/client-manifest.json")
         .body(Body::empty())
@@ -998,7 +1250,7 @@ async fn client_manifest_bypasses_setup_gate() {
     assert_eq!(
         resp.status(),
         StatusCode::OK,
-        "machine endpoint must bypass the wizard redirect"
+        "machine endpoint must bypass the setup redirect"
     );
     let ct = resp
         .headers()
@@ -1043,8 +1295,7 @@ navahi_insecure = true
             root = root.display()
         );
         std::fs::write(&cp, cfg).unwrap();
-        let sm = write_setup_marker(&tmp, ".navahimanifest");
-        let state = test_app_state(&cp, sm, None);
+        let state = test_app_state(&cp, None);
         let app = router(state);
         let req = Request::builder()
             .uri("/client-manifest.json")
@@ -1762,9 +2013,8 @@ container_path = "{}"
         real_root.display()
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(&tmp, ".s");
     let mi = write_capable_mountinfo(&tmp, "perms-mountinfo", &real_root);
-    let st = test_app_state(&cp, sm, Some(mi));
+    let st = test_app_state(&cp, Some(mi));
     let progress_slot = st.apply_progress.clone();
     let token = st.auth.create_privileged_session("permtest");
     let app = router(st);
@@ -1816,17 +2066,102 @@ container_path = "{}"
     .await;
     assert!(cmd.contains("chown 0:0"), "typed nobody/root must chown 0:0, got: {cmd}");
 
-    // 3) Untouched owner fields keep the directory's current ownership
-    //    (never a hardcoded default).
-    let md = std::fs::metadata(&real_root).unwrap();
-    let (cur_uid, cur_gid) = (md.uid(), md.gid());
+    // 3) Blank owner/group fields mean "keep" — no chown is run (neither on the
+    //    top folder nor on children during a recursive apply). Partial blank
+    //    changes only the specified field.
+    let _ = std::fs::metadata(&real_root).unwrap().uid();
     let cmd = post_and_get_cmd(format!(
-        "path={p}&owner_user=&owner_group=&mode=0770&owner_user_uid=&owner_group_gid="
+        "path={p}&owner_user=&owner_group=&mode=0770&owner_user_uid=&owner_group_gid=&recursive_scope=all"
     ))
     .await;
     assert!(
-        cmd.contains(&format!("chown {cur_uid}:{cur_gid}")),
-        "blank owner fields must keep current {cur_uid}:{cur_gid}, got: {cmd}"
+        !cmd.contains("chown"),
+        "blank owner+group must omit chown so child ownership stays untouched, got: {cmd}"
+    );
+    let cmd_user_only = post_and_get_cmd(format!(
+        "path={p}&owner_user=nobody&owner_group=&mode=0770&owner_user_uid=&owner_group_gid="
+    ))
+    .await;
+    assert!(
+        cmd_user_only.contains("chown 0: "),
+        "blank group with explicit owner must only chown owner, got: {cmd_user_only}"
+    );
+
+    // Malformed mode must be rejected without running apply.
+    let bad_req = add_session_cookie(
+        Request::builder()
+            .method("POST")
+            .uri("/apply")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "path={p}&owner_user=&owner_group=&mode=notoctal&owner_user_uid=&owner_group_gid="
+            )))
+            .unwrap(),
+        &token,
+    );
+    let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+    let bad_body = String::from_utf8_lossy(
+        &axum::body::to_bytes(bad_resp.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .into_owned();
+    assert!(bad_body.contains("Invalid permission mode"), "{bad_body}");
+
+    // 3b) Real-page round-trip (#9): GET /dir-perms pre-fills owner/group and
+    //     hidden uid/gid, plus owner_*_changed="0". Submitting the rendered
+    //     panel values with only mode changed and recursive_scope=all must NOT
+    //     run chown; flipping owner_user_changed=1 DOES run chown even for the
+    //     same owner.
+    let dp_req = add_session_cookie(
+        Request::builder()
+            .method("GET")
+            .uri(format!("/dir-perms?path={p}"))
+            .body(Body::empty())
+            .unwrap(),
+        &token,
+    );
+    let dp_resp = app.clone().oneshot(dp_req).await.unwrap();
+    assert_eq!(dp_resp.status(), StatusCode::OK);
+    let dp_html = String::from_utf8_lossy(
+        &axum::body::to_bytes(dp_resp.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .into_owned();
+    let extract_input_val = |name: &str| -> String {
+        let pat = format!(r#"name="{name}""#);
+        let (_, tail) = dp_html
+            .split_once(&pat)
+            .unwrap_or_else(|| panic!("missing {pat} in /dir-perms HTML"));
+        let (_, val_tail) = tail
+            .split_once(r#"value=""#)
+            .unwrap_or_else(|| panic!("missing value= for {name}"));
+        val_tail.split('"').next().unwrap_or_default().to_string()
+    };
+    let rendered_uid = extract_input_val("owner_user_uid");
+    let rendered_gid = extract_input_val("owner_group_gid");
+    let rendered_user = extract_input_val("owner_user");
+    let rendered_group = extract_input_val("owner_group");
+    assert_eq!(extract_input_val("owner_user_changed"), "0");
+    assert_eq!(extract_input_val("owner_group_changed"), "0");
+    assert!(!rendered_uid.is_empty() && !rendered_gid.is_empty());
+
+    let cmd_untouched = post_and_get_cmd(format!(
+        "path={p}&owner_user={}&owner_group={}&owner_user_uid={rendered_uid}&owner_group_gid={rendered_gid}&owner_user_changed=0&owner_group_changed=0&mode=0750&recursive_scope=all",
+        urlencoding::encode(&rendered_user),
+        urlencoding::encode(&rendered_group),
+    ))
+    .await;
+    assert!(
+        !cmd_untouched.contains("chown"),
+        "rendered panel with owner_*_changed=0 must not chown recursively, got: {cmd_untouched}"
+    );
+    let cmd_explicit_same = post_and_get_cmd(format!(
+        "path={p}&owner_user={}&owner_group={}&owner_user_uid={rendered_uid}&owner_group_gid={rendered_gid}&owner_user_changed=1&owner_group_changed=0&mode=0750&recursive_scope=all",
+        urlencoding::encode(&rendered_user),
+        urlencoding::encode(&rendered_group),
+    ))
+    .await;
+    assert!(
+        cmd_explicit_same.contains(&format!("chown {rendered_uid}: ")),
+        "setting owner_user_changed=1 must explicitly chown even to the same owner, got: {cmd_explicit_same}"
     );
 
     // 4) Directory modes normalize r-implies-x (an r-without-x dir lists
@@ -1959,8 +2294,7 @@ navahi_insecure = false
         root = root.display()
     );
     std::fs::write(&cp, cfg).unwrap();
-    let sm = write_setup_marker(&tmp, ".chips");
-    let state = test_app_state(&cp, sm, Some(mi));
+    let state = test_app_state(&cp, Some(mi));
     let token = state.auth.create_privileged_session("chipstest");
     let app = router(state);
     let req = Request::builder().uri("/").body(Body::empty()).unwrap();
@@ -2011,8 +2345,7 @@ navahi_insecure = true
         root = root.display()
     );
     std::fs::write(&cp, cfg).unwrap();
-    let sm = write_setup_marker(&tmp, ".navahichip");
-    let state = test_app_state(&cp, sm, None);
+    let state = test_app_state(&cp, None);
     let token = state.auth.create_privileged_session("navahichiptest");
     let app = router(state);
     let req = Request::builder().uri("/").body(Body::empty()).unwrap();
@@ -2069,8 +2402,7 @@ default_security = "{default_security}"
             ),
         )
         .unwrap();
-        let sm = write_setup_marker(&tmp, ".secchips");
-        let state = test_app_state(&cp, sm, Some(mi));
+        let state = test_app_state(&cp, Some(mi));
         let token = state.auth.create_privileged_session("secchips");
         let app = router(state);
         let req = Request::builder().uri("/").body(Body::empty()).unwrap();
@@ -2138,8 +2470,7 @@ container_path = "{root}/data"
         ),
     )
     .unwrap();
-    let sm = write_setup_marker(&tmp, ".secsave");
-    let state = test_app_state(&cp, sm, Some(mi));
+    let state = test_app_state(&cp, Some(mi));
     let token = state.auth.create_privileged_session("secsave");
     let app = router(state);
 
@@ -2238,8 +2569,7 @@ session_timeout_minutes = 30
         ),
     )
     .unwrap();
-    let sm = write_setup_marker(&tmp, ".first");
-    let state = test_app_state(&cp, sm, Some(mi));
+    let state = test_app_state(&cp, Some(mi));
     let token = state.auth.create_privileged_session("first");
     let app = router(state);
 
@@ -2278,11 +2608,11 @@ session_timeout_minutes = 30
 // The vendored htmx asset must bypass the setup gate, and served pages must reference it (no CDN).
 #[tokio::test]
 async fn htmx_asset_served_pre_setup_and_referenced_locally() {
-    let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
-    let marker = state.setup_marker_override.clone();
-    let app = router(state);
+    let (mut state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    state.auth.set_simple_password("test-password").unwrap();
+    let app = router(state.clone());
 
-    // Marker present: /login renders normally and must reference the local asset only.
+    // Setup finished: /login renders normally and must reference the local asset only.
     let lreq = Request::builder().uri("/login").body(Body::empty()).unwrap();
     let lresp = app.clone().oneshot(lreq).await.unwrap();
     assert_eq!(lresp.status(), StatusCode::OK);
@@ -2292,14 +2622,13 @@ async fn htmx_asset_served_pre_setup_and_referenced_locally() {
     assert!(lhtml.contains("/assets/permissions.js"), "pages must load the app script asset");
     assert!(!lhtml.contains("unpkg.com"), "no CDN reference may remain in served HTML");
 
-    // Marker removed (first-run state): the assets must still bypass the setup gate.
-    if let Some(m) = &marker {
-        std::fs::remove_file(m).ok();
-    }
+    // During the first run the assets must still bypass the setup gate.
+    reopen_setup(&mut state);
+    let app = router(state);
     for asset in ["/assets/htmx-1.9.12.min.js", "/assets/permissions.js"] {
         let req = Request::builder().uri(asset).body(Body::empty()).unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "{asset} must be served while the setup wizard gate is active");
+        assert_eq!(resp.status(), StatusCode::OK, "{asset} must be served during the first run");
         let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         assert!(ct.contains("javascript"), "{asset} must carry a JS content-type, got {ct}");
         let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
@@ -2339,8 +2668,7 @@ container_path = "{}"
         real_root.display(), logical.display(), real_root.display()
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(&tmp, ".s");
-    let st = test_app_state(&cp, sm, Some(mi));
+    let st = test_app_state(&cp, Some(mi));
     let token = st.auth.create_privileged_session("permtest");
     let app = router(st);
 
@@ -2461,9 +2789,8 @@ container_path = "{}"
         real_root.display()
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(tmp, ".share-s");
     let mi = write_capable_mountinfo(tmp, "share-mountinfo", real_root);
-    test_app_state(&cp, sm, Some(mi))
+    test_app_state(&cp, Some(mi))
 }
 
 async fn get_html(app: &axum::Router, token: &str, uri: &str) -> String {
@@ -3009,6 +3336,7 @@ async fn web_apply_rejects_special_bits_in_file_mode() {
 #[tokio::test]
 async fn html_pages_are_no_store_but_assets_keep_their_cache_policy() {
     let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    state.auth.set_simple_password("test-password").unwrap();
     let app = router(state);
 
     let login = app
@@ -3115,16 +3443,16 @@ async fn settings_change_password_localhost_matrix() {
 
 #[tokio::test]
 async fn settings_change_password_ldap_admin_paths() {
-    // One test drives all three live-check outcomes so the TEST_LIVE_ADMIN_CHECK
-    // env hook is never observed half-set by a parallel test.
+    use crate::ldap::MembershipError;
     let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    let client = state.lldap.read().await.clone();
     state.auth.set_simple_password("oldpassword").unwrap();
     let auth = state.auth.clone();
     let admin = auth.create_privileged_session("someadmin");
     let stale_local = auth.create_privileged_session("localhost");
     let app = router(state);
 
-    // Env unset: the offline test client has no service creds -> fail closed.
+    // The offline test client has no service creds -> fail closed.
     let (st, html) =
         post_change_password(&app, &admin, change_pw_body(None, "newpassword1", "newpassword1")).await;
     assert_eq!(st, StatusCode::OK);
@@ -3133,19 +3461,19 @@ async fn settings_change_password_ldap_admin_paths() {
 
     // Live member: rotates without the current password (recovery path) and
     // signs out localhost sessions while keeping the acting LDAP session.
-    std::env::set_var("TEST_LIVE_ADMIN_CHECK", "member");
+    *client.live_check_answer.lock().unwrap() = Some(Ok(()));
     let (_, html) =
         post_change_password(&app, &admin, change_pw_body(None, "newpassword1", "newpassword1")).await;
-    std::env::set_var("TEST_LIVE_ADMIN_CHECK", "not-member");
     assert!(html.contains("alert-success"), "{html}");
     assert!(auth.validate_simple_password("localhost", "newpassword1").is_ok());
     assert!(auth.validate(&stale_local).is_none(), "localhost sessions dropped");
     assert_eq!(auth.validate(&admin).as_deref(), Some("someadmin"), "acting admin kept");
 
     // Live non-member: denied.
+    *client.live_check_answer.lock().unwrap() =
+        Some(Err(MembershipError::NotMember("'someadmin' is not a member".into())));
     let (_, html) =
         post_change_password(&app, &admin, change_pw_body(None, "anotherpw123", "anotherpw123")).await;
-    std::env::remove_var("TEST_LIVE_ADMIN_CHECK");
     assert!(html.contains("alert-danger") && html.contains("not a member"), "{html}");
     assert!(auth.validate_simple_password("localhost", "newpassword1").is_ok());
 }
@@ -3248,7 +3576,7 @@ async fn settings_maintenance_endpoints_gate_and_report() {
     let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
     let json = String::from_utf8_lossy(&body);
     assert!(json.contains(r#""ok":true"#), "{json}");
-    assert!(json.contains("share 'data'") && json.contains("incapable"), "{json}");
+    assert!(json.contains("share &#39;data&#39;") && json.contains("incapable"), "{json}");
 
     // Identity refresh fails honestly on the creds-less offline test client.
     let req = Request::builder()
@@ -3449,4 +3777,367 @@ async fn settings_navahi_share_roundtrip_and_muting() {
     let xml = std::fs::read_to_string(out.join("avahi-services/nfs-klldap-data.service"))
         .expect("advert xml");
     assert!(xml.contains("<txt-record>path=/data</txt-record>"), "{xml}");
+}
+
+// First run: setup page, setup token, localhost password.
+mod first_run;
+// A share made from a group.
+mod group_share;
+mod keytab;
+// Escaping and private files.
+mod safe_output;
+// Sign-in, cross-site requests, throttling, sessions.
+mod sign_in;
+
+// ---------- standalone: a server without KLLDAP ----------
+
+fn standalone_state(tmp: &tempfile::TempDir, shares: &str) -> (AppState, PathBuf) {
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let cp = tmp.path().join("c");
+    // Extra shares may name the serve root with {root}: a strict load needs
+    // every container_path under container_root.
+    let shares = shares.replace("{root}", &root.display().to_string());
+    let cfg = format!(
+        "standalone = true\n[storage]\ncontainer_root = \"{root}\"\n[[shares]]\nname = \"data\"\nhost_path = \"/data\"\ncontainer_path = \"{root}\"\n{shares}",
+        root = root.display()
+    );
+    std::fs::write(&cp, cfg).unwrap();
+    let mi = write_capable_mountinfo(tmp, "mi", &root);
+    (test_app_state(&cp, Some(mi)), root)
+}
+
+async fn send_as(app: &axum::Router, token: &str, uri: &str, form: Option<&str>) -> String {
+    let builder = Request::builder().uri(uri);
+    let req = match form {
+        Some(body) => builder
+            .method("POST")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body.to_string())),
+        None => builder.body(Body::empty()),
+    };
+    let req = add_session_cookie(req.unwrap(), token);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test]
+async fn standalone_says_the_directory_is_not_in_use() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (st, _) = standalone_state(&tmp, "");
+    assert!(!st.directory_in_use());
+    st.config.write().unwrap().standalone = false;
+    assert!(st.directory_in_use());
+}
+
+#[tokio::test]
+async fn standalone_permissions_are_numbers() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (st, root) = standalone_state(&tmp, "");
+    let token = st.auth.create_privileged_session("localhost");
+    let progress = st.apply_progress.clone();
+    let app = router(st);
+    let meta = std::fs::metadata(&root).unwrap();
+    let (uid, gid) = (meta.uid(), meta.gid());
+
+    for uri in ["/users/search?owner_user=a", "/groups/search?owner_group=0"] {
+        assert_eq!(send_as(&app, &token, uri, None).await, "", "{uri}");
+    }
+    let panel = send_as(&app, &token, "/dir-perms?path=%2Fdata", None).await;
+    assert!(panel.contains(&format!(r#"class="p-owner" value="{uid}""#)), "{panel}");
+
+    let named = "path=%2Fdata&owner_user=bob&owner_group=&mode=755&recursive_scope=none";
+    let answer = send_as(&app, &token, "/apply", Some(named)).await;
+    assert!(answer.contains("as numbers"), "{answer}");
+
+    let ops = r#"[{"op":"set","typ":"user","id":"","name":"7777","perms":"r-x","layer":"access"}]"#;
+    let typed = format!(
+        "path=%2Fdata&owner_user={uid}&owner_group={gid}&mode=755&recursive_scope=none&acl_ops={}",
+        urlencoding::encode(ops)
+    );
+    let answer = send_as(&app, &token, "/apply", Some(&typed)).await;
+    assert!(answer.contains("data-applying"), "{answer}");
+    wait_acl_progress(&progress).await;
+    let panel = send_as(&app, &token, "/dir-perms?path=%2Fdata", None).await;
+    assert!(panel.contains(r#"data-id="7777""#), "{panel}");
+    assert!(!panel.contains("(unknown)"), "{panel}");
+}
+
+#[tokio::test]
+async fn standalone_settings_drop_the_directory_controls() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (st, _) = standalone_state(&tmp, "");
+    let token = st.auth.create_privileged_session("localhost");
+    let app = router(st);
+    let note = "This server runs without KLLDAP. Owners and groups are numbers.";
+
+    let page = send_as(&app, &token, "/settings", None).await;
+    assert!(page.contains(note) && page.contains(r#"name="standalone""#), "{page}");
+    assert!(page.contains(r#"name="ldap_uri""#) && page.contains(r#"name="sssd_bind_pw""#));
+    for gone in [
+        r#"id="test-ldap-btn""#,
+        r#"id="test-bind-btn""#,
+        r#"hx-get="/settings/lldap-status""#,
+    ] {
+        assert!(!page.contains(gone), "{gone}");
+    }
+    assert!(page.contains(r#"id="sssd_bind_dn" value="" >"#), "an empty account must not block save");
+
+    for uri in ["/settings/reload-nfs-client", "/settings/clear-ldap-cache"] {
+        assert!(send_as(&app, &token, uri, Some("")).await.contains(note), "{uri}");
+    }
+    let refresh = send_as(&app, &token, "/settings/refresh-identity", Some("")).await;
+    assert!(refresh.contains(note), "{refresh}");
+}
+
+#[tokio::test]
+async fn standalone_is_turned_off_from_the_settings_page() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (st, _) = standalone_state(&tmp, "");
+    let token = st.auth.create_privileged_session("localhost");
+    let cp = st.config_path.clone();
+    let app = router(st);
+
+    send_as(&app, &token, "/settings/save", Some("webui_session_timeout_minutes=45")).await;
+    let kept = std::fs::read_to_string(&cp).unwrap();
+    assert!(kept.contains("standalone = true"), "{kept}");
+
+    let form = "standalone=false&ldap_uri=ldaps%3A%2F%2Fklldap.test%3A6360&sssd_bind_dn=uid%3Dadmin&sssd_bind_pw=s";
+    send_as(&app, &token, "/settings/save", Some(form)).await;
+    let saved = std::fs::read_to_string(&cp).unwrap();
+    assert!(saved.contains("standalone = false"), "{saved}");
+}
+
+#[tokio::test]
+async fn sys_shares_carry_a_warning_that_matches_their_squash() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let shares = "[[shares]]\nname = \"open\"\nhost_path = \"/open\"\ncontainer_path = \"{root}/open\"\nrw = false\nsquash = \"no_root_squash\"\n[[shares]]\nname = \"kerberos\"\nhost_path = \"/k\"\ncontainer_path = \"{root}/k\"\nsecurity = \"krb5p\"\n";
+    let (st, _) = standalone_state(&tmp, shares);
+    let token = st.auth.create_privileged_session("localhost");
+    let app = router(st);
+
+    let page = send_as(&app, &token, "/settings", None).await;
+    assert_eq!(page.matches("Any computer that can reach this server").count(), 2, "{page}");
+    assert!(page.contains("read and change these files as any user except root."), "{page}");
+    assert!(page.contains("read these files as any user, including root."), "{page}");
+
+    let card = send_as(&app, &token, "/settings/share-card?idx=3", None).await;
+    assert!(card.contains("Any computer that can reach this server"), "{card}");
+
+    let manifest = send_as(&app, &token, "/client-manifest.json", None).await;
+    assert!(manifest.contains(r#""security":"sys""#), "{manifest}");
+    assert!(!manifest.contains("kerberos"), "an unexported share is not offered: {manifest}");
+}
+
+#[tokio::test]
+async fn settings_save_shares_uses_orig_name_for_delete_add_rename_and_root_id_squash() {
+    let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    let cp = state.config_path.clone();
+    std::fs::write(
+        &cp,
+        r#"ldap_uri = "ldaps://klldap.test:6360"
+[storage]
+container_root = "/export"
+[sssd]
+ldap_default_bind_dn = "uid=admin,ou=people,dc=test,dc=com"
+ldap_default_authtok = "sekret"
+
+[[shares]]
+name = "a"
+host_path = "/media/a"
+container_path = "/export/a"
+source_path = "/export/src-a"
+
+[[shares]]
+name = "b"
+host_path = "/media/b"
+container_path = "/export/b"
+source_path = "/export/src-b"
+squash = "root_id_squash"
+
+[[shares]]
+name = "c"
+host_path = "/media/c"
+container_path = "/export/c"
+collab_group = "teamc"
+"#,
+    )
+    .unwrap();
+    let token = state.auth.create_privileged_session("localhost");
+    let app = router(state);
+
+    // Delete A and C, rename B -> B2 (carrying share_orig_name=b), and add brand-new D (blank orig_name).
+    let form = "share_orig_name_0=b&share_name_0=b2&share_host_0=%2Fmedia%2Fb&share_container_path_0=%2Fexport%2Fb&share_rw_0=true\
+                &share_orig_name_1=&share_name_1=d&share_host_1=%2Fmedia%2Fd&share_container_path_1=%2Fexport%2Fd&share_rw_1=true&share_root_squash_1=on";
+    let req = add_session_cookie(
+        Request::builder()
+            .method("POST")
+            .uri("/settings/save-shares")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap(),
+        &token,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cfg = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
+    assert_eq!(cfg.shares.len(), 2);
+    assert_eq!(cfg.shares[0].name, "b2");
+    assert_eq!(cfg.shares[0].source_path.as_deref(), Some("/export/src-b"));
+    assert_eq!(cfg.shares[0].squash.as_deref(), Some("root_id_squash"));
+    assert_eq!(cfg.shares[1].name, "d");
+    assert_eq!(cfg.shares[1].source_path, None);
+    assert_eq!(cfg.shares[1].collab_group, None);
+    assert_eq!(cfg.shares[1].squash.as_deref(), Some("root_squash"));
+
+    // Core Auto mode for ganesha.default_security resets explicit krb5 back to krb5p.
+    let raw = std::fs::read_to_string(&cp).unwrap();
+    std::fs::write(&cp, format!("{raw}\n[ganesha]\ndefault_security = \"krb5\"\n")).unwrap();
+    let req = add_session_cookie(
+        Request::builder()
+            .method("POST")
+            .uri("/settings/save")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("ganesha_default_security_present=1"))
+            .unwrap(),
+        &token,
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cfg = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
+    assert_eq!(cfg.ganesha.default_security, "krb5p");
+
+    // Resetting an explicit pseudo_path back to automatic (/{name}) works when
+    // share_pseudo_0 is submitted (editable), while omitting share_pseudo_0
+    // (disabled input) keeps the raw explicit pseudo_path intact.
+    std::fs::write(
+        &cp,
+        r#"ldap_uri = "ldaps://klldap.test:6360"
+[sssd]
+ldap_default_bind_dn = "uid=admin"
+ldap_default_authtok = "s"
+
+[[shares]]
+name = "photos"
+host_path = "/media/photos"
+container_path = "/export/photos"
+pseudo_path = "/custom-photos"
+"#,
+    )
+    .unwrap();
+    // 1) Disabled input (omitted share_pseudo_0): preserves /custom-photos.
+    let form_disabled = "share_orig_name_0=photos&share_name_0=photos&share_host_0=%2Fmedia%2Fphotos&share_container_path_0=%2Fexport%2Fphotos&share_rw_0=true";
+    let req = add_session_cookie(
+        Request::builder()
+            .method("POST")
+            .uri("/settings/save-shares")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form_disabled))
+            .unwrap(),
+        &token,
+    );
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    let cfg = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
+    assert_eq!(cfg.shares[0].pseudo_path.as_deref(), Some("/custom-photos"));
+
+    // 2) Editable input submitted as /{new_name}: clears old explicit pseudo_path.
+    let form_reset = "share_orig_name_0=photos&share_name_0=pics&share_pseudo_0=%2Fpics&share_host_0=%2Fmedia%2Fphotos&share_container_path_0=%2Fexport%2Fphotos&share_rw_0=true";
+    let req = add_session_cookie(
+        Request::builder()
+            .method("POST")
+            .uri("/settings/save-shares")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form_reset))
+            .unwrap(),
+        &token,
+    );
+    assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+    let raw_after = std::fs::read_to_string(&cp).unwrap();
+    assert!(
+        !raw_after.contains("pseudo_path"),
+        "submitting share_pseudo_0=/pics must clear explicit pseudo_path: {raw_after}"
+    );
+    let parsed_raw = nfs_klldap_config::NfsKlldapConfig::parse_str("test", &raw_after).unwrap();
+    assert_eq!(parsed_raw.shares[0].name, "pics");
+    assert_eq!(parsed_raw.shares[0].pseudo_path, None);
+    let cfg = nfs_klldap_config::NfsKlldapConfig::load(&cp).unwrap();
+    assert_eq!(cfg.shares[0].name, "pics");
+    assert_eq!(cfg.shares[0].pseudo_path.as_deref(), Some("/pics"));
+}
+
+/// The successful controls of one form on a rendered page, as a browser sends
+/// them. Only what the shares form uses.
+fn controls(html: &str, form_id: &str) -> Vec<(String, String)> {
+    fn attr(tag: &str, name: &str) -> Option<String> {
+        let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        let text = &tag[at..at + tag[at..].find('"')?];
+        Some(text.replace("&#34;", "\"").replace("&#39;", "'").replace("&#38;", "&"))
+    }
+    let has = |tag: &str, word: &str| tag.split_whitespace().any(|w| w.trim_end_matches('/') == word);
+    let start = html.find(&format!("id=\"{form_id}\"")).expect("the form is on the page");
+    let form = &html[start..start + html[start..].find("</form>").unwrap()];
+    let mut out = Vec::new();
+    for (at, _) in form.match_indices('<') {
+        let tag = &form[at..at + form[at..].find('>').unwrap()];
+        let Some(name) = attr(tag, "name").filter(|_| !has(tag, "disabled")) else { continue };
+        if tag.starts_with("<input") {
+            let kind = attr(tag, "type").unwrap_or_default();
+            if kind != "checkbox" {
+                out.push((name, attr(tag, "value").unwrap_or_default()));
+            } else if has(tag, "checked") {
+                out.push((name, "on".into()));
+            }
+        } else if tag.starts_with("<select") {
+            let options: Vec<&str> = form[at..at + form[at..].find("</select>").unwrap()]
+                .split("<option")
+                .skip(1)
+                .map(|o| &o[..o.find('>').unwrap()])
+                .collect();
+            let picked = options.iter().find(|o| has(o, "selected")).or(options.first());
+            out.push((name, picked.and_then(|o| attr(o, "value")).unwrap_or_default()));
+        }
+    }
+    out
+}
+
+// The page as a browser sends it back: nothing about a share may change that
+// the admin did not touch, also when the card above it goes away.
+#[tokio::test]
+async fn an_untouched_share_keeps_every_option_when_the_one_above_is_deleted() {
+    std::env::set_var("NFS_KLLDAP_SUPERVISOR_PID", "0");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (state, _mi) = acl_watch_state(&tmp, "", true);
+    let conf = state.config_path.clone();
+    let root = tmp.path().display();
+    let kept = format!(
+        "[[shares]]\nname = \"full\"\nhost_path = \"/h/full\"\ncontainer_path = \"{root}/b\"\n\
+         pseudo_path = \"/other\"\nsecurity = \"krb5i\"\nrw = false\nsquash = \"root_id_squash\"\n\
+         cache_profile = \"Write - Heavy\"\nenable_acl = false\nmanage_gids = false\n\
+         read_access_policy = \"post\"\nmanage_gids_expiration = 77\nattr_expiration_secs = 0\n\
+         navahi_insecure = true\nsource_path = \"{root}/raw\"\ncollab_group = \"gb\"\n"
+    );
+    let head = std::fs::read_to_string(&conf).unwrap();
+    std::fs::write(&conf, format!("{head}\n{kept}")).unwrap();
+    state.reload_config_and_fs().unwrap();
+    let shares = || format!("{:#?}", nfs_klldap_config::NfsKlldapConfig::load(&conf).unwrap().shares.pop().unwrap());
+    let before = shares();
+    let token = state.auth.create_privileged_session("webadmin");
+    let app = router(state);
+
+    for delete_first in [false, true] {
+        let mut fields = controls(&get_html(&app, &token, "/settings").await, "shares-form");
+        if delete_first {
+            fields.retain(|(name, _)| !(name.starts_with("share_") && name.ends_with("_0")));
+        }
+        let body: Vec<String> =
+            fields.iter().map(|(k, v)| format!("{k}={}", urlencoding::encode(v))).collect();
+        let (_, page) =
+            post_settings_form(&app, "/settings/save-shares", &token, body.join("&")).await;
+        assert!(page.contains("Shares saved"), "{page}");
+        assert_eq!(shares(), before, "first share deleted: {delete_first}");
+    }
+    assert_eq!(nfs_klldap_config::NfsKlldapConfig::load(&conf).unwrap().shares.len(), 1);
 }

@@ -117,8 +117,50 @@ fn handle_init(path: &Path) -> Result<(), ConfigError> {
     }
 }
 
+fn effective_standalone_override() -> Option<bool> {
+    match std::env::var("NFS_KLLDAP_EFFECTIVE_STANDALONE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("1" | "true" | "yes" | "on") => Some(true),
+        Some("0" | "false" | "no" | "off") => Some(false),
+        _ => None,
+    }
+}
+
+fn load_config_for_generate(path: &Path) -> Result<NfsKlldapConfig, ConfigError> {
+    let Some(running_standalone) = effective_standalone_override() else {
+        return NfsKlldapConfig::load(path);
+    };
+    let mut cfg = NfsKlldapConfig::load_unchecked(path)?;
+    let disk_standalone = cfg.standalone;
+    if disk_standalone != running_standalone {
+        // Apply the running standalone mode BEFORE validate_and_derive so
+        // share security (sys vs krb5), DomainName, krb5.conf, idmapd.conf,
+        // and sssd.conf all stay in the running mode until SIGUSR1 recycle (#29).
+        cfg.standalone = running_standalone;
+        eprintln!(
+            "INFO [nfs-klldap-config] standalone changed in {} ({} -> {}); keeping running mode until 'Restart and apply'",
+            path.display(),
+            running_standalone,
+            disk_standalone
+        );
+    }
+    cfg.validate_and_derive().map_err(|e| {
+        if disk_standalone != running_standalone {
+            ConfigError::Validation(format!(
+                "standalone mode changed in config (requires 'Restart and apply'); keeping existing generated files until restart ({e})"
+            ))
+        } else {
+            e
+        }
+    })?;
+    Ok(cfg)
+}
+
 fn handle_generate(path: &Path, dry_run: bool) -> Result<(), ConfigError> {
-    let cfg = NfsKlldapConfig::load(path)?;
+    let cfg = load_config_for_generate(path)?;
     log_config_warnings(&cfg);
 
     if dry_run {
@@ -165,13 +207,6 @@ fn handle_generate(path: &Path, dry_run: bool) -> Result<(), ConfigError> {
         let _ = std::fs::create_dir_all(&paths.exports_dir);
     }
     generate_all(&cfg, &paths)?;
-
-    let realm = cfg.effective_realm();
-    let host_short = get_consistent_hostname()
-        .map(|h| h.hostname.split('.').next().unwrap_or(&h.hostname).to_string())
-        .unwrap_or_else(|_| "localhost".to_string());
-    let (id_ok, id_msg) = check_idhelper_sample_resolutions(Some(&cfg), &realm, &host_short);
-    emit_idhelper_check_log(id_ok, &id_msg);
 
     println!("Generated configs from {}", path.display());
     println!("  sssd:    {}", paths.sssd_conf.display());
@@ -243,5 +278,64 @@ fn print_share_probe_line(cfg: &NfsKlldapConfig, s: &Share, dry_run: bool) {
         );
     } else {
         println!("    {} (host: {})", s.name, s.host_path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn effective_standalone_override_keeps_running_directory_mode_and_strips_sys() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let conf = tmp.path().join("nfs-klldap.conf");
+        std::fs::write(
+            &conf,
+            r#"standalone = true
+ldap_uri = "ldaps://klldap.test.example:6360"
+[sssd]
+ldap_default_bind_dn = "uid=svc,ou=people,dc=test,dc=example"
+ldap_default_authtok = "sekret"
+[[shares]]
+name = "data"
+host_path = "/srv/data"
+container_path = "/export/data"
+security = "sys"
+"#,
+        )
+        .unwrap();
+        std::env::set_var("NFS_KLLDAP_EFFECTIVE_STANDALONE", "0");
+        let cfg = load_config_for_generate(&conf).expect("loads under running directory mode");
+        std::env::remove_var("NFS_KLLDAP_EFFECTIVE_STANDALONE");
+        assert!(!cfg.standalone, "running directory mode must win before validate_and_derive");
+        assert!(cfg.shares[0].security.is_none(), "security=sys must be cleared under running directory mode");
+        assert_eq!(cfg.nfsv4_domain(), "TEST.EXAMPLE");
+    }
+
+    #[test]
+    fn effective_standalone_override_keeps_running_standalone_mode_when_file_turns_klldap_on() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let conf = tmp.path().join("nfs-klldap.conf");
+        std::fs::write(
+            &conf,
+            r#"standalone = false
+ldap_uri = "ldaps://klldap.test.example:6360"
+[sssd]
+ldap_default_bind_dn = "uid=svc,ou=people,dc=test,dc=example"
+ldap_default_authtok = "sekret"
+[[shares]]
+name = "data"
+host_path = "/srv/data"
+container_path = "/export/data"
+"#,
+        )
+        .unwrap();
+        std::env::set_var("NFS_KLLDAP_EFFECTIVE_STANDALONE", "1");
+        let cfg = load_config_for_generate(&conf).expect("loads under running standalone mode");
+        std::env::remove_var("NFS_KLLDAP_EFFECTIVE_STANDALONE");
+        assert!(cfg.standalone, "running standalone mode must stay active until full restart");
     }
 }

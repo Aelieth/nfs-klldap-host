@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="content-narrow">
+<h2>Set up this server</h2>
+
+<form method="post" action="/setup-token" style="margin-top:1rem;">
+    <label for="setup-token">
+        Open the setup link from the container's log or paste it here; to see the log, run
+        <code>docker logs nfs-klldap-host</code> on the Docker host.
+    </label>
+    <input id="setup-token" type="text" name="token" required autofocus
+           autocomplete="off" spellcheck="false" placeholder="https://.../setup?token=..."
+           style="display:block; width:100%; padding:8px; margin:0.75rem 0;">
+    <button type="submit" class="btn btn-primary">Continue</button>
+</form>
+
+{% if let Some(err) = error %}
+<p class="alert alert-danger" style="margin-top:1rem;">{{ err }}</p>
+{% endif %}
+
+{% if can_sign_in %}
+<p style="margin-top:1rem; font-size:0.9em; color:var(--text-light);">
+    You can also <a href="/login">sign in</a> instead.
+</p>
+{% endif %}
+</div>
+{% endblock %}

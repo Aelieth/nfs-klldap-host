@@ -75,22 +75,16 @@ pub fn principal_has_realm(p: &str) -> bool {
 }
 
 /// Fill an empty or missing realm from the configured Kerberos realm.
+/// Case stays as given: Kerberos and getpwnam both tell it apart.
 pub fn canonicalize_principal(p: &str, realm: &str) -> String {
     let p = p.trim();
-    let realm_u = realm.trim().to_ascii_uppercase();
-    if realm_u.is_empty() {
-        return normalize_principal(p);
+    let local = principal_local_part(p);
+    let own = p.split_once('@').map_or("", |(_, r)| r.trim());
+    let realm = if own.is_empty() { realm.trim() } else { own };
+    if local.is_empty() || realm.is_empty() {
+        return p.to_string();
     }
-    if let Some(at) = p.find('@') {
-        let local = &p[..at];
-        let r = p[at + 1..].trim();
-        if r.is_empty() {
-            return format!("{}@{}", local, realm_u);
-        }
-    } else if p.contains('/') || !p.is_empty() {
-        return format!("{}@{}", p, realm_u);
-    }
-    normalize_principal(p)
+    format!("{local}@{realm}")
 }
 
 /// Normalize principal for cache lookup. Uppercase realm, trim local part.
@@ -173,7 +167,7 @@ mod tests {
     fn canonicalize_fills_empty_realm() {
         assert_eq!(
             canonicalize_principal("testuser1@", "testlabby.local"),
-            "testuser1@TESTLABBY.LOCAL"
+            "testuser1@testlabby.local"
         );
         assert_eq!(
             canonicalize_principal("host/localhost@", "REALM"),
@@ -183,6 +177,8 @@ mod tests {
             canonicalize_principal("alice@REALM", "OTHER"),
             "alice@REALM"
         );
+        assert_eq!(canonicalize_principal("alice@home.lan", "HOME.LAN"), "alice@home.lan");
+        assert_eq!(canonicalize_principal("bob", ""), "bob");
     }
 
     #[test]

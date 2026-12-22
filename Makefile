@@ -33,6 +33,10 @@ ARM64_TARGET := aarch64-unknown-linux-gnu
 
 # Tools
 CARGO := cargo
+# Clippy runs on a PINNED nightly so a newer nightly cannot silently fail the
+# gate on a new lint. Bump this date deliberately with a green `make gate`,
+# and keep .github/workflows/gate.yml's install line in sync.
+NIGHTLY ?= nightly-2026-12-21
 DOCKER := docker
 BUILDX := $(DOCKER) buildx
 
@@ -141,7 +145,7 @@ test:
 
 .PHONY: clippy
 clippy:
-	$(CARGO) +nightly clippy --workspace --all-targets --all-features -- -D warnings
+	$(CARGO) +$(NIGHTLY) clippy --workspace --all-targets --all-features -- -D warnings
 
 # Full pre-commit gate: safety-dance runs clippy + the unsafe audit, then the
 # comment linter, then the workspace tests. Recipe lines already run under

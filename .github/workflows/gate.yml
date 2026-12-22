@@ -16,7 +16,8 @@ jobs:
       - name: Install Rust (stable + nightly clippy)
         run: |
           rustup toolchain install stable --profile minimal
-          rustup toolchain install nightly --profile minimal --component clippy
+          # Keep this date in sync with Makefile NIGHTLY.
+          rustup toolchain install nightly-2026-12-21 --profile minimal --component clippy
       - uses: Swatinem/rust-cache@v2
       - name: make gate
         run: make gate

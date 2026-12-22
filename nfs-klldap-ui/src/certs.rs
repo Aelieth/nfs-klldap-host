@@ -5,12 +5,11 @@ use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 
 use rcgen::{CertificateParams, DistinguishedName, DnType};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls_pemfile::Item;
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use thiserror::Error;
 
-const DEFAULT_CERT_PATH: &str = "/var/lib/nfs-klldap/webui-certs/webui.crt";
-const DEFAULT_KEY_PATH: &str = "/var/lib/nfs-klldap/webui-certs/webui.key";
+pub(crate) const DEFAULT_CERT_PATH: &str = "/var/lib/nfs-klldap/webui-certs/webui.crt";
+pub(crate) const DEFAULT_KEY_PATH: &str = "/var/lib/nfs-klldap/webui-certs/webui.key";
 const MAX_SANS: usize = 10;
 
 /// Errors that can occur while ensuring or loading WebUI TLS material.
@@ -24,6 +23,9 @@ pub enum CertError {
 
     #[error("WebUI TLS is disabled (NFS_KLLDAP_WEBUI_TLS=off)")]
     TlsDisabled,
+
+    #[error("custom WebUI TLS material at {cert} / {key} is missing or invalid; refusing to overwrite operator files")]
+    InvalidExternal { cert: PathBuf, key: PathBuf },
 }
 
 /// Paths to the certificate and private key files.
@@ -50,26 +52,29 @@ pub fn ensure_webui_tls_certs(
     let external_env = external_tls_env_set();
     let managed_self_signed = is_managed_self_signed_path(&cert_path, &key_path);
 
-    // Operator-provided material via NFS_KLLDAP_WEBUI_TLS_* env (both must be set).
-    if external_env {
-        if let (Ok(cert), Ok(key)) = (
-            std::env::var("NFS_KLLDAP_WEBUI_TLS_CERT"),
-            std::env::var("NFS_KLLDAP_WEBUI_TLS_KEY"),
-        ) {
-            let cert = PathBuf::from(cert);
-            let key = PathBuf::from(key);
-            if cert.exists()
-                && key.exists()
-                && existing_material_usable(&cert, &key, hostname, realm, false)
-            {
-                return Ok(TlsPaths { cert, key });
-            }
+    // Operator-provided material via NFS_KLLDAP_WEBUI_TLS_* env or custom [webui] paths
+    // must never be silently overwritten with self-signed certificates.
+    if !managed_self_signed {
+        let (cert, key) = if external_env {
+            (
+                PathBuf::from(std::env::var("NFS_KLLDAP_WEBUI_TLS_CERT").unwrap_or_default()),
+                PathBuf::from(std::env::var("NFS_KLLDAP_WEBUI_TLS_KEY").unwrap_or_default()),
+            )
+        } else {
+            (cert_path, key_path)
+        };
+        if cert.exists()
+            && key.exists()
+            && existing_material_usable(&cert, &key, hostname, realm, false)
+        {
+            return Ok(TlsPaths { cert, key });
         }
+        return Err(CertError::InvalidExternal { cert, key });
     }
 
     if cert_path.exists()
         && key_path.exists()
-        && existing_material_usable(&cert_path, &key_path, hostname, realm, managed_self_signed)
+        && existing_material_usable(&cert_path, &key_path, hostname, realm, true)
     {
         return Ok(TlsPaths {
             cert: cert_path,
@@ -77,6 +82,28 @@ pub fn ensure_webui_tls_certs(
         });
     }
 
+    write_self_signed_material(&cert_path, &key_path, hostname, realm)
+}
+
+/// Ensures the managed self-signed certificate pair at the default path
+/// (ignoring any external env override), used as a safe fallback when custom
+/// operator cert/key files fail to load so the WebUI stays reachable without
+/// ever touching operator files.
+pub fn ensure_managed_self_signed_certs(
+    hostname: &str,
+    realm: &str,
+) -> Result<TlsPaths, CertError> {
+    let cert_path = PathBuf::from(DEFAULT_CERT_PATH);
+    let key_path = PathBuf::from(DEFAULT_KEY_PATH);
+    if cert_path.exists()
+        && key_path.exists()
+        && existing_material_usable(&cert_path, &key_path, hostname, realm, true)
+    {
+        return Ok(TlsPaths {
+            cert: cert_path,
+            key: key_path,
+        });
+    }
     write_self_signed_material(&cert_path, &key_path, hostname, realm)
 }
 
@@ -107,23 +134,17 @@ fn write_self_signed_material(
     let sans = cert_sans_for_host(hostname, realm);
     let (cert_pem, key_pem) = generate_self_signed(cn, &sans)?;
 
-    if let Some(parent) = cert_path.parent() {
+    if let Some(parent) = cert_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
 
-    std::fs::write(cert_path, &cert_pem)?;
-    std::fs::write(key_path, &key_pem)?;
-    // Store preferred (FQDN when known) so a later short→synthesized flip regenerates.
+    nfs_klldap_config::atomic_write(cert_path, cert_pem.as_bytes())?;
+    nfs_klldap_config::atomic_write_secret(key_path, key_pem.as_bytes())?;
     write_hostname_metadata(cert_path, cn)?;
     write_san_metadata(cert_path, &sans)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(key_path)?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(key_path, perms)?;
-    }
 
     Ok(TlsPaths {
         cert: cert_path.to_path_buf(),
@@ -132,11 +153,11 @@ fn write_self_signed_material(
 }
 
 fn external_tls_env_set() -> bool {
-    std::env::var("NFS_KLLDAP_WEBUI_TLS_CERT").is_ok()
-        && std::env::var("NFS_KLLDAP_WEBUI_TLS_KEY").is_ok()
+    let non_empty = |k: &str| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty());
+    non_empty("NFS_KLLDAP_WEBUI_TLS_CERT") && non_empty("NFS_KLLDAP_WEBUI_TLS_KEY")
 }
 
-fn is_managed_self_signed_path(cert_path: &Path, key_path: &Path) -> bool {
+pub(crate) fn is_managed_self_signed_path(cert_path: &Path, key_path: &Path) -> bool {
     !external_tls_env_set()
         && cert_path == Path::new(DEFAULT_CERT_PATH)
         && key_path == Path::new(DEFAULT_KEY_PATH)
@@ -243,32 +264,18 @@ fn generate_self_signed(hostname: &str, sans: &[String]) -> Result<(String, Stri
 
 /// Validates PEM material the same way axum-server loads it at serve time.
 fn tls_material_valid(cert_pem: &str, key_pem: &str) -> bool {
-    let certs: Vec<Vec<u8>> = match rustls_pemfile::certs(&mut cert_pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(certs) if !certs.is_empty() => certs.into_iter().map(|c| c.to_vec()).collect(),
-        _ => return false,
-    };
-
-    let mut key_vec: Vec<Vec<u8>> = rustls_pemfile::read_all(&mut key_pem.as_bytes())
-        .filter_map(|item| match item.ok()? {
-            Item::Sec1Key(key) => Some(key.secret_sec1_der().to_vec()),
-            Item::Pkcs1Key(key) => Some(key.secret_pkcs1_der().to_vec()),
-            Item::Pkcs8Key(key) => Some(key.secret_pkcs8_der().to_vec()),
-            _ => None,
-        })
-        .collect();
-
-    if key_vec.len() != 1 {
-        return false;
-    }
-
     let cert_chain: Vec<CertificateDer<'static>> =
-        certs.into_iter().map(CertificateDer::from).collect();
-    let key = match PrivateKeyDer::try_from(key_vec.pop().unwrap()) {
-        Ok(k) => k,
-        Err(_) => return false,
-    };
+        match CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>() {
+            Ok(certs) if !certs.is_empty() => certs,
+            _ => return false,
+        };
+
+    let keys: Vec<PrivateKeyDer<'static>> =
+        match PrivateKeyDer::pem_slice_iter(key_pem.as_bytes()).collect::<Result<Vec<_>, _>>() {
+            Ok(keys) if keys.len() == 1 => keys,
+            _ => return false,
+        };
+    let key = keys.into_iter().next().unwrap();
 
     rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -328,6 +335,24 @@ fn read_san_metadata(cert_path: &Path) -> Option<Vec<String>> {
         None
     } else {
         Some(sans)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_external_tls_files_are_never_overwritten_when_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("custom.crt");
+        let key = dir.path().join("custom.key");
+        std::fs::write(&cert, "operator-cert-placeholder").unwrap();
+        std::fs::write(&key, "operator-key-placeholder").unwrap();
+        let err = ensure_webui_tls_certs(&cert, &key, "nas.test", "TEST").unwrap_err();
+        assert!(matches!(err, CertError::InvalidExternal { .. }), "{err}");
+        assert_eq!(std::fs::read_to_string(&cert).unwrap(), "operator-cert-placeholder");
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "operator-key-placeholder");
     }
 }
 

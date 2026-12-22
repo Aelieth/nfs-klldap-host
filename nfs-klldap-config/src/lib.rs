@@ -26,7 +26,7 @@ mod template;
 mod validate;
 
 pub use config::{
-    derive_share_pseudo, share_navahi_effective, GenerationPaths, NfsKlldapConfig,
+    derive_share_pseudo, share_navahi_effective, GenerationPaths, LoadRepair, NfsKlldapConfig,
     PosixAttributeMapping, Share, ShareFieldWarning, SssdSection, StorageSection,
 };
 pub use network::{
@@ -108,17 +108,18 @@ pub use hostname::{
     runtime_realm, runtime_realm_from_disk, runtime_server_variants_from_disk, webui_tls_disabled,
     NfsHostIdentity,
 };
-pub use persist::{atomic_write, is_persistent_config};
+pub use persist::{atomic_write, atomic_write_secret, is_persistent_config};
+pub use validate::has_ldap_scheme;
 pub use startup::{
-    attempt_realm_from_config, check_ldap_bind, check_ldap_reachability, check_persistent_writable,
+    attempt_realm_from_config, bind_problem_text, certificate_problem_text, check_ldap_bind, check_ldap_reachability, check_persistent_writable,
     compute_startup_step, compute_wizard_step, config_has_required_startup_fields,
     default_config_path,
     effective_startup_step, format_bind_probe, format_reachability_probe, format_volume_probe,
     is_preconfigured_deployment, is_setup_wizard_complete, resolve_keytab_path,
-    is_step_complete, mark_setup_wizard_complete, should_bring_up_services,
+    is_step_complete, mark_setup_wizard_complete, setup_is_finished, should_bring_up_services,
     supervisor_loop_tick, startup_step_hint, SupervisorLoopAction,
     setup_wizard_marker_path,
-    webui_setup_url, LdapReachability, StartupStep, DEFAULT_KEYTAB_PATH, SETUP_WIZARD_MARKER,
+    uploaded_keytab_path, use_uploaded_keytab, LdapReachability, StartupStep, DEFAULT_KEYTAB_PATH, SETUP_WIZARD_MARKER,
 };
 pub use template::{generate_default_template, write_default_config_if_missing};
 pub use nfs_klldap_identity::{derive_realm_from_uri, extract_host_from_uri, host_is_ip};
@@ -144,7 +145,10 @@ pub use constants::{
 };
 
 // Single TLS policy source of truth lives in nfs-klldap-identity (cacert-aware).
-pub use nfs_klldap_identity::{ldap_conn_settings, ldap_tls_policy};
+pub use nfs_klldap_identity::{
+    certs_from_pem, holds_root, ldap_conn_settings, ldap_tls_policy, probe_server,
+    probe_server_with_custom_ca, to_pem, BindProblem, CertRefusal, ServerTrust,
+};
 
 mod signals;
 

@@ -14,7 +14,7 @@ pub fn generate_default_template() -> String {
 # This file is the ONLY configuration file that needs editing.
 # The container auto-derives sssd.conf, krb5.conf, and all Ganesha EXPORT fragments.
 #
-# REQUIRED: ldap_uri + [sssd] bind credentials.
+# REQUIRED: ldap_uri + [sssd] bind credentials, or standalone = true.
 # ldap_uri host MUST be a DNS name (A/AAAA + PTR recommended). IP addresses are
 # rejected because forward/reverse DNS is required for Kerberos NFS principals.
 #
@@ -28,7 +28,10 @@ pub fn generate_default_template() -> String {
 # =============================================================================
 
 ldap_uri = ""                                                  # Required - e.g. ldaps://klldap.example.com:6360 (DNS name, not an IP; 6360 is the LLDAP default LDAPS port)
+# klldap_web_url = ""                                          # Optional - KLLDAP web address; blank searches the ldap_uri host and uses https only
 navahi_discovery = false                                        # Optional - Navahi Network Discovery: advertise flagged shares via mDNS/Avahi and enable their NFSv3/AUTH_SYS click-mount path; applies on "Restart & apply"
+# standalone = true                                             # Optional - plain NFS server with no KLLDAP (ldap_uri and [sssd] are not used).
+#                                                               # Owners and groups are numbers, and shares use "sys" security.
 
 [storage]
 container_root = "/export"                                      # Required - Ganesha Path each share requires container_path (inside container; maps to Ganesha EXPORT Path=)
@@ -46,12 +49,13 @@ ldap_default_authtok = ""                                       # Required - LDA
 # ldap_group_search_base = "ou=people,dc=example,dc=com"        # Optional - defaults to dc=<realm> (Subtree)
 kllldap_ignored_attributes = true                               # KLLDAP specific - improves lookup time, prevents attribute spam
 
-# ldap_tls_reqcert = "never"                                    # auto-derived - typical for internal/self-signed
-# ldap_tls_cacert = "/path/to/ca.pem"                           # when using custom CA instead of never
+# ldap_tls_certificate = ...                                    # KLLDAP's certificate; written by "Trust this certificate" in the WebUI
+# ldap_tls_cacert = "/path/to/ca.pem"                           # Optional - your own CA file instead of the line above
+# ldap_tls_reqcert = "never"                                    # Optional - turns the certificate check off (not recommended)
 # ldap_id_use_start_tls = true                                  # only with ldap:// + STARTTLS (not ldaps://)
 
 [kerberos]
-# realm = "EXAMPLE.COM"                                         # Default - auto-derived from ldap_uri host, edit to override
+# realm = "EXAMPLE.COM"                                         # Normally leave unset: taken from the keytab, else from the ldap_uri host
 
 [ganesha]
 default_security = "krb5p"                                      # Optional - krb5p (default) | krb5i | krb5 (per-share security key overrides)

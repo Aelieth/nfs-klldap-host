@@ -673,16 +673,43 @@ pub(crate) fn build_nss_snapshot(
 /// an in-flight getgrouplist can yield a partial group view that uid2grp then
 /// caches for the whole validity window. Unchanged content must not bump mtime.
 fn write_atomic_if_changed(path: &Path, content: &str) -> io::Result<bool> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Ok(current) = fs::read_to_string(path) {
         if current == content {
             return Ok(false);
         }
     }
-    let tmp = path.with_extension("new");
-    let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
-    f.write_all(content.as_bytes())?;
-    let _ = f.sync_all();
-    fs::rename(tmp, path)?;
+    let (mut f, tmp) = {
+        let mut attempts = 0u32;
+        loop {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+            tmp_name.push(format!(".{}.{}.new", std::process::id(), seq));
+            let candidate = path.with_file_name(tmp_name);
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(file) => break (file, candidate),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
+                    attempts += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let write_res: io::Result<()> = (|| {
+        f.write_all(content.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(true)
 }
 

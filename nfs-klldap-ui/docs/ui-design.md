@@ -2,19 +2,48 @@
 
 **Purpose:** WebUI surfaces, apply contracts, routes, and theme shell.
 
-Axum + HTMX + server templates (`base.html`). Setup: `/setup/1` → `/setup/2`–`/3` (**Test Settings** then **Save and Continue**) → restarting page (SIGUSR1 full recycle, polls `/restart-status`) → `/login` + `POST /setup-password`. Pre-configured conf + keytab skips setup.
+Axum + HTMX + server templates (`base.html`). Setup starts with the link in the container log; see [First run](../../docs/run/README.md#first-run). A complete setup file skips it.
 
 ```mermaid
 flowchart LR
-  setup["/setup/1..3"] --> recycle["Restart page\nSIGUSR1"]
-  recycle --> login["/login"]
+  link["Setup link in the\ncontainer log"] --> setup
+  setup["/setup\none page"] --> done["/setup-complete\nwaits for the services"]
+  done --> settings
+  recycle["Restart page\nSIGUSR1"] --> login["/login"]
   login --> perms["/ Share Permissions"]
   login --> settings["/settings"]
   shares["Shares save"] -->|"SIGHUP"| hup["Export reread +\nWebUI in-process reload"]
   settings -->|"Restart & apply"| recycle
 ```
 
-Auth: `webui-password` sidecar (localhost) or LLDAP `webui_admin_group`. Session TTL defaults to 12h (`[webui] session_timeout_minutes`; cookie Max-Age + server expiry; new value after full restart).
+Auth: `webui-password` sidecar (localhost) or LLDAP `webui_admin_group`. Session TTL defaults to 12h (`[webui] session_timeout_minutes`; cookie Max-Age + server expiry; new value after full restart). Details: [security.md](security.md).
+
+Probe transcripts (`SetupTestResponse.log`) are plain text with `<strong>` headings; they are escaped when the answer is written, and pages insert them as HTML. Every other text goes in with `textContent` or an escape helper.
+
+## First-run setup (`/setup`)
+
+One page. `POST /setup` checks every field first, then writes the keytab, the localhost password and, last, the setup file. The supervisor sees the complete file and starts the services, then restarts the WebUI once; the session stays. `setup_is_finished` (config crate) alone decides whether setup is over.
+
+A script does the same with one request, using the cookie from the setup link:
+
+| Field | Value |
+|-------|-------|
+| `use_klldap` | `yes` or `no`. With `no`, only `webui_password` is used |
+| `address` | `klldap.example.com`, or a full `ldaps://` address |
+| `certificate_sha256` | The fingerprint you accept, as `POST /setup/check` shows it. Leave out when the certificate is already trusted |
+| `certificate_pem` | The authority's certificate, when the page asks for it |
+| `account`, `account_password` | A plain name or a full DN |
+| `keytab` | The file as base64. Optional |
+| `webui_password` | For `localhost`, at least 8 characters. Leave out when it already has one |
+
+| Answer | Meaning |
+|--------|---------|
+| 303 to `/setup-complete` | Saved |
+| 400 | Nothing saved. The page has `id="error-<field>"` beside each problem; also `error-certificate`, `error-folder`, `error-form` |
+| 401 | No setup link cookie, or it has run out |
+| 403 | Setup is already finished |
+
+`GET /setup/status` answers `{"setup":"needed"|"finished","services":"starting"|"running"}`. While the WebUI restarts, it does not answer for a moment.
 
 ## Share Permissions (`/`)
 
@@ -61,6 +90,8 @@ Share-card chips signal **non-conformity only** (RO, no_root_squash, non-default
 - Status dots/chips use `share_acl_status` (table above).
 - **Navahi:** Core `navahi_discovery` (staged until Restart & apply). Per-share `navahi_insecure` muted (not hidden) while global is off. Chip only when **global && flag**.
 
+The **Overview** pane has the **Re-probe filesystems** button.
+
 ### Admin
 
 | Block | Action |
@@ -68,7 +99,6 @@ Share-card chips signal **non-conformity only** (RO, no_root_squash, non-default
 | Restart & apply | `POST /settings/restart` (SIGUSR1); HOST_NFS → “Apply to host” |
 | Local password | `POST /settings/change-password` (localhost needs current pw; LDAP admin live group re-check, fail-closed) |
 | Sessions | `session_timeout_minutes` via `form=` into main settings form |
-| Maintenance | Re-probe filesystems; Refresh identity |
 | System | Version, bind, deploy mode |
 
 Pane id `admin` (legacy `localStorage` value `apply` is remapped).
@@ -85,9 +115,15 @@ Pane id `admin` (legacy `localStorage` value `apply` is remapped).
 | Method | Path | Purpose | Auth |
 |--------|------|---------|------|
 | GET | `/assets/*` | htmx + permissions.js | none (setup-gate exempt) |
-| GET/POST | `/login`, `/logout`, `/setup-password` | auth | none |
+| GET/POST | `/login` | sign in | none |
+| POST | `/logout` | sign out | none |
+| GET/POST | `/setup-token` | asks for the setup link | none |
+| POST | `/setup-password` | first localhost password | setup link |
 | GET | `/restart-status` | post-recycle poller | none |
-| GET/POST | `/setup`, `/setup/1..3`, step test/continue | wizard | none (pre-setup) |
+| GET/POST | `/setup`, `/setup/check` | first-run setup, until it is finished | setup link or session |
+| GET | `/setup/status` | setup and services, for scripts | none |
+| GET | `/setup-complete` | waits for the services | session |
+| GET/POST | `/certificate` | KLLDAP certificate card and trust button | session |
 | GET | `/`, `/tree`, `/dir-perms` | tree + panel | session |
 | GET | `/users/search`, `/groups/search` | LDAP suggestions | session |
 | POST | `/apply`, `/acl-apply`, `/cancel-apply` | mutate | session |
@@ -98,4 +134,4 @@ Pane id `admin` (legacy `localStorage` value `apply` is remapped).
 | POST | `/settings/change-password`, maintenance, probes | admin | session |
 | GET | `/client-manifest.json` | public share class list | none |
 
-While setup is incomplete, non-allowlisted routes redirect to the wizard. Session checks use `require_auth` per handler.
+While setup is incomplete, non-allowlisted routes redirect to setup. Session checks use `require_auth` per handler. Requests that change something must come from a page of this WebUI.

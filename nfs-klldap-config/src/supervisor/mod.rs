@@ -25,7 +25,7 @@ use std::thread;
 use std::time::Duration;
 
 use nfs_klldap_config::{
-    compute_startup_step, compute_wizard_step, fingerprint_avahi_dir, fingerprint_exports_dir,
+    compute_wizard_step, fingerprint_avahi_dir, fingerprint_exports_dir,
     fingerprint_identity_artifacts, fingerprint_shares, GaneshaNssEnv,
     ganesha_readiness::{
         build_ganesha_envp, check_ganesha_readiness, filter_proc_environ_keys,
@@ -35,13 +35,13 @@ use nfs_klldap_config::{
     find_nss_wrapper_so, ganesha_sighup_failed, idhelper_socket_path, ldap_bind_configured,
     pgrep_running, pkill_binary, pkill_process,
     probe_client_host, warm_principals_for_startup, warm_principals_nss_ready,
-    install_signal_handlers, is_preconfigured_deployment, is_setup_wizard_complete,
+    install_signal_handlers, is_setup_wizard_complete,
     discover_ganesha_daemon_pid, mark_setup_wizard_complete, plan_from_changes,
     plan_full_recycle, process_is_live,
-    reap_children, resolve_host_nfs_mode, resolve_keytab_path,
-    request_sighup, run_post_generate_hooks, runtime_hostname, runtime_realm, shutdown_requested,
+    reap_children, resolve_host_nfs_mode,
+    request_sighup, run_post_generate_hooks, runtime_hostname, runtime_realm, setup_is_finished, shutdown_requested,
     signal_process_hup, signal_process_term, supervisor_loop_tick,
-    take_full_recycle_requested, take_sighup_requested, webui_setup_url, ConfigError,
+    take_full_recycle_requested, take_sighup_requested, ConfigError,
     GaneshaAction, NfsKlldapConfig,
     ServiceRecyclePlan, SupervisorLoopAction, WebuiAction,
 };
@@ -57,6 +57,9 @@ struct ChildPids {
     pub avahi: Option<u32>,
 }
 
+/// Where the generated ganesha.conf makes the server listen.
+const NFS_PORT: u16 = 2049;
+
 struct Supervisor {
     env: env::SupervisorEnv,
     pids: ChildPids,
@@ -66,10 +69,51 @@ struct Supervisor {
     /// True between start_avahi and stop_avahi. Respawn keys off this, not the
     /// conf flag — toggle flips wait for a recycle (restart-gated contract).
     avahi_managed: bool,
+    /// Running restart-gated modes (applied only at bring-up or SIGUSR1 full
+    /// recycle; preserved across SIGHUP so toggling them in Settings never
+    /// changes live exports before "Restart and apply").
+    running_standalone: bool,
+    running_navahi: bool,
+    /// Set when a SIGHUP reload's post_generate_hook fails after generate
+    /// already wrote new exports on disk (#16); forces export reload on retry.
+    hook_retry_needed: bool,
+    /// True when the service should be running so failed cold spawns can still
+    /// be recovered by check_and_respawn_services.
+    sssd_managed: bool,
+    idhelper_managed: bool,
     /// Last [[shares]] fingerprint for WebUI-only recycle detection.
     last_shares_fingerprint: u64,
     /// Steady-state respawn rate limiter (WI-18, Idle-tick liveness).
     respawn: respawn::RespawnBudget,
+    /// The last start of all services that failed, until one succeeds.
+    failed_start: Option<FailedStart>,
+}
+
+/// Wait this long before starting all services again with the same setup file.
+const START_RETRY: Duration = Duration::from_secs(60);
+
+struct FailedStart {
+    at: std::time::Instant,
+    setup_file: Option<std::time::SystemTime>,
+}
+
+impl FailedStart {
+    fn new(config_path: &Path) -> Self {
+        Self {
+            at: std::time::Instant::now(),
+            setup_file: modified(config_path),
+        }
+    }
+
+    /// Again at once when the setup file has changed, otherwise after a while.
+    fn may_retry(&self, config_path: &Path, now: std::time::Instant) -> bool {
+        modified(config_path) != self.setup_file
+            || now.saturating_duration_since(self.at) >= START_RETRY
+    }
+}
+
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// Fingerprint deltas reported by `regenerate_and_diff`.
@@ -91,8 +135,14 @@ pub fn run_supervisor(config_path: &Path) -> Result<(), String> {
         services_started: false,
         ganesha_managed: false,
         avahi_managed: false,
+        running_standalone: false,
+        running_navahi: false,
+        hook_retry_needed: false,
+        sssd_managed: false,
+        idhelper_managed: false,
         last_shares_fingerprint: 0,
         respawn: respawn::RespawnBudget::default(),
+        failed_start: None,
     };
 
     sup.log_info("=== Starting nfs-klldap-host (Rust supervisor) ===");
@@ -116,13 +166,23 @@ pub fn run_supervisor(config_path: &Path) -> Result<(), String> {
     }
     sup.preflight_checks()?;
     sup.ensure_config_initialized()?;
+    sup.link_uploaded_keytab();
 
-    let bypass = is_preconfigured_deployment(&sup.env.nfs_config, &resolve_keytab_path());
-    if bypass {
+    // The wizard probe drives the first-run path with a complete file on purpose.
+    let finished = !sup.env.supervise_wizard_probe && setup_is_finished(&sup.env.nfs_config);
+    if finished {
         let _ = mark_setup_wizard_complete();
-        sup.log_info("Pre-configured deployment detected — starting full service stack");
-        sup.bring_up_services()?;
+        sup.log_info("Setup is finished — starting all services");
+        if let Err(e) = sup.bring_up_services() {
+            if sup.env.supervise_probe {
+                return Err(e);
+            }
+            sup.services_did_not_start(&e);
+            return sup.supervisor_loop();
+        }
         sup.services_started = true;
+        // In every mode, and before anything below that may take a while.
+        let _ = sup.start_webui();
         let _ = fs::remove_file(env::recycle_marker_path());
         // Gate on post-start readiness (AC1): only declare "Container is ready" after the readiness call returns success (confirmed logged inside).
         let readiness_ok = if !sup.env.host_nfs_mode {
@@ -130,12 +190,8 @@ pub fn run_supervisor(config_path: &Path) -> Result<(), String> {
         } else {
             true
         };
-        // Start watcher + WebUI AFTER readiness gate (watcher log + webui log after confirmed + synthetic krb; fixes pre-readiness start order gap).
         if let Err(e) = services::start_watcher(&mut sup) {
             sup.log_warn(&format!("watcher start skipped/failed ({}); proceeding to ready", e));
-        }
-        if !sup.env.host_nfs_mode {
-            let _ = sup.start_webui();
         }
         if readiness_ok {
             sup.log_info("Container is ready (pre-configured path).");
@@ -144,10 +200,7 @@ pub fn run_supervisor(config_path: &Path) -> Result<(), String> {
         }
     } else {
         sup.start_webui()?;
-        sup.log_info(&format!(
-            "First-run setup required — WebUI wizard at {}",
-            webui_setup_url()
-        ));
+        sup.log_info("Setup is not finished — the WebUI prints the link to open.");
         let _ = fs::remove_file(env::recycle_marker_path());
         if sup.env.supervise_wizard_probe && is_setup_wizard_complete() {
             sup.log_info("Supervise-wizard-probe: posting SIGHUP for bounded loop recycle");
@@ -509,19 +562,28 @@ while :; do :; done
             "Generating derived configuration from {}",
             self.env.nfs_config.display()
         ));
-        let status = Command::new(&self.env.config_bin)
+        let mut gen_cmd = Command::new(&self.env.config_bin);
+        gen_cmd
             .args(["generate", "--config"])
-            .arg(&self.env.nfs_config)
-            .status()
-            .map_err(|e| format!("generate failed: {e}"))?;
+            .arg(&self.env.nfs_config);
+        let status = nfs_klldap_config::proc_run::status_with_timeout(
+            &mut gen_cmd,
+            Duration::from_secs(120),
+        )
+        .map_err(|e| format!("generate failed: {e}"))?;
         if !status.success() {
             return Err("Initial config generation failed".into());
         }
-        self.run_post_generate_hooks()?;
+        let loaded_cfg = NfsKlldapConfig::load(&self.env.nfs_config).ok();
+        self.run_post_generate_hooks_with_cfg(loaded_cfg.as_ref())?;
         self.fix_derived_permissions();
-        self.last_shares_fingerprint = NfsKlldapConfig::load(&self.env.nfs_config)
-            .map(|c| fingerprint_shares(&c))
-            .unwrap_or(0);
+        if let Some(ref cfg) = loaded_cfg {
+            self.running_standalone = cfg.standalone;
+            self.running_navahi = cfg.navahi_discovery;
+            self.last_shares_fingerprint = fingerprint_shares(cfg);
+        } else {
+            self.last_shares_fingerprint = 0;
+        }
         for d in [
             "/var/lib/nfs-klldap",
             "/var/run/nfs-klldap",
@@ -534,13 +596,7 @@ while :; do :; done
             self.log_info("Supervise-probe: derived configs generated; daemon bring-up skipped");
             return Ok(());
         }
-        self.restart_sssd_and_wait();
-        if !nss_pipe_path().exists() {
-            // tolerate in test/harness envs without live LLDAP (for clean cargo test)
-            eprintln!("WARN: SSD NSS pipe did not appear (tolerated for test)");
-            // do not fatal for harness clean runs
-        }
-        self.restart_idhelper_and_wait_bulk();
+        self.restart_identity_services(true, true);
         if self.env.host_nfs_mode {
             self.log_info("HOST_NFS mode: skipping in-container ganesha.nfsd (host NFS server will serve the exports).");
         } else {
@@ -600,16 +656,21 @@ while :; do :; done
             }
             let sighup_pending = take_sighup_requested();
             let full_recycle_pending = take_full_recycle_requested();
-            let wizard_complete = is_setup_wizard_complete();
+            if sighup_pending || full_recycle_pending {
+                // Someone asked for it, so don't wait for the retry time.
+                self.failed_start = None;
+            }
             // The startup step drives BringUp only while services are down; once
-            // up, supervisor_loop_tick ignores it. Skip the expensive probe
-            // (getent + nc + ldapsearch every tick) in the steady state.
-            let step = if self.services_started {
-                nfs_klldap_config::StartupStep::Ready
+            // up, supervisor_loop_tick ignores it. It reads the setup file and
+            // nothing else: no tick ever waits for the directory.
+            let (wizard_complete, step) = if self.services_started {
+                (true, nfs_klldap_config::StartupStep::Ready)
             } else if self.env.supervise_probe {
-                compute_wizard_step(&self.env.nfs_config)
+                (is_setup_wizard_complete(), compute_wizard_step(&self.env.nfs_config))
+            } else if setup_is_finished(&self.env.nfs_config) {
+                (true, nfs_klldap_config::StartupStep::Ready)
             } else {
-                compute_startup_step(&self.env.nfs_config)
+                (false, compute_wizard_step(&self.env.nfs_config))
             };
             let (action, _) = supervisor_loop_tick(
                 self.services_started,
@@ -650,10 +711,20 @@ while :; do :; done
                         )),
                     }
                 }
+                SupervisorLoopAction::BringUpServices
+                    if self.failed_start.as_ref().is_some_and(|f| {
+                        !f.may_retry(&self.env.nfs_config, std::time::Instant::now())
+                    }) =>
+                {
+                    self.check_and_respawn_services();
+                }
                 SupervisorLoopAction::BringUpServices => {
                     let _ = mark_setup_wizard_complete();
-                    self.log_info("Setup wizard complete — bringing up services");
-                    if self.bring_up_services().is_ok() {
+                    self.log_info("Setup is finished — starting all services");
+                    if let Err(e) = self.bring_up_services() {
+                        self.services_did_not_start(&e);
+                    } else {
+                        self.failed_start = None;
                         self.services_started = true;
                         let _ = services::start_watcher(self);
                         // Gate on readiness for ganesha case (AC1) before final ready declaration.
@@ -668,7 +739,7 @@ while :; do :; done
                         // redirects to /login the moment the marker appears, so
                         // touching it earlier sends the user to the old, about-
                         // to-be-killed process (handle_sighup orders it the same).
-                        self.touch_recycle_marker();
+                        self.touch_recycle_marker("restart");
                         if readiness_ok {
                             self.log_info("Container is ready.");
                         } else {
@@ -702,11 +773,12 @@ while :; do :; done
         reap_children();
         self.refresh_tracked_ganesha_pid();
         self.log_info("SIGHUP received — reloading configuration...");
-        let changes = self.regenerate_and_diff()?;
+        let changes = self.regenerate_and_diff(self.services_started)?;
         // A cold HUP has nothing running to reload gracefully: fall back to the
         // full plan so an external HUP racing bring-up still starts every
         // service (the pre-scoped-plan behavior).
-        let plan = if self.services_started {
+        let was_started = self.services_started;
+        let plan = if was_started {
             plan_from_changes(
                 changes.exports_changed,
                 changes.identity_changed,
@@ -723,7 +795,7 @@ while :; do :; done
         if changes.avahi_changed && !plan.restart_avahi {
             self.reload_avahi_services();
         }
-        self.finish_recycle();
+        self.finish_recycle(if was_started { "reload" } else { "restart" });
         Ok(())
     }
 
@@ -737,15 +809,21 @@ while :; do :; done
         self.log_info("SIGUSR1 received — forced full service recycle...");
         // Deltas are still computed and logged for observability; the forced
         // plan applies either way.
-        self.regenerate_and_diff()?;
+        self.regenerate_and_diff(false)?;
         let plan = plan_full_recycle(self.env.host_nfs_mode);
         self.execute_recycle_plan(plan);
-        self.finish_recycle();
+        self.finish_recycle("restart");
         Ok(())
     }
 
     /// Regenerates all derived config and reports which fingerprints moved.
-    fn regenerate_and_diff(&mut self) -> Result<FingerprintChanges, String> {
+    /// When `preserve_running_mode` is true (SIGHUP on a live stack), passes
+    /// the running standalone/navahi flags so toggling them on disk stays
+    /// restart-gated until SIGUSR1 full recycle.
+    fn regenerate_and_diff(
+        &mut self,
+        preserve_running_mode: bool,
+    ) -> Result<FingerprintChanges, String> {
         let exports_fp_before = fingerprint_exports_dir(&self.env.exports_dir);
         let identity_fp_before = fingerprint_identity_artifacts(
             &self.env.sssd_conf,
@@ -757,10 +835,25 @@ while :; do :; done
         // Ceiling, not a courtesy: generate write-probes every ACL share, and
         // a stalled mount inside it would otherwise park THIS loop — no
         // future SIGHUP/SIGUSR1 would ever be serviced again.
+        let mut gen_cmd = Command::new(&self.env.config_bin);
+        gen_cmd
+            .args(["generate", "--config"])
+            .arg(&self.env.nfs_config);
+        if preserve_running_mode {
+            gen_cmd.env(
+                "NFS_KLLDAP_EFFECTIVE_STANDALONE",
+                if self.running_standalone { "1" } else { "0" },
+            );
+            gen_cmd.env(
+                "NFS_KLLDAP_EFFECTIVE_NAVAHI",
+                if self.running_navahi { "1" } else { "0" },
+            );
+        } else {
+            gen_cmd.env_remove("NFS_KLLDAP_EFFECTIVE_STANDALONE");
+            gen_cmd.env_remove("NFS_KLLDAP_EFFECTIVE_NAVAHI");
+        }
         let status = nfs_klldap_config::proc_run::status_with_timeout(
-            Command::new(&self.env.config_bin)
-                .args(["generate", "--config"])
-                .arg(&self.env.nfs_config),
+            &mut gen_cmd,
             std::time::Duration::from_secs(120),
         )
         .map_err(|e| format!("generate on reload failed: {e}"))?;
@@ -768,7 +861,14 @@ while :; do :; done
             self.log_error("Config generator failed during reload");
             return Err("config generate failed".into());
         }
-        self.run_post_generate_hooks()?;
+        let loaded = NfsKlldapConfig::load(&self.env.nfs_config).ok();
+        if let Err(e) = self.run_post_generate_hooks_with_cfg(loaded.as_ref()) {
+            // Exports were already written on disk; remember to retry exports
+            // apply once the hook succeeds (#16).
+            self.hook_retry_needed = true;
+            return Err(e);
+        }
+        let retry_exports = std::mem::take(&mut self.hook_retry_needed);
         self.fix_derived_permissions();
         self.env.host_nfs_mode = resolve_host_nfs_mode(&self.env.nfs_config);
         let exports_fp_after = fingerprint_exports_dir(&self.env.exports_dir);
@@ -777,11 +877,18 @@ while :; do :; done
             &self.env.krb5_conf,
             &self.env.idmap_conf,
         );
-        let exports_changed = exports_fp_before != exports_fp_after;
+        let exports_changed = retry_exports || exports_fp_before != exports_fp_after;
         let identity_changed = identity_fp_before != identity_fp_after;
         let avahi_changed = avahi_fp_before != fingerprint_avahi_dir(&self.env.avahi_services_dir);
-        let shares_fp_after = NfsKlldapConfig::load(&self.env.nfs_config)
-            .map(|c| fingerprint_shares(&c))
+        if !preserve_running_mode {
+            if let Some(ref cfg) = loaded {
+                self.running_standalone = cfg.standalone;
+                self.running_navahi = cfg.navahi_discovery;
+            }
+        }
+        let shares_fp_after = loaded
+            .as_ref()
+            .map(fingerprint_shares)
             .unwrap_or(shares_fp_before);
         let shares_changed = shares_fp_before != shares_fp_after;
         self.last_shares_fingerprint = shares_fp_after;
@@ -807,25 +914,31 @@ while :; do :; done
 
     /// Shared recycle epilogue: completion log (greped by tests and operators),
     /// first-recycle bootstrap, and the marker the restarting page polls.
-    fn finish_recycle(&mut self) {
+    fn finish_recycle(&mut self, kind: &str) {
         self.log_info("Services recycled after config apply.");
         if !self.services_started {
             self.services_started = true;
             let _ = services::start_watcher(self);
         }
-        self.touch_recycle_marker();
+        self.touch_recycle_marker(kind);
     }
 
-    /// Signals the WebUI poller when core services are up.
-    fn touch_recycle_marker(&self) {
+    /// Signals the WebUI poller ("reload" for SIGHUP, "restart" for full restart).
+    /// A reload never replaces "restart": the page that waits for the restart may
+    /// not have looked yet. The WebUI removes the marker when it asks for more.
+    fn touch_recycle_marker(&self, kind: &str) {
+        let marker = env::recycle_marker_path();
+        if kind == "reload" && fs::read_to_string(&marker).is_ok_and(|s| s.trim() == "restart") {
+            return;
+        }
         if let Ok(mut f) = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(env::recycle_marker_path())
+            .open(marker)
         {
             use std::io::Write;
-            let _ = writeln!(f, "ok");
+            let _ = writeln!(f, "{kind}");
         }
     }
 
@@ -866,16 +979,31 @@ while :; do :; done
         if self.env.ganesha_conf.is_file() {
             chmod_file(&self.env.ganesha_conf, 0o644);
         }
-        let _ = Command::new("chmod")
-            .args(["-R", "a+rX"])
-            .arg(&self.env.exports_dir)
-            .status();
+        let mut chmod_cmd = Command::new("chmod");
+        chmod_cmd.args(["-R", "a+rX"]).arg(&self.env.exports_dir);
+        let _ = nfs_klldap_config::proc_run::status_with_timeout(
+            &mut chmod_cmd,
+            Duration::from_secs(30),
+        );
     }
 
     fn run_post_generate_hooks(&self) -> Result<(), String> {
         let cfg = NfsKlldapConfig::load(&self.env.nfs_config)
             .map_err(|e| format!("post_generate_hook: config load failed: {e}"))?;
-        run_post_generate_hooks(&cfg).map_err(|e| match e {
+        self.run_post_generate_hooks_with_cfg(Some(&cfg))
+    }
+
+    fn run_post_generate_hooks_with_cfg(&self, cfg: Option<&NfsKlldapConfig>) -> Result<(), String> {
+        let loaded;
+        let cfg = match cfg {
+            Some(c) => c,
+            None => {
+                loaded = NfsKlldapConfig::load(&self.env.nfs_config)
+                    .map_err(|e| format!("post_generate_hook: config load failed: {e}"))?;
+                &loaded
+            }
+        };
+        run_post_generate_hooks(cfg).map_err(|e| match e {
             ConfigError::Validation(msg) => msg,
             other => other.to_string(),
         })
@@ -927,8 +1055,15 @@ while :; do :; done
             // full bring-up to have happened.
             "webui" => dead(self.pids.webui),
             "watcher" => self.services_started && dead(self.pids.watcher),
-            "sssd" => self.services_started && dead(self.pids.sssd),
-            "idhelper" => self.services_started && dead(self.pids.idhelper),
+            "sssd" => {
+                self.services_started
+                    && (dead(self.pids.sssd) || (self.sssd_managed && self.pids.sssd.is_none()))
+            }
+            "idhelper" => {
+                self.services_started
+                    && (dead(self.pids.idhelper)
+                        || (self.idhelper_managed && self.pids.idhelper.is_none()))
+            }
             "dbus" => self.services_started && dead(self.pids.dbus),
             "ganesha" => {
                 self.ganesha_managed
@@ -976,20 +1111,39 @@ while :; do :; done
     }
 
     /// Copytruncate the three runtime logs at the size cap (0 = disabled).
+    /// Offloaded onto a short-lived thread so copying up to 64 MiB never
+    /// blocks PID 1 signal handling or child reaping.
     fn rotate_runtime_logs(&mut self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ROTATING: AtomicBool = AtomicBool::new(false);
         let cap = self.env.log_rotate_max_bytes;
+        if cap == 0 || ROTATING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let json = self.env.log_format_json;
         let webui_log = std::env::var("NFS_KLLDAP_WEBUI_LOG")
             .unwrap_or_else(|_| "/var/log/webui.log".to_string());
-        for log in ["/var/log/ganesha.log", "/var/log/idhelper.log", webui_log.as_str()] {
-            match logrotate::rotate_if_oversized(Path::new(log), cap) {
-                Ok(true) => self.log_info(&format!(
-                    "rotated {log} at the {}MB cap (one .1 generation kept)",
-                    cap / (1024 * 1024)
-                )),
-                Ok(false) => {}
-                Err(e) => self.log_warn(&format!("log rotation failed for {log}: {e}")),
+        thread::spawn(move || {
+            for log in [
+                "/var/log/ganesha.log".to_string(),
+                "/var/log/idhelper.log".to_string(),
+                webui_log,
+            ] {
+                match logrotate::rotate_if_oversized(Path::new(&log), cap) {
+                    Ok(true) => log_line(
+                        "INFO",
+                        &format!(
+                            "rotated {log} at the {}MB cap (one .1 generation kept)",
+                            cap / (1024 * 1024)
+                        ),
+                        json,
+                    ),
+                    Ok(false) => {}
+                    Err(e) => log_line("WARN", &format!("log rotation failed for {log}: {e}"), json),
+                }
             }
-        }
+            ROTATING.store(false, Ordering::Release);
+        });
     }
 
     /// Drop a dead tracked launcher/daemon pid (never pgrep on refresh).
@@ -1060,7 +1214,8 @@ while :; do :; done
             idhelper_bin: self.env.idhelper_bin.clone(),
             idhelper_socket: idhelper_socket_path(),
             nss_wrapper_so: self.env.nss_wrapper_so.clone(),
-            use_nss_wrapper: self.env.use_nss_wrapper,
+            // The wrapper serves files that only the id helper writes.
+            use_nss_wrapper: self.env.use_nss_wrapper && !self.standalone(),
         }
     }
 
@@ -1140,12 +1295,7 @@ while :; do :; done
             }
         }
 
-        if plan.restart_sssd {
-            self.restart_sssd_and_wait();
-        }
-        if plan.restart_idhelper {
-            self.restart_idhelper_and_wait_bulk();
-        }
+        self.restart_identity_services(plan.restart_sssd, plan.restart_idhelper);
 
         if !self.env.host_nfs_mode
             && plan.ganesha == GaneshaAction::StopStart
@@ -1217,6 +1367,78 @@ while :; do :; done
         }
     }
 
+    /// True when this host runs without a directory: users and groups are
+    /// plain numbers, and SSSD and the id helper have nothing to do.
+    /// Once services have started, returns the running (restart-gated) mode
+    /// so an unapplied edit to `standalone` in nfs-klldap.conf cannot drift
+    /// live services before 'Restart and apply' (#29).
+    fn standalone(&self) -> bool {
+        if self.services_started {
+            self.running_standalone
+        } else {
+            NfsKlldapConfig::load(&self.env.nfs_config).is_ok_and(|cfg| cfg.standalone)
+        }
+    }
+
+    /// Brings SSSD and the id helper in line with the running mode, or stops
+    /// them (and cleans up lingering children + idhelper.sock) in standalone.
+    fn restart_identity_services(&mut self, sssd: bool, idhelper: bool) {
+        if self.standalone() {
+            if sssd {
+                self.sssd_managed = false;
+                self.log_info("No directory in use — users and groups are plain numbers");
+                if let Some(pid) = self.pids.sssd.take() {
+                    signal_process_term(pid);
+                }
+                pkill_process("-TERM", "sssd");
+            }
+            if idhelper {
+                self.idhelper_managed = false;
+                if let Some(pid) = self.pids.idhelper.take() {
+                    signal_process_term(pid);
+                }
+                pkill_binary("-TERM", &self.env.idhelper_bin);
+                let _ = fs::remove_file(idhelper_socket_path());
+            }
+            return;
+        }
+        if sssd {
+            self.restart_sssd_and_wait();
+        }
+        if idhelper {
+            self.restart_idhelper_and_wait_bulk();
+        }
+    }
+
+    /// Keeps the WebUI up when the services can't start, because that is where
+    /// the cause gets fixed.
+    fn services_did_not_start(&mut self, why: &str) {
+        if shutdown_requested() {
+            return;
+        }
+        self.log_error(&format!(
+            "The services could not start: {why}. The lines above say more. The WebUI stays \
+             open. Fix the setup there; the services start by themselves after the next save."
+        ));
+        let first = self.failed_start.is_none();
+        self.failed_start = Some(FailedStart::new(&self.env.nfs_config));
+        if first {
+            if let Err(e) = self.start_webui() {
+                self.log_error(&format!("The WebUI could not start: {e}"));
+            }
+            self.touch_recycle_marker("restart");
+        }
+    }
+
+    fn link_uploaded_keytab(&self) {
+        let system = nfs_klldap_config::resolve_keytab_path();
+        match nfs_klldap_config::use_uploaded_keytab(&self.env.nfs_config, &system) {
+            Ok(true) => self.log_info("Using the keytab that was uploaded in the WebUI"),
+            Ok(false) => {}
+            Err(e) => self.log_warn(&format!("uploaded keytab not usable at {}: {e}", system.display())),
+        }
+    }
+
     fn wait_for_idhelper_socket(&self) -> bool {
         let sock = idhelper_socket_path();
         // Probe / test-persistent modes never run a real idhelper daemon — one
@@ -1234,6 +1456,9 @@ while :; do :; done
             30
         };
         for _ in 0..attempts {
+            if shutdown_requested() {
+                return false;
+            }
             if Path::new(&sock).exists() {
                 return true;
             }
@@ -1246,25 +1471,31 @@ while :; do :; done
     }
 
     fn navahi_enabled(&self) -> bool {
-        NfsKlldapConfig::load(&self.env.nfs_config)
-            .map(|cfg| cfg.navahi_discovery)
-            .unwrap_or(false)
+        if self.services_started {
+            self.running_navahi
+        } else {
+            NfsKlldapConfig::load(&self.env.nfs_config)
+                .map(|cfg| cfg.navahi_discovery)
+                .unwrap_or(false)
+        }
     }
 
-    fn krb5_shares_enabled(&self) -> bool {
-        NfsKlldapConfig::load(&self.env.nfs_config)
-            .map(|cfg| {
-                cfg.shares.iter().any(|s| {
-                    s.security
-                        .as_deref()
-                        .unwrap_or(&cfg.ganesha.default_security)
-                        .starts_with("krb5")
-                })
+    fn krb5_shares_enabled(cfg: Option<&NfsKlldapConfig>) -> bool {
+        cfg.map(|cfg| {
+            cfg.shares.iter().any(|s| {
+                s.security
+                    .as_deref()
+                    .unwrap_or(cfg.effective_default_security())
+                    .starts_with("krb5")
             })
-            .unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
-    fn warm_identity_principals_before_ganesha(&self) -> bool {
+    /// Gives known principals a chance to resolve before Ganesha asks for them,
+    /// because it remembers a failed lookup for a minute. Never a condition for
+    /// starting: with the directory down the shares still come up.
+    fn warm_identity_principals_before_ganesha(&self) {
         if self.env.supervise_probe
             || self.env.supervise_wizard_probe
             || self.env.supervise_loop_probe
@@ -1276,18 +1507,16 @@ while :; do :; done
             || std::env::var("NFS_KLLDAP_TEST_PERSISTENT").is_ok()
             || std::env::var("NFS_KLLDAP_SKIP_PRINCIPAL_WARM").is_ok()
         {
-            return true;
+            return;
         }
         let cfg = NfsKlldapConfig::load(&self.env.nfs_config).ok();
-        if self.krb5_shares_enabled() {
+        if Self::krb5_shares_enabled(cfg.as_ref()) {
             if let Some(ref c) = cfg {
-                if !ldap_bind_configured(c)
-                    && std::env::var("NFS_KLLDAP_ALLOW_LDAP_DEGRADED").is_err()
-                {
+                if !ldap_bind_configured(c) {
                     self.log_warn(
-                        "ldap-bind:missing — krb5 shares need LDAP bind creds (set NFS_KLLDAP_ALLOW_LDAP_DEGRADED=1 to override)",
+                        "ldap-bind:missing — Kerberos shares need the directory account. Enter it in Settings",
                     );
-                    return false;
+                    return;
                 }
             }
             if let Some(ref c) = cfg {
@@ -1310,6 +1539,9 @@ while :; do :; done
         ));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
+            if shutdown_requested() {
+                return;
+            }
             for p in &principals {
                 let _ = probe_socket_grps(p, &sock);
                 let _ = probe_socket_grouplist(p, &sock);
@@ -1317,15 +1549,38 @@ while :; do :; done
             let (ok, fails) = warm_principals_nss_ready(&principals, &env, &sock);
             if ok {
                 self.log_info("principal-warm:complete");
-                return true;
+                return;
             }
             if !fails.is_empty() {
                 self.log_info(&format!("principal-warm:retry {:?}", fails));
             }
             thread::sleep(Duration::from_millis(500));
         }
-        self.log_warn("principal-warm:incomplete after timeout");
-        std::env::var("NFS_KLLDAP_ALLOW_LDAP_DEGRADED").is_ok()
+        self.log_warn(
+            "principal-warm:incomplete — the directory did not answer in time. Starting the shares anyway; names follow once it answers",
+        );
+    }
+
+    /// Readiness without a directory: there are no names to resolve, so the
+    /// NFS port answering is the whole question.
+    fn wait_for_nfs_port(&mut self) -> bool {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], NFS_PORT));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            if shutdown_requested() {
+                return false;
+            }
+            self.refresh_tracked_ganesha_pid();
+            if self.pids.ganesha.is_some_and(process_is_live)
+                && std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok()
+            {
+                self.log_info("Ganesha readiness confirmed: the NFS port answers");
+                return true;
+            }
+            thread::sleep(Duration::from_millis(350));
+        }
+        self.log_warn("The NFS port did not answer within 20 seconds — see /var/log/ganesha.log");
+        false
     }
 
     fn build_ganesha_envp(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
@@ -1349,6 +1604,9 @@ while :; do :; done
             self.log_info("Ganesha readiness confirmed (probe/test mode, full exercise skipped)");
             self.log_info("synthetic krb principal getpwuid_r/getgrouplist test: no my_getgrouplist_alloc WARN (clean) [probe mode]");
             return true; // probe modes consider ready without full exercise
+        }
+        if self.standalone() {
+            return self.wait_for_nfs_port();
         }
         let envp = self.build_ganesha_envp();
         let cfg = NfsKlldapConfig::load(&self.env.nfs_config).ok();
@@ -1394,6 +1652,9 @@ while :; do :; done
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while std::time::Instant::now() < deadline {
+            if shutdown_requested() {
+                return false;
+            }
             let report = check_ganesha_readiness(
                 self.pids.ganesha,
                 &envp,
@@ -1401,69 +1662,32 @@ while :; do :; done
                 &glog,
                 &sock,
             );
-            if let Some(root_g) = probe_id_g_under_env("root", &envp) {
-                self.log_info(&format!(
-                    "readiness root id -G (under daemon env): {}",
-                    root_g
-                        .iter()
-                        .map(|g| g.to_string())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ));
-            }
-            if let Some(sample) = sample.as_deref() {
-                if let Some(sample_g) = probe_id_g_under_env(sample, &envp) {
-                    self.log_info(&format!(
-                        "readiness {} id -G (under daemon env): {}",
-                        sample,
-                        sample_g
-                            .iter()
-                            .map(|g| g.to_string())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ));
-                }
-            }
-            if let Some(sample_short) = sample_short.as_deref() {
-                if let Some(short_g) = probe_id_g_under_env(sample_short, &envp) {
-                    self.log_info(&format!(
-                        "readiness short pw_name {} id -G (under daemon env): {}",
-                        sample_short,
-                        short_g
-                            .iter()
-                            .map(|g| g.to_string())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ));
-                }
-            }
-            if let Some(pid) = self.pids.ganesha {
-                if let Some(root_seen) = probe_ganesha_process_groups(pid, "root") {
-                    self.log_info(&format!(
-                        "readiness ganesha-seen root id -G (proc/{pid}/environ): {}",
-                        root_seen.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
-                    ));
-                }
-                if let Some(sample) = sample.as_deref() {
-                    if let Some(sample_seen) = probe_ganesha_process_groups(pid, sample) {
-                        self.log_info(&format!(
-                            "readiness ganesha-seen {} id -G (proc/{pid}/environ): {}",
-                            sample,
-                            sample_seen.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
-                        ));
-                    }
-                }
-                if let Some(sample_short) = sample_short.as_deref() {
-                    if let Some(short_seen) = probe_ganesha_process_groups(pid, sample_short) {
-                        self.log_info(&format!(
-                            "readiness ganesha-seen short pw_name {} id -G (proc/{pid}/environ): {}",
-                            sample_short,
-                            short_seen.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
-                        ));
-                    }
-                }
-            }
             if report.is_ready() {
+                // Log detailed id -G diagnostics once on readiness rather than
+                // spawning 6 extra subprocesses on every 350ms poll tick.
+                if let Some(root_g) = probe_id_g_under_env("root", &envp) {
+                    self.log_info(&format!(
+                        "readiness root id -G (under daemon env): {}",
+                        root_g.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
+                    ));
+                }
+                if let Some(sample_p) = sample.as_deref() {
+                    if let Some(sample_g) = probe_id_g_under_env(sample_p, &envp) {
+                        self.log_info(&format!(
+                            "readiness {} id -G (under daemon env): {}",
+                            sample_p,
+                            sample_g.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
+                        ));
+                    }
+                }
+                if let Some(pid) = self.pids.ganesha {
+                    if let Some(root_seen) = probe_ganesha_process_groups(pid, "root") {
+                        self.log_info(&format!(
+                            "readiness ganesha-seen root id -G (proc/{pid}/environ): {}",
+                            root_seen.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(" ")
+                        ));
+                    }
+                }
                 match (sample.as_deref(), sample_short.as_deref()) {
                     (Some(sample), Some(sample_short)) => self.log_info(&format!(
                         "Ganesha readiness confirmed: root+short({sample_short}) getgrouplist+grps+gl ok, sample({sample}) getgrouplist+grps+gl ok",
@@ -1550,6 +1774,7 @@ while :; do :; done
     }
 
     fn restart_sssd_and_wait(&mut self) {
+        self.sssd_managed = true;
         if let Some(pid) = self.pids.sssd {
             signal_process_term(pid);
         }
@@ -1561,8 +1786,12 @@ while :; do :; done
         if let Ok(level) = std::env::var("SSSD_DEBUG_LEVEL") {
             cmd.args(["-d", &level]);
         }
-        if let Ok(child) = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-            self.pids.sssd = Some(child.id());
+        match cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(child) => self.pids.sssd = Some(child.id()),
+            Err(e) => {
+                self.pids.sssd = None;
+                self.log_warn(&format!("SSSD spawn failed: {e}"));
+            }
         }
         self.log_info("Waiting for SSSD NSS responder...");
         let pipe = nss_pipe_path();
@@ -1573,6 +1802,9 @@ while :; do :; done
             60
         };
         for _ in 0..attempts {
+            if shutdown_requested() {
+                return;
+            }
             if pipe.exists() {
                 self.log_info("SSSD ready");
                 return;
@@ -1615,6 +1847,7 @@ while :; do :; done
     }
 
     fn restart_idhelper_and_wait_bulk(&mut self) {
+        self.idhelper_managed = true;
         self.refresh_idhelper_preresolve();
         if let Some(pid) = self.pids.idhelper {
             signal_process_term(pid);
@@ -1625,6 +1858,10 @@ while :; do :; done
         self.log_info("Starting nfs-klldap-idhelper...");
         let mut cmd = Command::new(&self.env.idhelper_bin);
         cmd.arg("daemon")
+            .env(
+                "NFS_KLLDAP_EFFECTIVE_STANDALONE",
+                if self.standalone() { "1" } else { "0" },
+            )
             .env("NSS_EXTRAUSERS_PASSWD", &self.env.extrausers_passwd)
             .env("NSS_EXTRAUSERS_GROUP", &self.env.extrausers_group);
         match OpenOptions::new()
@@ -1644,8 +1881,12 @@ while :; do :; done
                 cmd.stdout(Stdio::null()).stderr(Stdio::null());
             }
         }
-        if let Ok(child) = cmd.spawn() {
-            self.pids.idhelper = Some(child.id());
+        match cmd.spawn() {
+            Ok(child) => self.pids.idhelper = Some(child.id()),
+            Err(e) => {
+                self.pids.idhelper = None;
+                self.log_warn(&format!("idhelper spawn failed: {e}"));
+            }
         }
         // Wait on the configured NSS path (tests set NSS_PASSWD under tmp/), not
         // a hard-coded /var/lib/nfs-klldap path that may be unwritable or unused.
@@ -1656,6 +1897,9 @@ while :; do :; done
             60
         };
         for _ in 0..attempts {
+            if shutdown_requested() {
+                return;
+            }
             // Marker-free: wait only for consistent full snapshot root entry (idempotent always-run seed)
             if let Ok(content) = fs::read_to_string(&nss) {
                 if content.lines().any(|l| {
@@ -1680,9 +1924,12 @@ while :; do :; done
             && !pgrep_running("rpcbind")
         {
             self.log_info("Starting rpcbind...");
-            let _ = Command::new("rpcbind").arg("-w").status();
+            let mut rb = Command::new("rpcbind");
+            rb.arg("-w");
+            let _ = nfs_klldap_config::proc_run::status_with_timeout(&mut rb, Duration::from_secs(5));
             if !pgrep_running("rpcbind") {
-                let _ = Command::new("rpcbind").status();
+                let mut rb2 = Command::new("rpcbind");
+                let _ = nfs_klldap_config::proc_run::status_with_timeout(&mut rb2, Duration::from_secs(5));
             }
         }
         let _ = fs::create_dir_all("/run/dbus");
@@ -1700,21 +1947,25 @@ while :; do :; done
             }
         }
         for _ in 0..50 {
-            if Path::new("/run/dbus/system_bus_socket").exists()
-                && Command::new("dbus-send")
-                    .args([
-                        "--system",
-                        "--print-reply",
-                        "--dest=org.freedesktop.DBus",
-                        "/org/freedesktop/DBus",
-                        "org.freedesktop.DBus.ListNames",
-                    ])
-                    .output()
+            if shutdown_requested() {
+                return;
+            }
+            if Path::new("/run/dbus/system_bus_socket").exists() {
+                let mut dbus_cmd = Command::new("dbus-send");
+                dbus_cmd.args([
+                    "--system",
+                    "--print-reply",
+                    "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus.ListNames",
+                ]);
+                if nfs_klldap_config::proc_run::run_with_timeout(&mut dbus_cmd, Duration::from_secs(5))
                     .map(|o| o.status.success())
                     .unwrap_or(false)
-            {
-                self.log_info("D-Bus system bus is ready");
-                return;
+                {
+                    self.log_info("D-Bus system bus is ready");
+                    return;
+                }
             }
             thread::sleep(Duration::from_millis(200));
         }
@@ -1781,4 +2032,23 @@ pub(crate) fn resolve_nss_wrapper_so() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/usr/lib/x86_64-linux-gnu/libnss_wrapper.so"))
 }
 
+#[cfg(test)]
+mod failed_start_tests {
+    use super::*;
 
+    #[test]
+    fn a_failed_start_is_tried_again_after_a_save_or_a_while() {
+        let tmp = tempfile::tempdir().unwrap();
+        let setup_file = tmp.path().join("nfs-klldap.conf");
+        fs::write(&setup_file, "a = 1\n").unwrap();
+        let failed = FailedStart::new(&setup_file);
+        assert!(!failed.may_retry(&setup_file, failed.at));
+        assert!(!failed.may_retry(&setup_file, failed.at + START_RETRY / 2));
+        assert!(failed.may_retry(&setup_file, failed.at + START_RETRY));
+
+        let saved = OpenOptions::new().write(true).open(&setup_file).unwrap();
+        let earlier = std::time::SystemTime::now() - Duration::from_secs(3600);
+        saved.set_modified(earlier).unwrap();
+        assert!(failed.may_retry(&setup_file, failed.at), "the setup file was saved");
+    }
+}

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -213,16 +213,28 @@ pub fn resolve_nss_sss_so() -> Option<PathBuf> {
     None
 }
 
-/// Scan ganesha.log for `my_getgrouplist_alloc` WARN/failed lines (full file.
+/// Reads bytes from `from_offset` to EOF without slicing UTF-8 on an arbitrary
+/// byte offset or loading the entire 64 MiB log when only the tail is needed.
+fn read_log_tail(path: &str, from_offset: u64) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if from_offset > 0 {
+        if from_offset == len {
+            return Some(String::new());
+        }
+        if from_offset < len {
+            file.seek(SeekFrom::Start(from_offset)).ok()?;
+        }
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Scan ganesha.log for `my_getgrouplist_alloc` WARN/failed lines (from offset).
 pub(crate) fn ganesha_log_has_getgrouplist_warn(ganesha_log_path: &str, from_offset: u64) -> bool {
-    let Ok(content) = std::fs::read_to_string(ganesha_log_path) else {
+    let Some(tail) = read_log_tail(ganesha_log_path, from_offset) else {
         return false;
-    };
-    // Offset exactly at EOF means no new data: scan nothing, not everything.
-    let tail = if from_offset > 0 && (from_offset as usize) <= content.len() {
-        &content[from_offset as usize..]
-    } else {
-        content.as_str()
     };
     tail.lines().any(|ln| {
         let low = ln.to_ascii_lowercase();
@@ -241,14 +253,8 @@ pub(crate) fn check_synthetic_krb_log_clean(ganesha_log_path: &str) -> bool {
 /// live RPCSEC_GSS request; under GSS the fallback strips all supplementary
 /// groups, so they are the primary group-resolution failure signature.
 pub(crate) fn ganesha_log_has_managed_gids_failure(ganesha_log_path: &str, from_offset: u64) -> bool {
-    let Ok(content) = std::fs::read_to_string(ganesha_log_path) else {
+    let Some(tail) = read_log_tail(ganesha_log_path, from_offset) else {
         return false;
-    };
-    // Offset exactly at EOF means no new data: scan nothing, not everything.
-    let tail = if from_offset > 0 && (from_offset as usize) <= content.len() {
-        &content[from_offset as usize..]
-    } else {
-        content.as_str()
     };
     tail.lines().any(|ln| {
         let low = ln.to_ascii_lowercase();

@@ -68,7 +68,6 @@ fn limited_fs_opts_suffix(caps: &FsCapabilities) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PosixOnlyPolicy {
     pub fs_warning: String,
-    pub settings_ui_warning: String,
     pub staging_recommended: bool,
 }
 
@@ -91,17 +90,8 @@ impl PosixOnlyPolicy {
             opts = opts,
             mg = eff.manage_gids,
         );
-        let settings_ui_warning = format!(
-            "share \"{share_name}\": {fstype}{opts} limited filesystem — NOACL (enable_acl={enable_acl}, manage_gids={manage_gids})",
-            share_name = share_name,
-            fstype = caps.fstype,
-            opts = opts,
-            enable_acl = eff.enable_acl,
-            manage_gids = eff.manage_gids,
-        );
         Some(PosixOnlyPolicy {
             fs_warning,
-            settings_ui_warning,
             staging_recommended,
         })
     }
@@ -124,23 +114,18 @@ pub fn limited_fs_warning(share: &Share, caps: &FsCapabilities) -> String {
         })
 }
 
-/// Shorter limited-FS line for the WebUI System Settings share badge.
-pub fn limited_fs_warning_settings_ui(
-    share_name: &str,
-    caps: &FsCapabilities,
-    eff: &EffectiveShareFlags,
-) -> String {
-    PosixOnlyPolicy::for_share(share_name, caps, eff)
-        .map(|p| p.settings_ui_warning)
-        .unwrap_or_else(|| {
-            let opts = limited_fs_opts_suffix(caps);
-            format!(
-                "share \"{share_name}\": {fstype}{opts} limited filesystem",
-                share_name = share_name,
-                fstype = caps.fstype,
-                opts = opts
-            )
-        })
+/// The same for the WebUI, in plain words: what will not work, and what to do.
+pub fn limited_fs_warning_settings_ui(caps: &FsCapabilities) -> String {
+    if caps.mount_options.iter().any(|o| o.eq_ignore_ascii_case("noacl")) {
+        return "This folder is on a disk mounted with the option \"noacl\". Computers will \
+                probably not be able to open this share. Mount the disk without that option."
+            .to_string();
+    }
+    format!(
+        "This folder is on a disk with the {} format. Computers cannot open shares on such a \
+         disk. Use a folder on an ext4 or btrfs disk instead.",
+        caps.fstype
+    )
 }
 
 /// Serve-path caps from a shared snapshot; unreadable mountinfo stays lenient.
@@ -215,8 +200,7 @@ pub fn share_fs_warning_message_snapshot(
     if caps.acl_capable {
         None
     } else {
-        let eff = compute_effective_flags(share, &caps);
-        Some(limited_fs_warning_settings_ui(&share.name, &caps, &eff))
+        Some(limited_fs_warning_settings_ui(&caps))
     }
 }
 
@@ -320,9 +304,7 @@ mod tests {
         cfg.validate_and_derive().expect("valid");
         let msg = share_fs_warning_message_with_mountinfo(&cfg, &cfg.shares[0], Some(&mountinfo))
             .expect("limited fixture must yield warning");
-        assert!(msg.contains("limited filesystem"));
-        assert!(msg.contains("enable_acl=false"));
-        assert!(msg.contains("NOACL mode") || msg.contains("limited filesystem"));
+        assert!(msg.contains("\"noacl\""), "{msg}");
         assert!(share_fs_warning_message(&cfg, &cfg.shares[0]).is_none());
         assert!(share_fs_acl_limited_with_mountinfo(
             &cfg,
@@ -402,8 +384,25 @@ mod tests {
         assert!(policy.fs_warning.contains("manage_gids=true"));
         assert!(!policy.fs_warning.contains("Read_Access_Check_Policy"));
         assert!(!policy.fs_warning.contains("POSIX_ONLY"));
-        assert!(policy.settings_ui_warning.contains("NOACL"));
-        assert!(policy.settings_ui_warning.contains("enable_acl=false"));
+    }
+
+    #[test]
+    fn the_page_says_in_plain_words_that_a_disk_cannot_be_shared() {
+        let on = |fstype: &str, options: &[&str]| {
+            limited_fs_warning_settings_ui(&FsCapabilities {
+                fstype: fstype.into(),
+                mount_options: options.iter().map(|o| o.to_string()).collect(),
+                acl_capable: false,
+            })
+        };
+        let usb = on("vfat", &["rw", "fmask=0022"]);
+        assert!(usb.contains("vfat") && usb.contains("Computers cannot open shares"), "{usb}");
+        let noacl = on("ext4", &["rw", "noacl"]);
+        assert!(noacl.contains("without that option"), "{noacl}");
+        assert!(!noacl.contains("ext4"), "the format is not the problem here: {noacl}");
+        for text in [usb, noacl] {
+            assert!(!text.contains("enable_acl") && !text.contains("fmask"), "{text}");
+        }
     }
 
     #[test]

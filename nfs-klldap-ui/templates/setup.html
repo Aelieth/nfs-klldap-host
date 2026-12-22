@@ -1,0 +1,169 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="content-narrow">
+<h2>Set up this server</h2>
+
+{% if folder_not_kept %}
+<p class="alert alert-danger" id="error-folder">
+    This server has nowhere to keep its settings: they would be lost with the container.
+</p>
+<p>Give the container a folder of this machine as <code>{{ config_dir }}</code>, for example in <code>docker-compose.yml</code>:</p>
+<pre><code>volumes:
+  - ./config:{{ config_dir }}</code></pre>
+<p>Then start the container again and open the new setup link from its log.</p>
+
+{% else if folder_read_only %}
+<p class="alert alert-danger" id="error-folder">
+    This server cannot write to its settings folder <code>{{ config_dir }}</code>.
+</p>
+<p>In the container settings, remove <code>:ro</code> behind that folder. If there is none, check who owns the
+folder on the host. Then start the container again and open the new setup link from its log.</p>
+
+{% else %}
+{% if let Some(why) = problems.form %}
+<p class="alert alert-danger" id="error-form">{{ why }}</p>
+{% endif %}
+{% if refused %}
+<p class="alert alert-warning">Nothing was saved yet. Correct what is marked below. Passwords and the keytab file have to be entered again.</p>
+{% endif %}
+
+<form id="setup" method="post" action="/setup" autocomplete="off">
+
+<div class="settings-group">
+    <h4>Do you use KLLDAP?</h4>
+    <label><input type="radio" name="use_klldap" value="yes" required{% if use_klldap == "yes" %} checked{% endif %}> Yes, my users and groups are in KLLDAP</label>
+    <label style="margin-top:0.35rem;"><input type="radio" name="use_klldap" value="no" required{% if use_klldap == "no" %} checked{% endif %}> No</label>
+    {% if let Some(why) = problems.choice %}<p class="alert alert-danger" id="error-use_klldap">{{ why }}</p>{% endif %}
+    <p id="without-klldap" style="margin:0.5rem 0 0;">Owners and groups are then numbers. You can add KLLDAP later in Settings.</p>
+</div>
+
+<fieldset id="with-klldap" style="border:0; margin:0; padding:0; min-width:0;">
+<div class="settings-group">
+    <h4>KLLDAP</h4>
+    <label for="address">KLLDAP's address</label>
+    <div style="display:flex; gap:0.5rem;">
+        <input id="address" type="text" name="address" value="{{ address }}" placeholder="klldap.example.com"
+               autocapitalize="none" spellcheck="false" style="flex:1; min-width:0; padding:8px;">
+        <button type="button" class="btn" id="check"
+                hx-post="/setup/check" hx-params="address" hx-target="#certificate" hx-swap="innerHTML">Check</button>
+    </div>
+    {% if let Some(why) = problems.address %}<p class="alert alert-danger" id="error-address">{{ why }}</p>{% endif %}
+    <div id="certificate" aria-live="polite">{% include "setup_certificate.html" %}</div>
+</div>
+
+<div class="settings-group">
+    <h4>An account for this server</h4>
+    <p style="margin:0 0 0.5rem;">In KLLDAP, create a user for this server and add it to the group <code>lldap_strict_readonly</code>.</p>
+    <label for="account">Its name</label>
+    <input id="account" type="text" name="account" value="{{ account }}" placeholder="nfs-server"
+           autocapitalize="none" spellcheck="false" style="width:100%; box-sizing:border-box; padding:8px;">
+    <p style="margin:0.35rem 0 0; font-size:0.9em; color:var(--text-light);">A plain name is looked up under KLLDAP's people unit. For an account in another unit, type its full name (<code>uid=...,ou=...,dc=...</code>).</p>
+    {% if let Some(why) = problems.account %}<p class="alert alert-danger" id="error-account">{{ why }}</p>{% endif %}
+    <label for="account_password" style="margin-top:0.5rem;">Its password</label>
+    <input id="account_password" type="password" name="account_password" autocomplete="off"
+           style="width:100%; box-sizing:border-box; padding:8px;">
+    {% if let Some(why) = problems.account_password %}<p class="alert alert-danger" id="error-account_password">{{ why }}</p>{% endif %}
+</div>
+
+<div class="settings-group">
+    <h4>The keytab: this server's own key</h4>
+    {% if !keytab.found.is_empty() %}
+    <p style="margin:0;">Found: {% for name in keytab.found %}<code style="word-break:break-all;">{{ name }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</p>
+    {% endif %}
+    {% if let Some(why) = keytab.problem %}
+    <p class="alert alert-warning">{{ why }}</p>
+    {% endif %}
+    {% if can_upload %}
+    <ol style="margin:0 0 0.5rem; padding-left:1.25rem;">
+        <li>In KLLDAP, open Kerberos, then Principals.</li>
+        <li>Choose Add device and enter this name: <code id="keytab-name">{% if keytab_name.is_empty() %}(press Check above to see it){% else %}{{ keytab_name }}{% endif %}</code></li>
+        <li>Save the keytab file it offers; it is shown only once. Then choose the file here.</li>
+    </ol>
+    <input type="hidden" name="keytab" id="keytab">
+    <input type="file" id="keytab-file" aria-label="Keytab file">
+    {% endif %}
+    {% if let Some(why) = problems.keytab %}<p class="alert alert-danger" id="error-keytab">{{ why }}</p>{% endif %}
+    {% if can_upload || keytab.problem.is_some() %}
+    <p style="margin:0.5rem 0 0;">Other computers cannot open the shares until this is done. You can finish setup now and do it later in Settings.</p>
+    {% endif %}
+</div>
+</fieldset>
+
+<div class="settings-group">
+    <h4>Your password for this page</h4>
+    {% if needs_password %}
+    <label for="webui_password">Choose a password with at least 8 characters. You sign in here as <code>localhost</code> with it.</label>
+    <input id="webui_password" type="password" name="webui_password" required minlength="8" autocomplete="new-password"
+           style="width:100%; box-sizing:border-box; padding:8px; margin-top:0.35rem;">
+    {% else %}
+    <p style="margin:0;">The account <code>localhost</code> already has a password.</p>
+    {% endif %}
+    {% if let Some(why) = problems.webui_password %}<p class="alert alert-danger" id="error-webui_password">{{ why }}</p>{% endif %}
+</div>
+
+<button type="submit" id="finish" class="btn btn-primary" style="padding:10px 20px;">Finish setup</button>
+</form>
+
+<script>
+(function () {
+    const form = document.getElementById('setup');
+    const withKlldap = document.getElementById('with-klldap');
+    const withoutKlldap = document.getElementById('without-klldap');
+    const certificate = document.getElementById('certificate');
+    const finish = document.getElementById('finish');
+    const file = document.getElementById('keytab-file');
+
+    function showChoice() {
+        const choice = form.elements.use_klldap.value;
+        withKlldap.hidden = choice !== 'yes';
+        withKlldap.disabled = choice !== 'yes';
+        withoutKlldap.hidden = choice !== 'no';
+    }
+    form.addEventListener('change', showChoice);
+    showChoice();
+
+    // What was found belongs to the address it was found at.
+    document.getElementById('address').addEventListener('input', function () {
+        certificate.replaceChildren();
+    });
+    form.addEventListener('htmx:beforeRequest', function () {
+        certificate.textContent = 'Looking for KLLDAP…';
+    });
+    // The setup link has run out: the page then says how to go on.
+    form.addEventListener('htmx:responseError', function () { location.reload(); });
+    form.addEventListener('htmx:sendError', function () {
+        certificate.textContent = 'This page cannot reach the server. Try again.';
+    });
+
+    if (file) {
+        file.addEventListener('change', function () {
+            const target = document.getElementById('keytab');
+            const chosen = file.files[0];
+            target.value = '';
+            file.setCustomValidity('');
+            if (!chosen) return;
+            if (chosen.size > 65536) {
+                file.setCustomValidity('That file is too large to be a keytab.');
+                file.reportValidity();
+                return;
+            }
+            const reader = new FileReader();
+            reader.onload = function () { target.value = reader.result.split(',')[1] || ''; };
+            reader.readAsDataURL(chosen);
+        });
+    }
+
+    form.addEventListener('submit', function () {
+        finish.disabled = true;
+        finish.textContent = 'Checking everything…';
+    });
+    window.addEventListener('pageshow', function () {
+        finish.disabled = false;
+        finish.textContent = 'Finish setup';
+    });
+})();
+</script>
+{% endif %}
+</div>
+{% endblock %}

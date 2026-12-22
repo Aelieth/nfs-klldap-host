@@ -169,15 +169,23 @@ fn ldap_snapshot_pair(snap: &IdMapSnapshot, full: &str, short: &str) -> (Option<
     (full_hit, short_hit)
 }
 
-/// Try the LDAP snapshot first and reload the directory on miss.
+/// Try the LDAP snapshot first, then ask for this one user. A full load comes
+/// in only when none is held: after a recent one, an unknown name is unknown.
 fn resolve_via_structured_ldap(name_or_principal: &str) -> Option<(u32, u32)> {
     let (resolver, bind_dn, bind_pw) = get_or_init_resolver()?;
     let short = principal_local_part(name_or_principal);
+    let is_realm = principal_has_realm(name_or_principal);
     let try_resolve = |snap: &IdMapSnapshot| {
         let (ldap_snap_full, ldap_snap_short) = ldap_snapshot_pair(snap, name_or_principal, short);
-        let ldap_live_full =
-            uid_gid_from_user_resolve(resolver, name_or_principal, bind_dn, bind_pw);
-        let ldap_live_short = if principal_has_realm(name_or_principal) {
+        // A name found is not asked for again; see resolve_identity_candidates
+        // for the order.
+        let ldap_live_full = if ldap_snap_full.is_some() {
+            None
+        } else {
+            uid_gid_from_user_resolve(resolver, name_or_principal, bind_dn, bind_pw)
+        };
+        let found = [ldap_snap_full, ldap_live_full, ldap_snap_short].iter().any(Option::is_some);
+        let ldap_live_short = if is_realm || found {
             None
         } else {
             uid_gid_from_user_resolve(resolver, short, bind_dn, bind_pw)
@@ -194,15 +202,13 @@ fn resolve_via_structured_ldap(name_or_principal: &str) -> Option<(u32, u32)> {
         )
         .map(|(u, g, _)| (u, g))
     };
-    if let Some(ids) = try_resolve(&resolver.snapshot()) {
-        return Some(ids);
-    }
-    let _ = resolver.load_full_identities(bind_dn, bind_pw);
-    let ids = try_resolve(&resolver.snapshot());
-    if let Some((_u, g)) = ids {
-        let _ = resolver.resolve_group_by_gid(g as i32, bind_dn, bind_pw);
-    }
-    ids
+    try_resolve(&resolver.snapshot()).or_else(|| {
+        if resolver.load_if_missing(bind_dn, bind_pw) {
+            try_resolve(&resolver.snapshot())
+        } else {
+            None
+        }
+    })
 }
 
 /// Merge primary + supplemental gids (primary first, deduped). Pure helper, easy to test with distinct values.
@@ -214,13 +220,6 @@ pub(crate) fn merge_group_gids(primary: u32, supplemental: &[u32]) -> Vec<u32> {
         }
     }
     out
-}
-
-/// Load LDAP snapshot when empty so machine/user group discovery has group rows.
-fn ensure_resolver_snapshot(resolver: &nfs_klldap_identity::IdLdapResolver, dn: &str, pw: &str) {
-    if resolver.snapshot().groups.is_empty() {
-        let _ = resolver.load_full_identities(dn, pw);
-    }
 }
 
 /// Ensure login `root` appears on supplemental group rows (uid0 getgrouplist path).
@@ -238,7 +237,7 @@ fn compute_gids_for_resolved(r: &Resolved, principal: &str) -> Vec<u32> {
         let primary = MACHINE_GID;
         let mut extra: Vec<u32> = r.supplemental_gids.clone();
         if let Some((resolver, dn, pw)) = get_or_init_resolver() {
-            ensure_resolver_snapshot(resolver, dn, pw);
+            let _ = resolver.load_if_missing(dn, pw);
             let more = resolver.resolve_groups_for_principal(principal, dn, pw);
             for g in more.into_iter().map(|g| g as u32).filter(|&g| g != primary) {
                 if !extra.contains(&g) {
@@ -246,7 +245,7 @@ fn compute_gids_for_resolved(r: &Resolved, principal: &str) -> Vec<u32> {
                 }
             }
             for &g in &extra {
-                let _ = resolver.resolve_group_by_gid(g as i32, dn, pw);
+                resolver.warm_group(g as i32, dn, pw);
             }
         }
         merge_group_gids(primary, &extra)
@@ -254,13 +253,13 @@ fn compute_gids_for_resolved(r: &Resolved, principal: &str) -> Vec<u32> {
         let primary = r.gid;
         let mut extra: Vec<u32> = vec![];
         if let Some((resolver, dn, pw)) = get_or_init_resolver() {
-            ensure_resolver_snapshot(resolver, dn, pw);
+            let _ = resolver.load_if_missing(dn, pw);
             let more = resolver.resolve_groups_for_principal(principal, dn, pw);
             extra = more.into_iter().map(|g| g as u32).collect();
-            let _ = resolver.resolve_group_by_gid(primary as i32, dn, pw);
+            resolver.warm_group(primary as i32, dn, pw);
             for &g in &extra {
                 if g != primary {
-                    let _ = resolver.resolve_group_by_gid(g as i32, dn, pw);
+                    resolver.warm_group(g as i32, dn, pw);
                 }
             }
         }
@@ -345,42 +344,40 @@ pub(crate) fn resolve_gids_and_materialize(
     }
     let do_mat = force_materialize || r.source != "cache";
     if do_mat {
-        // fresh or post-bulk: full snapshot rewrite (build now includes all supps from persisted on entry)
+        // Fresh or post-bulk: full snapshot rewrite + ensure (already covers
+        // every gid/login; no need to run the ensure loop a second time).
         ensure_nss_materialized_for(&r, &gids, cache, paths);
-    }
-    // Always (re)ensure the member logins for this principal's gids (lightweight append/repair).
-    // Fixes files after any bulk clobber on subsequent groups calls, without forcing full mat on cache hit.
-    let logins: Vec<String> = nss_passwd_logins_for(&r).into_iter().collect();
-    if r.kind == PrincipalKind::User && principal_has_realm(&r.principal) {
-        let primary = r.gid;
-        for &g in &gids {
-            for login in &logins {
-                let _ = ensure_nss_group_member_login(paths, g, login);
+    } else {
+        // Cache hit: lightweight append/repair without forcing full mat.
+        let logins: Vec<String> = nss_passwd_logins_for(&r).into_iter().collect();
+        if r.kind == PrincipalKind::User && principal_has_realm(&r.principal) {
+            let primary = r.gid;
+            for &g in &gids {
+                for login in &logins {
+                    let _ = ensure_nss_group_member_login(paths, g, login);
+                }
             }
+            let _ = ensure_nss_group_member_login(paths, primary, &sanitize_for_nss(&r.name));
+            if let Some(at) = logins.iter().find(|l| l.contains('@')) {
+                let _ = ensure_nss_group_member_login(paths, primary, at);
+            }
+        } else if r.kind == PrincipalKind::Machine {
+            ensure_root_on_supplemental_groups(paths, &gids);
         }
-        let _ = ensure_nss_group_member_login(paths, primary, &sanitize_for_nss(&r.name));
-        if let Some(at) = nss_passwd_logins_for(&r).into_iter().find(|l| l.contains('@')) {
-            let _ = ensure_nss_group_member_login(paths, primary, &at);
-        }
-    } else if r.kind == PrincipalKind::Machine {
-        ensure_root_on_supplemental_groups(paths, &gids);
     }
     gids
 }
 
 /// Re-materialize supplemental member-of NSS rows for every cached user principal.
 /// Also covers uid0 machine principals so root group membership is refreshed after bulk.
-/// Call after bulk nss writes that only used LDAP bulk snap (machine resolve, rebulk_apply_sync).
-/// Returns true when any of the four stores changed on disk (per-user materializes
-/// and ensure repairs are content-guarded, so a steady-state pass reports false).
+/// Updates all cached entries first and materializes the NSS stores once (O(U)
+/// instead of O(U^2) full store rewrites). Returns true when any store changed.
 pub(crate) fn refresh_supplemental_nss_for_cached_users(
     cache: &mut IdCache,
-    realm: &str,
-    server_variants: &[String],
+    _realm: &str,
+    _server_variants: &[String],
     paths: &NssMaterializePaths<'_>,
 ) -> bool {
-    // Rename-based writes always change the inode, so an (ino, len, mtime)
-    // snapshot of the four stores detects any write made by the loop below.
     let store_fingerprints = |paths: &NssMaterializePaths<'_>| -> Vec<Option<(u64, u64, std::time::SystemTime)>> {
         use std::os::unix::fs::MetadataExt;
         [paths.nss_passwd, paths.nss_group, paths.extrausers_passwd, paths.extrausers_group]
@@ -393,17 +390,56 @@ pub(crate) fn refresh_supplemental_nss_for_cached_users(
             .collect()
     };
     let before = store_fingerprints(paths);
-    let principals: Vec<String> = cache
+    let entries: Vec<Resolved> = cache
         .entries
         .values()
         .filter(|r| {
             (r.kind == PrincipalKind::User || r.kind == PrincipalKind::Machine)
                 && principal_has_realm(&r.principal)
         })
-        .map(|r| r.principal.clone())
+        .cloned()
         .collect();
-    for p in principals {
-        let _ = resolve_gids_and_materialize(&p, realm, server_variants, cache, paths, true);
+    let mut cache_dirty = false;
+    let mut updates: Vec<(Resolved, Vec<u32>)> = Vec::with_capacity(entries.len());
+    for r in entries {
+        let mut gids = compute_gids_for_resolved(&r, &r.principal);
+        if let Some(entry) = cache.entries.get_mut(&normalize_principal(&r.principal)) {
+            let mut supps: Vec<u32> = gids.iter().copied().filter(|&g| g != entry.gid).collect();
+            for s in &entry.supplemental_gids {
+                if !supps.contains(s) {
+                    supps.push(*s);
+                }
+            }
+            if entry.supplemental_gids != supps {
+                entry.supplemental_gids = supps.clone();
+                cache_dirty = true;
+            }
+            for &s in &supps {
+                if !gids.contains(&s) {
+                    gids.push(s);
+                }
+            }
+        }
+        updates.push((r, gids));
+    }
+    if cache_dirty {
+        let _ = cache.write_to_file(&effective_cache_path());
+    }
+    if !updates.is_empty() {
+        let snap_groups = get_or_init_resolver().map(|(rr, _, _)| rr.snapshot().groups);
+        let _ = materialize_nss_wrappers_at(cache, paths, snap_groups.as_ref());
+        for (r, gids) in &updates {
+            let logins: Vec<String> = nss_passwd_logins_for(r).into_iter().collect();
+            if r.kind == PrincipalKind::User && principal_has_realm(&r.principal) {
+                for &g in gids {
+                    for login in &logins {
+                        let _ = ensure_nss_group_member_login(paths, g, login);
+                    }
+                }
+            } else if r.kind == PrincipalKind::Machine {
+                ensure_root_on_supplemental_groups(paths, gids);
+            }
+        }
     }
     store_fingerprints(paths) != before
 }
@@ -417,20 +453,46 @@ fn load_resolver_from_config() -> Option<(IdLdapResolver, String, String)> {
         return Some((r, "dn".into(), "pw".into()));
     }
     let path = std::env::var("NFS_CONFIG").unwrap_or_else(|_| "/config/nfs-klldap.conf".to_string());
-    let cfg = NfsKlldapConfig::load(std::path::Path::new(&path)).ok()?;
-    if cfg.sssd.ldap_default_bind_dn.trim().is_empty() || cfg.sssd.ldap_default_authtok.trim().is_empty() {
+    let mut cfg = NfsKlldapConfig::load_lenient(std::path::Path::new(&path)).ok()?;
+    let effective_standalone = match std::env::var("NFS_KLLDAP_EFFECTIVE_STANDALONE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("1") => true,
+        Some("0") => false,
+        _ => cfg.standalone,
+    };
+    cfg.standalone = effective_standalone;
+    if effective_standalone
+        || cfg.sssd.ldap_default_bind_dn.trim().is_empty()
+        || cfg.sssd.ldap_default_authtok.trim().is_empty()
+    {
         return None;
     }
+    cfg.validate_and_derive().ok()?;
     let resolver = from_sssd_section(&cfg.ldap_uri, &cfg.sssd, &cfg.effective_realm());
     Some((resolver, cfg.sssd.ldap_default_bind_dn.clone(), cfg.sssd.ldap_default_authtok.clone()))
 }
 
+type ResolverSlot = Mutex<Option<&'static (IdLdapResolver, String, String)>>;
+
 /// Shared resolver for observer and getent paths. Tests reset via reset_id_resolver_for_test.
-static ID_RESOLVER: Mutex<Option<&'static (IdLdapResolver, String, String)>> =
-    Mutex::new(None);
+#[cfg(not(test))]
+static ID_RESOLVER: ResolverSlot = Mutex::new(None);
+
+// One per thread, so that a test never searches another test's directory.
+#[cfg(test)]
+thread_local! {
+    static ID_RESOLVER: &'static ResolverSlot = Box::leak(Box::default());
+}
 
 fn id_resolver_slot() -> std::sync::MutexGuard<'static, Option<&'static (IdLdapResolver, String, String)>> {
-    ID_RESOLVER.lock().unwrap_or_else(|e| e.into_inner())
+    #[cfg(not(test))]
+    let slot = &ID_RESOLVER;
+    #[cfg(test)]
+    let slot = ID_RESOLVER.with(|slot| *slot);
+    slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(crate) fn get_or_init_resolver() -> Option<(&'static IdLdapResolver, &'static str, &'static str)> {
@@ -446,6 +508,12 @@ pub(crate) fn get_or_init_resolver() -> Option<(&'static IdLdapResolver, &'stati
 #[cfg(test)]
 pub(crate) fn reset_id_resolver_for_test() {
     *id_resolver_slot() = None;
+}
+
+/// Puts a resolver over a FakeDirectory in place until the next reset.
+#[cfg(test)]
+pub(crate) fn use_id_resolver_for_test(resolver: IdLdapResolver) {
+    *id_resolver_slot() = Some(Box::leak(Box::new((resolver, "cn=svc".to_string(), "pw".to_string()))));
 }
 
 /// Lookup a login in a passwd(5) file (extrausers or nss_wrapper materialization).
@@ -547,7 +615,9 @@ pub(crate) fn resolve_principal(
         dlog!("  kerberos form: getent/LDAP try full principal then short name");
     }
 
-    if let Some(existing) = cache.get(&norm).cloned() {
+    // The key ignores the realm's case, but the names written for getpwnam do
+    // not. An entry in another spelling is resolved again.
+    if let Some(existing) = cache.get(&norm).filter(|e| e.principal == principal).cloned() {
         if is_numeric_local_principal(&existing.principal) {
             cache.entries.remove(&norm);
             dlog!("evicted numeric principal cache hit \"{}\"", norm);
@@ -697,7 +767,8 @@ pub(crate) fn resolve_principal(
     let _ = cache.prune_numeric_user_entries();
     let fp_after = cache.content_fingerprint();
     // Miss path (cache hit returns early): for any fresh realm user or machine, unconditionally
-    // materialize complete supp/root (both stores) on first encounter. fp/uid0 check also covers cache file write.
+    // materialize complete supp/root (both stores) on first encounter. Write idmap.cache at most once.
+    let mut cache_written = false;
     if principal_has_realm(&resolved.principal) {
         if resolved.kind == PrincipalKind::User {
             let gids = compute_gids_for_resolved(&resolved, &resolved.principal);
@@ -707,8 +778,8 @@ pub(crate) fn resolve_principal(
                 let mut supps: Vec<u32> = gids.iter().copied().filter(|&g| g != e.gid).collect();
                 for s in &e.supplemental_gids { if !supps.contains(s) { supps.push(*s); } }
                 e.supplemental_gids = supps;
-                // Persist immediately when we discover supps on first encounter.
                 let _ = cache.write_to_file(&effective_cache_path());
+                cache_written = true;
             }
             ensure_nss_materialized_for(&resolved, &gids, cache, paths);
         } else if resolved.kind == PrincipalKind::Machine {
@@ -717,6 +788,7 @@ pub(crate) fn resolve_principal(
                 let supps: Vec<u32> = gids.iter().copied().filter(|&g| g != e.gid).collect();
                 e.supplemental_gids = supps;
                 let _ = cache.write_to_file(&effective_cache_path());
+                cache_written = true;
             }
             ensure_nss_materialized_for(&resolved, &gids, cache, paths);
         } else if fp_before != fp_after || resolved.uid == 0 {
@@ -727,21 +799,24 @@ pub(crate) fn resolve_principal(
             let _ = refresh_supplemental_nss_for_cached_users(cache, realm, server_variants, paths);
         }
     }
-    if fp_before != fp_after || resolved.uid == 0 {
+    if !cache_written && (fp_before != fp_after || resolved.uid == 0) {
         // cache file write on change or uid0 (separate from nss mat).
         let write_res = cache.write_to_file(&effective_cache_path());
         dlog!("  cache_write result={}", if write_res.is_ok() { "ok" } else { "err" });
     }
 
-    // Warm SSSD/getent after a successful user resolve. These are blocking
-    // subprocesses; bound them so a wedged SSSD can't stall resolution.
+    // Warm SSSD/getent asynchronously off the global IdCache lock so a slow
+    // SSSD response never stalls concurrent Ganesha lookups.
     if resolved.uid != 0 && resolved.uid != FALLBACK_NOBODY_UID {
-        let _ = nfs_klldap_config::command_with_timeout(8, "sss_cache")
-            .args(["-u", &resolved.name])
-            .output();
-        let _ = nfs_klldap_config::command_with_timeout(8, "getent")
-            .args(["passwd", &resolved.name])
-            .output();
+        let warm_name = resolved.name.clone();
+        std::thread::spawn(move || {
+            let _ = nfs_klldap_config::command_with_timeout(8, "sss_cache")
+                .args(["-u", &warm_name])
+                .output();
+            let _ = nfs_klldap_config::command_with_timeout(8, "getent")
+                .args(["passwd", &warm_name])
+                .output();
+        });
     }
 
     eprintln!(
@@ -1104,5 +1179,22 @@ ldap_default_authtok = "sekret"
         assert!(gs.contains(&100));
         let pc = std::fs::read_to_string(paths.nss_passwd).unwrap_or_default();
         assert!(pc.contains("testuser1@EX.COM") || pc.contains("testuser1:x:3001"));
+    }
+
+    #[test]
+    fn a_cached_principal_in_another_spelling_is_resolved_again() {
+        let _lock = crate::common::ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = crate::materialize::NssMaterializePaths::under(tmp.path());
+        let mut cache = IdCache::default();
+        for (asked, from_cache) in [
+            ("host/client-a@ex.com", false),
+            ("host/client-a@ex.com", true),
+            ("host/client-a@EX.COM", false),
+        ] {
+            let r = resolve_principal(asked, "EX.COM", &[], &mut cache, &paths);
+            assert_eq!(r.principal, asked, "getpwnam needs the name as it was asked");
+            assert_eq!(r.source == "cache", from_cache, "{asked}: {}", r.source);
+        }
     }
 }

@@ -11,10 +11,15 @@ description = "Minimal shared LDAP + Kerberos identity resolution for nfs-klldap
 ldap3 = { workspace = true, features = ["sync", "tls-rustls-ring"] }
 # Custom-CA verification for LDAPS (shared TLS policy in ldap::tls).
 rustls = { workspace = true }
-rustls-pemfile = "2.2"
 rustls-native-certs = "0.8"
+# Reading a presented certificate: names, dates, fingerprint. Already in the
+# tree through ldap3 and the WebUI.
+x509-parser = "0.18"
+sha2 = { workspace = true }
+data-encoding = "2"
 
 [dev-dependencies]
+rcgen = "0.14"
 tempfile = { workspace = true }
 
 [features]

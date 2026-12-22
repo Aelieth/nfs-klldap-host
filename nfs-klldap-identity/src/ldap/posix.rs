@@ -128,25 +128,34 @@ pub struct LdapSearchBasesInput {
     pub ldap_group_search_base: Option<String>,
 }
 
+/// Resolves the root directory search base from config or realm default.
+pub fn effective_ldap_search_base(input: &LdapSearchBasesInput, realm: &str) -> String {
+    input
+        .ldap_search_base
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("dc={}", realm.to_lowercase().replace('.', ",dc=")))
+}
+
 /// Resolves user/group search bases from overrides or realm defaults.
 pub fn effective_ldap_search_bases(input: &LdapSearchBasesInput, realm: &str) -> (String, String) {
-    let search_base = input
-        .ldap_search_base
-        .clone()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| format!("dc={}", realm.to_lowercase().replace('.', ",dc=")));
+    let search_base = effective_ldap_search_base(input, realm);
 
     let user_base = input
         .ldap_user_search_base
         .as_deref()
-        .filter(|v| !v.trim().is_empty())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
         .unwrap_or(&search_base)
         .to_string();
 
     let group_base = input
         .ldap_group_search_base
         .as_deref()
-        .filter(|v| !v.trim().is_empty())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
         .unwrap_or(&search_base)
         .to_string();
 

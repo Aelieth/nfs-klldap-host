@@ -1,7 +1,7 @@
 //! Post-generate hook runs after successful generate.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::{ConfigError, NfsKlldapConfig};
 
@@ -52,7 +52,7 @@ pub fn run_post_generate_hooks(cfg: &NfsKlldapConfig) -> Result<(), ConfigError>
     }
 
     for share in &cfg.shares {
-        run_hook_for_share(hook_path, cfg, share)?;
+        run_hook_for_share(hook_path, cfg, share, crate::shutdown_requested)?;
     }
     Ok(())
 }
@@ -61,6 +61,7 @@ fn run_hook_for_share(
     hook_path: &Path,
     cfg: &NfsKlldapConfig,
     share: &crate::Share,
+    should_stop: impl Fn() -> bool,
 ) -> Result<(), ConfigError> {
     // serve_path = container_path (Ganesha EXPORT Path=). source_path defaults to the
     // serve path (no staging); when set distinctly, the hook stages source -> serve.
@@ -78,8 +79,8 @@ fn run_hook_for_share(
         share.name
     );
 
-    let child = Command::new(hook_path)
-        .env("SHARE_NAME", &share.name)
+    let mut cmd = Command::new(hook_path);
+    cmd.env("SHARE_NAME", &share.name)
         .env("HOST_PATH", share.host_path.display().to_string())
         // SOURCE_PATH = where the real data lives inside the container (staging source).
         .env("SOURCE_PATH", &source_path)
@@ -88,18 +89,25 @@ fn run_hook_for_share(
         // Back-compat: CONTAINER_PATH historically meant the serve path.
         .env("CONTAINER_PATH", &serve_path)
         .env("PSEUDO_PATH", &pseudo)
-        .env("EXPORT_PATH", &pseudo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| ConfigError::Validation(format!("post_generate_hook spawn failed: {e}")))?;
+        .env("EXPORT_PATH", &pseudo);
 
-    // wait_with_output drains stdout and stderr concurrently. Reading one to
-    // end then the other can deadlock if the hook fills the second pipe's
-    // ~64KB buffer while the parent is still blocked on the first.
-    let output = child
-        .wait_with_output()
-        .map_err(|e| ConfigError::Validation(format!("post_generate_hook wait failed: {e}")))?;
+    // Wait as long as the hook needs (a staging copy of a large share can take
+    // many minutes), but check for shutdown every tick so `docker stop` ends
+    // the hook's process group cleanly, and log a plain progress line each minute.
+    let share_name = share.name.as_str();
+    let output = crate::proc_run::run_until_stop(&mut cmd, should_stop, |elapsed| {
+        let mins = (elapsed.as_secs() / 60).max(1);
+        eprintln!(
+            "INFO [nfs-klldap-config] post_generate_hook for share '{share_name}' is still running ({mins}m); shares will start after it finishes"
+        );
+    })
+    .map_err(|e| {
+        ConfigError::Validation(format!(
+            "post_generate_hook {} failed for share '{}': {e}",
+            hook_path.display(),
+            share.name
+        ))
+    })?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let status = output.status;
@@ -155,21 +163,27 @@ mod tests {
         cfg
     }
 
+    /// Lets a child write the script. A file this process had open for writing
+    /// may still be held by a parallel test's fork, and then cannot be run.
+    fn write_script(path: &Path, body: &str) {
+        let status = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     fn write_env_dump_hook(dir: &Path, dump: &Path) -> std::path::PathBuf {
         let hook = dir.join("hook.sh");
-        std::fs::write(
+        write_script(
             &hook,
-            format!(
+            &format!(
                 "#!/bin/sh\nenv | grep -E '^(SHARE_NAME|HOST_PATH|SOURCE_PATH|SERVE_PATH|CONTAINER_PATH|PSEUDO_PATH|EXPORT_PATH)=' | sort > {}\n",
                 dump.display()
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         hook
     }
 
@@ -225,5 +239,30 @@ mod tests {
         cfg.ganesha.post_generate_hook = Some(hook.display().to_string());
         let err = run_post_generate_hooks(&cfg).expect_err("must reject non-executable hook");
         assert!(err.to_string().contains("not executable"), "{err}");
+    }
+
+    #[test]
+    fn long_hook_is_ended_on_shutdown_request() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hook = tmp.path().join("slow.sh");
+        write_script(&hook, "#!/bin/sh\nsleep 30\n");
+        let cfg = cfg_with_share(None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_trigger = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stop_trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let err = run_hook_for_share(&hook, &cfg, &cfg.shares[0], || {
+            stop.load(Ordering::Relaxed)
+        })
+        .expect_err("shutdown request must end the hook");
+        assert!(err.to_string().contains("shutdown"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "ended promptly");
     }
 }

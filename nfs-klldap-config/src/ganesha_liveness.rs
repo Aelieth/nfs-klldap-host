@@ -113,9 +113,10 @@ mod tests {
     #[test]
     fn no_pgrep_matches_returns_empty_live_list() {
         let _guard = lock_tests();
-        let bogus = "ganesha.nfsd-this-test-name-will-not-exist";
-        assert!(pgrep_pids(bogus).is_empty());
-        assert!(pgrep_live_pids(bogus).is_empty());
+        // With our pid, or the same test in a parallel run would match.
+        let bogus = format!("ganesha.nfsd-this-test-name-will-not-exist-{}", std::process::id());
+        assert!(pgrep_pids(&bogus).is_empty());
+        assert!(pgrep_live_pids(&bogus).is_empty());
     }
 
     #[test]

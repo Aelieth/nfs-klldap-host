@@ -86,10 +86,9 @@ pub(crate) fn start_ganesha(sup: &mut Supervisor) {
     // post-start readiness cover catch-up. Probe suites never start a real
     // idhelper daemon, so a hard return here failed CI with "stub ganesha
     // did not start" while local leftover sockets masked the bug.
-    let _ = sup.wait_for_idhelper_socket();
-    if !sup.warm_identity_principals_before_ganesha() {
-        sup.log_warn("principal-warm:incomplete — skipping Ganesha start until NSS warm succeeds");
-        return;
+    if !sup.standalone() {
+        let _ = sup.wait_for_idhelper_socket();
+        sup.warm_identity_principals_before_ganesha();
     }
     sup.quiet_winbind();
     let mut cmd = Command::new("ganesha.nfsd");
@@ -98,14 +97,22 @@ pub(crate) fn start_ganesha(sup: &mut Supervisor) {
         .args(["-L", "/var/log/ganesha.log"]);
     let envp = sup.build_ganesha_envp();
     cmd.env_clear().envs(envp);
-    if let Ok(child) = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
-        let launched = child.id();
-        sup.pids.ganesha = Some(launched);
-        std::env::set_var("NFS_KLLDAP_GANESHA_PID", launched.to_string());
-        sup.log_info(&format!("Started ganesha.nfsd pid {launched} (foreground + explicit envp: LD_PRELOAD/NSS_WRAPPER/IDHELPER/socket/nss)"));
-        sup.ganesha_managed = true;
-        thread::sleep(Duration::from_millis(800));
-        sup.confirm_ganesha_daemon_pid_env();
+    // Mark managed before spawn so a transient cold spawn failure still gets
+    // retried by check_and_respawn_services under its rate-limited budget.
+    sup.ganesha_managed = true;
+    match cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+        Ok(child) => {
+            let launched = child.id();
+            sup.pids.ganesha = Some(launched);
+            std::env::set_var("NFS_KLLDAP_GANESHA_PID", launched.to_string());
+            sup.log_info(&format!("Started ganesha.nfsd pid {launched} (foreground + explicit envp: LD_PRELOAD/NSS_WRAPPER/IDHELPER/socket/nss)"));
+            thread::sleep(Duration::from_millis(800));
+            sup.confirm_ganesha_daemon_pid_env();
+        }
+        Err(e) => {
+            sup.pids.ganesha = None;
+            sup.log_warn(&format!("ganesha.nfsd spawn failed: {e}"));
+        }
     }
 }
 pub(crate) fn start_avahi(sup: &mut Supervisor) {

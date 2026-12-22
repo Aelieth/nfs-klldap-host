@@ -9,6 +9,15 @@ pub struct NfsKlldapConfig {
     #[serde(default)]
     pub ldap_uri: String,
 
+    /// Plain NFS server with no directory: owners and groups are numbers.
+    #[serde(default)]
+    pub standalone: bool,
+
+    /// KLLDAP web address for check-in; blank searches the ldap_uri host for
+    /// https. An http:// address is how plain http is allowed.
+    #[serde(default)]
+    pub klldap_web_url: Option<String>,
+
     /// Navahi Network Discovery: advertise flagged shares over mDNS and open
     /// their NFSv3/AUTH_SYS click-mount path. Restart-gated — applies on full
     /// recycle / container start, never on SIGHUP.
@@ -48,6 +57,17 @@ pub struct NfsKlldapConfig {
     /// Populated at load time from raw TOML (not serialized).
     #[serde(skip)]
     pub share_warnings: Vec<ShareFieldWarning>,
+
+    /// Values cut to one line while loading (not serialized).
+    #[serde(skip)]
+    pub load_repairs: Vec<LoadRepair>,
+}
+
+/// The value a setting had before loading cut it to one line.
+#[derive(Debug, Clone)]
+pub struct LoadRepair {
+    pub key: &'static str,
+    pub original: String,
 }
 
 /// Recognized keys inside each `[[shares]]` table in nfs-klldap.conf.
@@ -70,6 +90,7 @@ pub const SHARE_KNOWN_KEYS: &[&str] = &[
     "umask",
     "attr_expiration_secs",
     "navahi_insecure",
+    "collab_group",
 ];
 
 /// Warning for unrecognized keys in a `[[shares]]` table (config still loads).
@@ -146,6 +167,9 @@ pub struct SssdSection {
     /// TLS options emitted verbatim into generated sssd.conf.
     pub ldap_tls_reqcert: Option<String>,
     pub ldap_tls_cacert: Option<String>,
+    /// PEM text of the certificate the admin confirmed in the WebUI. Kept in
+    /// this file so that it stays the only one to back up.
+    pub ldap_tls_certificate: Option<String>,
     pub ldap_id_use_start_tls: Option<bool>,
 
     // POSIX attribute mapping uses LLDAP defaults unless overridden here.
@@ -313,6 +337,10 @@ pub struct Share {
     pub navahi_insecure: Option<bool>,
     /// Retired: hard generate error; use Inherit-tab default ACLs + setgid.
     pub umask: Option<String>,
+    /// The KLLDAP group a "share for a group" was made from. Set by that
+    /// feature; carried to the client manifest so the kit can set umask 002
+    /// for its members. None for an ordinary share.
+    pub collab_group: Option<String>,
 }
 
 /// Derive the Ganesha NFSv4 Pseudo path from `pseudo_path`, or `/{name}` when unset.
@@ -329,7 +357,7 @@ pub fn derive_share_pseudo(share: &Share) -> String {
 /// Single Navahi gate for every surface (generator, avahi XML set, UI): the
 /// per-share flag acts only while the global toggle is on.
 pub fn share_navahi_effective(cfg: &NfsKlldapConfig, share: &Share) -> bool {
-    cfg.navahi_discovery && share.navahi_insecure == Some(true)
+    cfg.navahi_discovery && share.navahi_insecure == Some(true) && cfg.share_is_exported(share)
 }
 
 impl Default for Share {
@@ -353,6 +381,7 @@ impl Default for Share {
             umask: None,
             attr_expiration_secs: None,
             navahi_insecure: None,
+            collab_group: None,
         }
     }
 }
@@ -370,6 +399,28 @@ pub struct GenerationPaths {
     pub nfs_conf: PathBuf,
     /// Navahi mDNS service XMLs; regenerated/pruned per apply.
     pub avahi_services_dir: PathBuf,
+}
+
+/// Where the generator writes the confirmed certificate for SSSD to read.
+pub fn trusted_certificate_path() -> PathBuf {
+    std::env::var("NFS_KLLDAP_TRUSTED_CERT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/var/lib/nfs-klldap/klldap-ca.pem"))
+}
+
+impl SssdSection {
+    /// The file that vouches for the directory's certificate: the admin's own
+    /// if one is named, else the one written from `ldap_tls_certificate`.
+    pub fn tls_ca_file(&self) -> Option<String> {
+        let own = self.ldap_tls_cacert.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        if let Some(own) = own {
+            return Some(own.to_string());
+        }
+        self.ldap_tls_certificate
+            .as_deref()
+            .filter(|pem| !pem.trim().is_empty())
+            .map(|_| trusted_certificate_path().display().to_string())
+    }
 }
 
 impl Default for GenerationPaths {

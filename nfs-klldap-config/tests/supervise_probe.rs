@@ -25,7 +25,7 @@ fn supervise_probe_preconf_emits_ready_transcript() {
 
     assert!(status.success(), "supervise-probe failed: {combined}");
     assert!(combined.contains("=== Starting nfs-klldap-host (Rust supervisor) ==="));
-    assert!(combined.contains("Pre-configured deployment detected — starting full service stack"));
+    assert!(combined.contains("Setup is finished — starting all services"));
     assert!(combined.contains("Container is ready (pre-configured path)"));
     assert!(combined.contains("Supervise probe complete — exiting"));
     assert!(dirs.out.join("ganesha.conf").is_file(), "generate must write ganesha.conf");
@@ -55,14 +55,14 @@ fn supervise_probe_wizard_complete_recycle_touches_marker() {
     let (status, combined) = run_to_exit(&mut cmd);
 
     assert!(status.success(), "supervise-probe-wizard failed: {combined}");
-    assert!(combined.contains("First-run setup required"));
+    assert!(combined.contains("Setup is not finished"));
     assert!(combined.contains("Supervise-wizard-probe: posting SIGHUP for bounded loop recycle"));
     assert!(combined.contains("SIGHUP received — reloading configuration"));
     assert!(combined.contains("Supervise-probe: service recycle simulated"));
     assert!(combined.contains("Services recycled after config apply"));
     assert!(combined.contains("Supervise wizard probe complete"));
     assert!(
-        !combined.contains("Setup wizard complete — bringing up services"),
+        !combined.contains("Setup is finished — starting all services"),
         "must not double-bring-up via supervisor_loop after SIGHUP recycle"
     );
     assert!(

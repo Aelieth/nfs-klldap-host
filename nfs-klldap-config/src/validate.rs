@@ -57,6 +57,69 @@ fn detect_share_unknown_keys_value(root: &toml::Value) -> Vec<ShareFieldWarning>
     warnings
 }
 
+/// A tab is the one control character that cannot end a line.
+fn is_refused_control(c: char) -> bool {
+    c.is_control() && c != '\t'
+}
+
+const LINE_BREAKS: [char; 2] = ['\r', '\n'];
+
+/// The first line with text in it, used when a value holds a line break.
+fn first_text_line(value: &str) -> &str {
+    value
+        .split(LINE_BREAKS)
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+}
+
+/// True for realm text that krb5.conf cannot hold as a section key.
+fn is_odd_realm(realm: &str) -> bool {
+    realm
+        .trim()
+        .contains(|c: char| c.is_whitespace() || "{}[]=\"".contains(c))
+}
+
+/// True when `uri` starts with `ldap://` or `ldaps://` (ASCII case-insensitive).
+pub fn has_ldap_scheme(uri: &str) -> bool {
+    let low = uri.trim().to_ascii_lowercase();
+    low.starts_with("ldap://") || low.starts_with("ldaps://")
+}
+
+/// One config string that reaches a generated file.
+struct GeneratedString<'a> {
+    key: &'static str,
+    share: Option<(usize, String)>,
+    value: &'a mut String,
+}
+
+impl GeneratedString<'_> {
+    fn label(&self) -> String {
+        match &self.share {
+            Some((i, _)) => format!("shares[{i}].{}", self.key),
+            None => self.key.to_string(),
+        }
+    }
+
+    /// Stable key across share deletions/reorders for check_for_save diffing.
+    fn concern_key(&self) -> String {
+        match &self.share {
+            Some((_, name)) => format!("share:{name}.{}", self.key),
+            None => self.key.to_string(),
+        }
+    }
+}
+
+/// A setting that loads but is not accepted as a new value on save.
+struct SaveConcern {
+    key: String,
+    value: String,
+    message: String,
+}
+
+fn has_parent_component(path: &str) -> bool {
+    path.split('/').any(|c| c == "..")
+}
+
 fn normalize_blank(field: &mut Option<String>) {
     if let Some(v) = field {
         if v.trim().is_empty() {
@@ -114,8 +177,23 @@ impl NfsKlldapConfig {
     pub fn validate_and_derive(&mut self) -> Result<(), ConfigError> {
         self.apply_core_env_overrides();
 
-        if self.ldap_uri.trim().is_empty() {
+        if !self.standalone && self.ldap_uri.trim().is_empty() {
             return Err(ConfigError::Validation("ldap_uri is required".into()));
+        }
+        if !self.standalone {
+            let uri = self.ldap_uri.trim();
+            if !uri.is_empty() && !has_ldap_scheme(uri) {
+                eprintln!(
+                    "WARN [nfs-klldap-config] ldap_uri '{uri}' is missing a scheme; \
+                     use ldaps:// or ldap://."
+                );
+            }
+        }
+        if self.standalone && !self.ldap_uri.trim().is_empty() {
+            eprintln!(
+                "INFO [nfs-klldap-config] standalone = true: ldap_uri and the other \
+                 directory settings are kept in the file but not used."
+            );
         }
 
         {
@@ -125,6 +203,7 @@ impl NfsKlldapConfig {
             normalize_blank(&mut s.ldap_group_search_base);
             normalize_blank(&mut s.ldap_tls_reqcert);
             normalize_blank(&mut s.ldap_tls_cacert);
+            normalize_blank(&mut s.ldap_tls_certificate);
             normalize_blank(&mut s.ldap_user_object_class);
             normalize_blank(&mut s.ldap_group_object_class);
             normalize_blank(&mut s.ldap_user_name);
@@ -147,6 +226,7 @@ impl NfsKlldapConfig {
 
         normalize_blank(&mut self.webui.tls_cert);
         normalize_blank(&mut self.webui.tls_key);
+        normalize_blank(&mut self.klldap_web_url);
 
         if let Some(m) = self.webui.session_timeout_minutes {
             if m < 5 {
@@ -156,74 +236,11 @@ impl NfsKlldapConfig {
             }
         }
 
-        let host = crate::extract_host_from_uri(&self.ldap_uri);
-        if nfs_klldap_identity::host_is_ip(&host) {
-            return Err(ConfigError::Validation(
-                "LDAP IP addresses are not supported, DNS resolution is required for operation."
-                    .into(),
-            ));
-        }
-
-        if self.kerberos.realm.is_none() {
-            if let Some(realm) = crate::derive_realm_from_uri(&self.ldap_uri) {
-                self.kerberos.realm = Some(realm);
-            }
-        }
-        if let Ok(env_realm) = std::env::var("NFS_KLLDAP_KERBEROS_REALM") {
-            let t = env_realm.trim();
-            if !t.is_empty() {
-                self.kerberos.realm = Some(t.to_string());
-            }
-        }
-
-        {
-            let r = self.kerberos.realm.as_deref().unwrap_or("").trim();
-            if is_kerberos_placeholder_realm(r) {
-                return Err(ConfigError::Validation(
-                    "kerberos.realm is required (auto-derivation from ldap_uri failed or produced a placeholder).\n\
-                     Set [kerberos] realm = \"YOUR.REALM\" in nfs-klldap.conf, or provide NFS_KLLDAP_KERBEROS_REALM env var.\n\
-                     Example: realm = \"KRB.EXAMPLE.COM\"".into(),
-                ));
-            }
-        }
-
-        if self.sssd.port.is_none() {
-            self.sssd.port = Some(if self.ldap_uri.starts_with("ldaps://") {
-                636
-            } else {
-                389
-            });
-        }
-
-        let base_dn = format!(
-            "dc={}",
-            self.effective_realm().to_lowercase().replace('.', ",dc=")
-        );
-        let main_search_base = self
-            .sssd
-            .ldap_search_base
-            .clone()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| base_dn.clone());
-
-        if self.sssd.ldap_user_search_base.is_none() {
-            self.sssd.ldap_user_search_base = Some(main_search_base.clone());
-        }
-        if self.sssd.ldap_group_search_base.is_none() {
-            self.sssd.ldap_group_search_base = Some(main_search_base);
-        }
-
-        if self.ganesha.default_security.trim().is_empty() {
-            self.ganesha.default_security = crate::constants::GANESHA_DEFAULT_SECTYPE.to_string();
-        }
-        if !crate::constants::GANESHA_ALLOWED_SECTYPES
-            .contains(&self.ganesha.default_security.as_str())
-        {
-            return Err(ConfigError::Validation(format!(
-                "ganesha.default_security must be one of {} (got '{}')",
-                crate::constants::GANESHA_ALLOWED_SECTYPES.join(", "),
-                self.ganesha.default_security
-            )));
+        if self.standalone {
+            self.check_standalone_security();
+        } else {
+            self.derive_directory_settings()?;
+            self.check_default_security()?;
         }
 
         if self.storage.container_root.trim().is_empty() {
@@ -265,8 +282,23 @@ impl NfsKlldapConfig {
                 };
                 share.pseudo_path = Some(normalized);
             }
+            // Left over from a time without KLLDAP. The share must not stop the
+            // others from being served, so it gets the default instead.
+            normalize_blank(&mut share.security);
+            normalize_blank(&mut share.squash);
+            if !self.standalone && share.security.as_deref() == Some("sys") {
+                eprintln!(
+                    "WARN [nfs-klldap-config] share '{}': security = \"sys\" only works without \
+                     KLLDAP. The share now uses ganesha.default_security.",
+                    share.name
+                );
+                share.security = None;
+            }
             if let Some(ref sec) = share.security {
-                if !crate::constants::GANESHA_ALLOWED_SECTYPES.contains(&sec.as_str()) {
+                let standalone_sys = self.standalone && sec == "sys";
+                if !standalone_sys
+                    && !crate::constants::GANESHA_ALLOWED_SECTYPES.contains(&sec.as_str())
+                {
                     return Err(ConfigError::Validation(format!(
                         "share '{}' security must be one of {} (got '{}')",
                         share.name,
@@ -379,31 +411,49 @@ impl NfsKlldapConfig {
             }
         }
 
-        // Reject duplicate effective Pseudo paths and duplicate serve paths: both collide
-        // in Ganesha's NFSv4 pseudo-fs / export table and prevent the second export from
-        // loading. Also reject Pseudo "/" (reserved for the auto-synthesized pseudo root).
-        let mut seen_pseudo = HashSet::new();
-        let mut seen_serve = HashSet::new();
+        // Reject exact duplicate Pseudo paths and duplicate serve paths at load
+        // (1.0 behavior), and warn when two shares differ only by trailing
+        // slashes (check_for_save refuses new trailing-slash collisions).
+        let mut seen_pseudo_raw = HashSet::new();
+        let mut seen_serve_raw = HashSet::new();
+        let mut seen_pseudo_norm = HashSet::new();
+        let mut seen_serve_norm = HashSet::new();
         for share in &self.shares {
-            let pseudo = crate::derive_share_pseudo(share);
-            if pseudo == "/" {
+            let pseudo_raw = crate::derive_share_pseudo(share);
+            let pseudo_norm = crate::normalize_path(&pseudo_raw);
+            if pseudo_raw == "/" || pseudo_norm == "/" {
                 return Err(ConfigError::Validation(format!(
                     "share '{}': pseudo_path '/' collides with the NFSv4 pseudo-fs root; use a distinct path like /{}",
                     share.name, share.name
                 )));
             }
-            if !seen_pseudo.insert(pseudo.clone()) {
+            if !seen_pseudo_raw.insert(pseudo_raw.clone()) {
                 return Err(ConfigError::Validation(format!(
                     "share '{}': duplicate Pseudo path '{}' — each export needs a unique pseudo_path",
-                    share.name, pseudo
+                    share.name, pseudo_raw
                 )));
             }
-            let serve = self.serve_path_for(share);
-            if !seen_serve.insert(serve.clone()) {
+            if !seen_pseudo_norm.insert(pseudo_norm.clone()) {
+                eprintln!(
+                    "WARN [nfs-klldap-config] share '{}': pseudo_path '{}' collides with another \
+                     share once trailing slashes are removed; make each pseudo_path unique.",
+                    share.name, pseudo_raw
+                );
+            }
+            let serve_raw = self.serve_path_for(share);
+            let serve_norm = crate::normalize_path(&serve_raw);
+            if !seen_serve_raw.insert(serve_raw.clone()) {
                 return Err(ConfigError::Validation(format!(
                     "share '{}': duplicate container_path '{}' — two exports cannot serve the same Path",
-                    share.name, serve
+                    share.name, serve_raw
                 )));
+            }
+            if !seen_serve_norm.insert(serve_norm.clone()) {
+                eprintln!(
+                    "WARN [nfs-klldap-config] share '{}': container_path '{}' collides with \
+                     another share once trailing slashes are removed; make each container_path unique.",
+                    share.name, serve_raw
+                );
             }
         }
 
@@ -444,12 +494,12 @@ impl NfsKlldapConfig {
             }
         }
 
-        if self.sssd.ldap_default_bind_dn.trim().is_empty() {
+        if !self.standalone && self.sssd.ldap_default_bind_dn.trim().is_empty() {
             return Err(ConfigError::Validation(
                 "sssd.ldap_default_bind_dn is required".into(),
             ));
         }
-        if self.sssd.ldap_default_authtok.trim().is_empty() {
+        if !self.standalone && self.sssd.ldap_default_authtok.trim().is_empty() {
             return Err(ConfigError::Validation(
                 "sssd.ldap_default_authtok is required (use a strong secret)".into(),
             ));
@@ -457,7 +507,403 @@ impl NfsKlldapConfig {
 
         self.validate_ganesha_tuning()?;
 
+        // Loading only repairs and reports. check_for_save is what refuses.
+        for concern in self.path_concerns() {
+            eprintln!("WARN [nfs-klldap-config] {}", concern.message);
+        }
+        self.make_safe_for_generation();
+
         Ok(())
+    }
+
+    /// Every config string that reaches a generated file. Fixed-list keys such
+    /// as security and squash are covered by their own list checks.
+    fn generated_strings_mut(&mut self) -> Vec<GeneratedString<'_>> {
+        let s = &mut self.sssd;
+        let mut plain: Vec<(&'static str, &mut String)> = vec![
+            ("ldap_uri", &mut self.ldap_uri),
+            ("sssd.ldap_default_bind_dn", &mut s.ldap_default_bind_dn),
+            ("sssd.ldap_default_authtok", &mut s.ldap_default_authtok),
+        ];
+        let optional = [
+            ("sssd.ldap_search_base", &mut s.ldap_search_base),
+            ("sssd.ldap_user_search_base", &mut s.ldap_user_search_base),
+            ("sssd.ldap_group_search_base", &mut s.ldap_group_search_base),
+            ("sssd.ldap_tls_reqcert", &mut s.ldap_tls_reqcert),
+            ("sssd.ldap_tls_cacert", &mut s.ldap_tls_cacert),
+            ("sssd.ldap_user_object_class", &mut s.ldap_user_object_class),
+            ("sssd.ldap_group_object_class", &mut s.ldap_group_object_class),
+            ("sssd.ldap_user_name", &mut s.ldap_user_name),
+            ("sssd.ldap_user_uid_number", &mut s.ldap_user_uid_number),
+            ("sssd.ldap_user_gid_number", &mut s.ldap_user_gid_number),
+            ("sssd.ldap_user_home_directory", &mut s.ldap_user_home_directory),
+            ("sssd.ldap_user_shell", &mut s.ldap_user_shell),
+            ("sssd.ldap_user_fullname", &mut s.ldap_user_fullname),
+            ("sssd.ldap_group_name", &mut s.ldap_group_name),
+            ("sssd.ldap_group_gid_number", &mut s.ldap_group_gid_number),
+            ("sssd.ldap_group_member", &mut s.ldap_group_member),
+            ("sssd.domain", &mut s.domain),
+            ("sssd.auth_provider", &mut s.auth_provider),
+            ("sssd.ldap_schema", &mut s.ldap_schema),
+            ("sssd.access_provider", &mut s.access_provider),
+            ("sssd.krb5_server", &mut s.krb5_server),
+            ("sssd.krb5_kpasswd", &mut s.krb5_kpasswd),
+            ("kerberos.realm", &mut self.kerberos.realm),
+            ("server.hostname", &mut self.server.hostname),
+        ];
+        plain.extend(
+            optional
+                .into_iter()
+                .filter_map(|(key, value)| value.as_mut().map(|v| (key, v))),
+        );
+
+        let mut all: Vec<GeneratedString<'_>> = plain
+            .into_iter()
+            .map(|(key, value)| GeneratedString { key, share: None, value })
+            .collect();
+        for (i, share) in self.shares.iter_mut().enumerate() {
+            let share_tag = first_text_line(&share.name).trim().to_string();
+            let share_fields = [
+                ("name", Some(&mut share.name)),
+                ("container_path", Some(&mut share.container_path)),
+                ("pseudo_path", share.pseudo_path.as_mut()),
+            ];
+            for (key, value) in share_fields {
+                if let Some(value) = value {
+                    all.push(GeneratedString {
+                        key,
+                        share: Some((i, share_tag.clone())),
+                        value,
+                    });
+                }
+            }
+        }
+        all
+    }
+
+    /// Runs after every check, so it can never turn a loading file away.
+    /// A value is cut to one line; anything else unusual is only reported.
+    fn make_safe_for_generation(&mut self) {
+        const FIX: &str = "Fix it in nfs-klldap.conf, or in the NFS_KLLDAP_* \
+                           variable that sets it.";
+        let mut repairs = Vec::new();
+        for field in self.generated_strings_mut() {
+            let key = field.key;
+            let label = field.label();
+            let value = field.value;
+            if value.contains(LINE_BREAKS) {
+                if value.trim_end_matches(LINE_BREAKS).contains(LINE_BREAKS) {
+                    eprintln!(
+                        "WARN [nfs-klldap-config] {label} has a line break, so only \
+                         one line of it is used. {FIX}"
+                    );
+                }
+                let line = first_text_line(value).to_string();
+                let original = std::mem::replace(value, line);
+                repairs.push(crate::config::LoadRepair { key, original });
+            }
+            if value.chars().any(is_refused_control) {
+                eprintln!(
+                    "WARN [nfs-klldap-config] {label} has a control character, \
+                     which is kept as written. {FIX}"
+                );
+            }
+        }
+        self.load_repairs.extend(repairs);
+        if self.kerberos.realm.as_deref().is_some_and(is_odd_realm) {
+            eprintln!(
+                "WARN [nfs-klldap-config] kerberos.realm has a space, quote, \
+                 bracket, brace or '=', so Kerberos is unlikely to work. {FIX}"
+            );
+        }
+        if self.sssd.domain.as_deref().is_some_and(is_odd_realm) {
+            eprintln!(
+                "WARN [nfs-klldap-config] sssd.domain has a space, quote, \
+                 bracket, brace or '=', so SSSD may fail to parse sssd.conf. {FIX}"
+            );
+        }
+        let keytab = std::env::var("NFS_KLLDAP_KEYTAB_PATH").unwrap_or_default();
+        if keytab.trim().contains(LINE_BREAKS) {
+            eprintln!(
+                "WARN [nfs-klldap-config] NFS_KLLDAP_KEYTAB_PATH has a line break, \
+                 so only one line of it is used."
+            );
+        }
+        let trusted_cert = std::env::var("NFS_KLLDAP_TRUSTED_CERT").unwrap_or_default();
+        if trusted_cert.trim().contains(LINE_BREAKS) {
+            eprintln!(
+                "WARN [nfs-klldap-config] NFS_KLLDAP_TRUSTED_CERT has a line break, \
+                 which is not valid for a file path."
+            );
+        }
+    }
+
+    fn path_concerns(&self) -> Vec<SaveConcern> {
+        let mut concerns = Vec::new();
+        let mut add = |key: &str, value: &str, message: String| {
+            concerns.push(SaveConcern {
+                key: key.to_string(),
+                value: value.trim().to_string(),
+                message,
+            })
+        };
+        let root = self.storage.container_root.trim();
+        if !root.is_empty() && root.trim_end_matches('/').is_empty() {
+            add(
+                "storage.container_root",
+                root,
+                "storage.container_root is '/', so any path in the container is \
+                 accepted for a share. Set it to the directory your data is \
+                 mounted under, for example /export."
+                    .to_string(),
+            );
+        } else if has_parent_component(root) {
+            add(
+                "storage.container_root",
+                root,
+                "storage.container_root contains '..'. Write the directory out \
+                 directly."
+                    .to_string(),
+            );
+        }
+        for (i, share) in self.shares.iter().enumerate() {
+            let share_tag = first_text_line(&share.name).trim();
+            for (key, value) in [
+                ("container_path", Some(share.container_path.as_str())),
+                ("source_path", share.source_path.as_deref()),
+            ] {
+                if let Some(value) = value.filter(|v| has_parent_component(v)) {
+                    let stable_key = format!("share:{share_tag}.{key}");
+                    add(
+                        &stable_key,
+                        value,
+                        format!(
+                            "shares[{i}].{key} contains '..'. Write the directory \
+                             out directly."
+                        ),
+                    );
+                }
+            }
+        }
+        concerns
+    }
+
+    fn save_concerns(&self) -> Vec<SaveConcern> {
+        let mut concerns = self.path_concerns();
+        // Normalized trailing-slash collisions load in 1.0 compat mode with a
+        // warning, but new saves refuse them.
+        let mut seen_pseudo_norm = HashSet::new();
+        let mut seen_serve_norm = HashSet::new();
+        for share in &self.shares {
+            let share_tag = first_text_line(&share.name).trim();
+            let pseudo_norm = crate::normalize_path(&crate::derive_share_pseudo(share));
+            if !seen_pseudo_norm.insert(pseudo_norm.clone()) {
+                concerns.push(SaveConcern {
+                    key: format!("share:{share_tag}.pseudo_path.dup"),
+                    value: pseudo_norm.clone(),
+                    message: format!(
+                        "share '{}': duplicate Pseudo path '{}' — each export needs a unique pseudo_path.",
+                        share.name, pseudo_norm
+                    ),
+                });
+            }
+            let serve_norm = crate::normalize_path(&self.serve_path_for(share));
+            if !seen_serve_norm.insert(serve_norm.clone()) {
+                concerns.push(SaveConcern {
+                    key: format!("share:{share_tag}.container_path.dup"),
+                    value: serve_norm.clone(),
+                    message: format!(
+                        "share '{}': duplicate container_path '{}' — two exports cannot serve the same Path.",
+                        share.name, serve_norm
+                    ),
+                });
+            }
+        }
+        let mut copy = self.clone();
+        for field in copy.generated_strings_mut() {
+            // A loaded config holds the cut value, so look at the original.
+            let value = self
+                .load_repairs
+                .iter()
+                .find(|r| r.key == field.key && first_text_line(&r.original) == *field.value)
+                .map_or(field.value.as_str(), |r| r.original.as_str())
+                .trim_end_matches(LINE_BREAKS);
+            let problem = if value.contains(LINE_BREAKS) {
+                "a line break. Write it on one line."
+            } else if value.chars().any(is_refused_control) {
+                "a control character. Type the value again."
+            } else {
+                continue;
+            };
+            let label = field.label();
+            concerns.push(SaveConcern {
+                key: field.concern_key(),
+                value: value.to_string(),
+                message: format!("{label} has {problem}"),
+            });
+        }
+        if !self.standalone {
+            let uri = self.ldap_uri.trim();
+            if !uri.is_empty() && !has_ldap_scheme(uri) {
+                concerns.push(SaveConcern {
+                    key: "ldap_uri".to_string(),
+                    value: uri.to_string(),
+                    message: "ldap_uri must start with ldaps:// or ldap://.".to_string(),
+                });
+            }
+        }
+        if let Some(realm) = self.kerberos.realm.as_deref() {
+            if is_odd_realm(realm) {
+                concerns.push(SaveConcern {
+                    key: "kerberos.realm".to_string(),
+                    value: realm.trim().to_string(),
+                    message: "kerberos.realm has a space, quote, bracket, brace or \
+                              '='. Enter the realm name alone, for example \
+                              KRB.EXAMPLE.COM."
+                        .to_string(),
+                });
+            }
+        }
+        if let Some(domain) = self.sssd.domain.as_deref() {
+            if is_odd_realm(domain) {
+                concerns.push(SaveConcern {
+                    key: "sssd.domain".to_string(),
+                    value: domain.trim().to_string(),
+                    message: "sssd.domain has a space, quote, bracket, brace or \
+                              '='. Use a simple name such as default."
+                        .to_string(),
+                });
+            }
+        }
+        concerns
+    }
+
+    /// The stricter check for code about to save. `self` is the new config as
+    /// parsed, and `on_disk` the file being replaced, parsed or loaded.
+    ///
+    /// A problem this save introduces or changes is an error. One already on
+    /// disk is returned as a warning to show, so it never blocks other edits.
+    pub fn check_for_save(&self, on_disk: Option<&Self>) -> Result<Vec<String>, ConfigError> {
+        let before = on_disk.map(Self::save_concerns).unwrap_or_default();
+        let (old, new): (Vec<_>, Vec<_>) = self.save_concerns().into_iter().partition(|c| {
+            before.iter().any(|b| b.key == c.key && b.value == c.value)
+        });
+        if new.is_empty() {
+            Ok(old.into_iter().map(|c| c.message).collect())
+        } else {
+            let messages: Vec<String> = new.into_iter().map(|c| c.message).collect();
+            Err(ConfigError::Validation(messages.join(" ")))
+        }
+    }
+
+    /// Realm, port and search bases, all of which come from the directory.
+    fn derive_directory_settings(&mut self) -> Result<(), ConfigError> {
+        let host = crate::extract_host_from_uri(&self.ldap_uri);
+        if nfs_klldap_identity::host_is_ip(&host) {
+            return Err(ConfigError::Validation(
+                "LDAP IP addresses are not supported, DNS resolution is required for operation."
+                    .into(),
+            ));
+        }
+
+        if let Ok(env_realm) = std::env::var("NFS_KLLDAP_KERBEROS_REALM") {
+            let t = env_realm.trim();
+            if !t.is_empty() {
+                self.kerberos.realm = Some(t.to_string());
+            }
+        }
+
+        let derived = crate::derive_realm_from_uri(&self.ldap_uri);
+        // The search base follows the address, even when the keytab's realm
+        // is another domain.
+        let base_realm = self
+            .kerberos
+            .realm
+            .clone()
+            .filter(|r| !r.trim().is_empty())
+            .or(derived)
+            .unwrap_or_default();
+        let in_keytab = nfs_klldap_identity::read_keytab_realms(&crate::resolve_keytab_path());
+        self.kerberos.realm = nfs_klldap_identity::choose_realm(
+            self.kerberos.realm.as_deref(),
+            &in_keytab,
+            &self.ldap_uri,
+        );
+        {
+            let r = self.kerberos.realm.as_deref().unwrap_or("").trim();
+            if is_kerberos_placeholder_realm(r) && !in_keytab.iter().any(|k| k == r) {
+                return Err(ConfigError::Validation(
+                    "kerberos.realm is required (auto-derivation from ldap_uri failed or produced a placeholder).\n\
+                     Set [kerberos] realm = \"YOUR.REALM\" in nfs-klldap.conf, or provide NFS_KLLDAP_KERBEROS_REALM env var.\n\
+                     Example: realm = \"KRB.EXAMPLE.COM\"".into(),
+                ));
+            }
+        }
+
+        if self.sssd.port.is_none() {
+            self.sssd.port = Some(
+                if self.ldap_uri.trim().to_ascii_lowercase().starts_with("ldaps://") {
+                    636
+                } else {
+                    389
+                },
+            );
+        }
+
+        let base_dn = format!(
+            "dc={}",
+            base_realm.trim().to_lowercase().replace('.', ",dc=")
+        );
+        let main_search_base = self
+            .sssd
+            .ldap_search_base
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| base_dn.clone());
+
+        if self.sssd.ldap_user_search_base.is_none() {
+            self.sssd.ldap_user_search_base = Some(main_search_base.clone());
+        }
+        if self.sssd.ldap_group_search_base.is_none() {
+            self.sssd.ldap_group_search_base = Some(main_search_base);
+        }
+
+        Ok(())
+    }
+
+    fn check_default_security(&mut self) -> Result<(), ConfigError> {
+        if self.ganesha.default_security.trim().is_empty() {
+            self.ganesha.default_security = crate::constants::GANESHA_DEFAULT_SECTYPE.to_string();
+        }
+        if !crate::constants::GANESHA_ALLOWED_SECTYPES
+            .contains(&self.ganesha.default_security.as_str())
+        {
+            return Err(ConfigError::Validation(format!(
+                "ganesha.default_security must be one of {} (got '{}')",
+                crate::constants::GANESHA_ALLOWED_SECTYPES.join(", "),
+                self.ganesha.default_security
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Standalone always serves "sys". The stored value is left as written.
+    fn check_standalone_security(&self) {
+        if !matches!(self.ganesha.default_security.trim(), "" | "sys" | "krb5p") {
+            eprintln!(
+                "WARN [nfs-klldap-config] standalone = true: \
+                 ganesha.default_security is not used, the default is sys."
+            );
+        }
+        for share in self.shares.iter().filter(|s| !self.share_is_exported(s)) {
+            eprintln!(
+                "WARN [nfs-klldap-config] share '{}' is not exported: it asks for \
+                 Kerberos security, which standalone mode does not have. Set \
+                 security = \"sys\" on the share to serve it.",
+                share.name
+            );
+        }
     }
 
     /// Validates [ganesha] identity/runtime tuning fields against Ganesha 9.6
@@ -569,6 +1015,9 @@ impl NfsKlldapConfig {
     }
 
     pub fn effective_realm(&self) -> String {
+        if self.standalone {
+            return String::new();
+        }
         self.kerberos
             .realm
             .clone()
@@ -586,11 +1035,17 @@ impl NfsKlldapConfig {
     /// Uppercase NFSv4 domain for ganesha.conf DomainName and idmapd.conf.
     /// Realm strings must match case because libnfsidmap is case-sensitive.
     pub fn nfsv4_domain(&self) -> String {
+        if self.standalone {
+            return "localdomain".to_string();
+        }
         self.effective_realm().to_ascii_uppercase()
     }
 
     /// Returns the realm string shown in banners after validation completes.
     pub fn display_realm(&self) -> String {
+        if self.standalone {
+            return String::new();
+        }
         self.kerberos
             .realm
             .as_deref()
@@ -610,6 +1065,13 @@ impl NfsKlldapConfig {
             let t = v.trim();
             if !t.is_empty() {
                 self.ldap_uri = t.to_string();
+            }
+        }
+
+        if let Ok(v) = std::env::var("NFS_KLLDAP_KLLDAP_WEB_URL") {
+            let t = v.trim();
+            if !t.is_empty() {
+                self.klldap_web_url = Some(t.to_string());
             }
         }
 
@@ -683,7 +1145,10 @@ impl NfsKlldapConfig {
 
         if let Ok(v) = std::env::var("NFS_KLLDAP_SSSD_KLLLDAP_IGNORED_ATTRIBUTES") {
             let t = v.trim().to_ascii_lowercase();
-            self.sssd.kllldap_ignored_attributes = Some(t == "true" || t == "1" || t == "yes" || t == "on");
+            if !t.is_empty() {
+                self.sssd.kllldap_ignored_attributes =
+                    Some(t == "true" || t == "1" || t == "yes" || t == "on");
+            }
         }
 
         if let Ok(v) = std::env::var("NFS_KLLDAP_SSSD_LDAP_TLS_REQCERT") {
@@ -700,7 +1165,10 @@ impl NfsKlldapConfig {
         }
         if let Ok(v) = std::env::var("NFS_KLLDAP_SSSD_LDAP_ID_USE_START_TLS") {
             let t = v.trim().to_ascii_lowercase();
-            self.sssd.ldap_id_use_start_tls = Some(t == "true" || t == "1" || t == "yes" || t == "on");
+            if !t.is_empty() {
+                self.sssd.ldap_id_use_start_tls =
+                    Some(t == "true" || t == "1" || t == "yes" || t == "on");
+            }
         }
 
         if std::env::var("NFS_KLLDAP_WEBUI_TLS").is_ok() {
@@ -719,6 +1187,29 @@ impl NfsKlldapConfig {
                 self.webui.tls_key = Some(t.to_string());
             }
         }
+    }
+
+    /// The security flavor of a share that names none.
+    pub fn effective_default_security(&self) -> &str {
+        if self.standalone {
+            "sys"
+        } else {
+            &self.ganesha.default_security
+        }
+    }
+
+    /// False for a share asking for Kerberos on a standalone server.
+    pub fn share_is_exported(&self, share: &Share) -> bool {
+        let kerberos = share
+            .security
+            .as_deref()
+            .is_some_and(|s| s.trim().starts_with("krb5"));
+        !(self.standalone && kerberos)
+    }
+
+    /// Standalone leaves group lists to the client unless the share says so.
+    pub fn effective_manage_gids(&self, share: &Share) -> bool {
+        share.manage_gids.unwrap_or(!self.standalone)
     }
 
     /// Returns the Ganesha EXPORT Path and fs probe target for a share.
@@ -782,6 +1273,73 @@ mod container_path_validation_tests {
     }
 
     #[test]
+    fn schemeless_ldap_uri_loads_with_warning_but_save_refuses_it() {
+        let mut cfg = minimal_cfg_with_share(minimal_share());
+        cfg.ldap_uri = "klldap.test:6360".into();
+        assert!(cfg.check_for_save(None).is_err());
+        // Already on disk unchanged must not block unrelated edits.
+        assert!(cfg.check_for_save(Some(&cfg)).is_ok());
+        // Load still succeeds for 1.0 backwards compatibility.
+        cfg.kerberos.realm = Some("TEST.COM".into());
+        assert!(cfg.validate_and_derive().is_ok());
+    }
+
+    #[test]
+    fn trailing_slash_duplicate_paths_load_for_1_0_compat_but_save_refuses_new() {
+        let mut a = minimal_share();
+        a.name = "a".into();
+        a.container_path = "/export/shared".into();
+        a.pseudo_path = Some("/shared".into());
+        let mut b = minimal_share();
+        b.name = "b".into();
+        b.container_path = "/export/shared/".into();
+        b.pseudo_path = Some("/shared/".into());
+        let mut cfg = minimal_cfg_with_share(a);
+        cfg.shares.push(b);
+        assert!(cfg.validate_and_derive().is_ok(), "1.0 trailing-slash config must still load");
+        assert!(cfg.check_for_save(None).is_err(), "new trailing-slash duplicate must be refused on save");
+        assert!(cfg.check_for_save(Some(&cfg)).is_ok(), "unchanged on-disk duplicate only warns");
+    }
+
+    #[test]
+    fn deleting_first_share_keeps_second_share_existing_concern_non_fatal() {
+        let mut first = minimal_share();
+        first.name = "first".into();
+        first.container_path = "/export/first".into();
+        let mut second = minimal_share();
+        second.name = "second".into();
+        second.container_path = "/export/a/../second".into();
+        let mut on_disk = minimal_cfg_with_share(first);
+        on_disk.shares.push(second.clone());
+
+        let after_delete = minimal_cfg_with_share(second);
+        let warnings = after_delete
+            .check_for_save(Some(&on_disk))
+            .expect("deleting share 0 must not turn share 1's existing concern into an error");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn uppercase_ldaps_scheme_passes_both_save_and_startup_checks() {
+        assert!(has_ldap_scheme("LDAPS://klldap.test:6360"));
+        assert!(crate::startup::ldap_uri_is_structurally_valid("LDAPS://klldap.test:6360"));
+        let mut cfg = minimal_cfg_with_share(minimal_share());
+        cfg.ldap_uri = "LDAPS://klldap.test:6360".into();
+        assert!(cfg.check_for_save(None).is_ok());
+    }
+
+    #[test]
+    fn blank_start_tls_env_does_not_clobber_file_value() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cfg = minimal_cfg_with_share(minimal_share());
+        cfg.sssd.ldap_id_use_start_tls = Some(true);
+        std::env::set_var("NFS_KLLDAP_SSSD_LDAP_ID_USE_START_TLS", "   ");
+        cfg.apply_core_env_overrides();
+        std::env::remove_var("NFS_KLLDAP_SSSD_LDAP_ID_USE_START_TLS");
+        assert_eq!(cfg.sssd.ldap_id_use_start_tls, Some(true));
+    }
+
+    #[test]
     fn serve_path_for_returns_container_path() {
         let share = minimal_share();
         let mut cfg = minimal_cfg_with_share(share);
@@ -801,5 +1359,173 @@ mod container_path_validation_tests {
 
         cfg.webui.session_timeout_minutes = None;
         cfg.validate_and_derive().expect("unset means the default");
+    }
+
+    type Edit = fn(&mut NfsKlldapConfig);
+
+    fn edited(edit: Edit) -> NfsKlldapConfig {
+        let mut cfg = minimal_cfg_with_share(minimal_share());
+        edit(&mut cfg);
+        cfg
+    }
+
+    const UNUSUAL: [(&str, Edit); 8] = [
+        ("ldap_uri", |c| c.ldap_uri = "ldaps://klldap.test:636\nx".into()),
+        ("sssd.ldap_default_bind_dn", |c| c.sssd.ldap_default_bind_dn = "uid=a\nb".into()),
+        ("sssd.ldap_default_authtok", |c| c.sssd.ldap_default_authtok = "one\ntwo".into()),
+        ("sssd.ldap_user_search_base", |c| {
+            c.sssd.ldap_user_search_base = Some("ou=a\rou=b".into())
+        }),
+        ("shares[0].name", |c| c.shares[0].name = "a\nb".into()),
+        ("shares[0].pseudo_path", |c| c.shares[0].pseudo_path = Some("/a\nb".into())),
+        ("shares[0].container_path", |c| c.shares[0].container_path = "/export/a\u{1}".into()),
+        ("kerberos.realm", |c| c.kerberos.realm = Some("TEST COM".into())),
+    ];
+
+    #[test]
+    fn unusual_values_load() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        for (field, edit) in UNUSUAL {
+            edited(edit).validate_and_derive().expect(field);
+        }
+    }
+
+    #[test]
+    fn loading_keeps_one_line_and_other_control_characters() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let mut cfg = minimal_cfg_with_share(minimal_share());
+        cfg.sssd.ldap_default_authtok = "\none\ntwo".into();
+        cfg.sssd.ldap_default_bind_dn = "uid=a\u{1b}\tb\r\n".into();
+        cfg.validate_and_derive().expect("loads");
+        assert_eq!(cfg.sssd.ldap_default_authtok, "one");
+        assert_eq!(cfg.sssd.ldap_default_bind_dn, "uid=a\u{1b}\tb");
+    }
+
+    #[test]
+    fn shares_that_cut_to_the_same_name_still_load() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let mut cfg = minimal_cfg_with_share(minimal_share());
+        let mut second = minimal_share();
+        second.name = "movies\nb".into();
+        second.container_path = "/export/other".into();
+        cfg.shares[0].name = "movies\na".into();
+        cfg.shares.push(second);
+        cfg.validate_and_derive().expect("loads");
+    }
+
+    #[test]
+    fn saving_refuses_a_new_problem_and_names_only_the_field() {
+        for (field, edit) in UNUSUAL {
+            let clean = minimal_cfg_with_share(minimal_share());
+            let err = edited(edit)
+                .check_for_save(Some(&clean))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(field), "{field}: {err}");
+            assert!(!err.contains("two"), "{err}");
+        }
+    }
+
+    #[test]
+    fn saving_only_warns_about_a_problem_already_on_disk() {
+        for (field, edit) in UNUSUAL {
+            let disk = edited(edit);
+            let mut next = edited(edit);
+            next.navahi_discovery = true;
+            let warnings = next.check_for_save(Some(&disk)).expect(field);
+            assert_eq!(warnings.len(), 1, "{field}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn a_loaded_config_keeps_its_old_problems_in_view() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        for (field, edit) in UNUSUAL {
+            let mut loaded = edited(edit);
+            loaded.validate_and_derive().expect(field);
+            let mut clean = minimal_cfg_with_share(minimal_share());
+            clean.validate_and_derive().expect("valid");
+            assert!(loaded.check_for_save(Some(&clean)).is_err(), "{field}");
+            assert!(!loaded.check_for_save(Some(&loaded)).expect(field).is_empty());
+            let parsed = edited(edit);
+            assert!(!parsed.check_for_save(Some(&loaded)).expect(field).is_empty());
+        }
+    }
+
+    #[test]
+    fn parent_components_load_and_save_refuses_only_changes() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let disk = edited(|c| c.shares[0].container_path = "/export/a/../movies".into());
+        disk.clone().validate_and_derive().expect("loading keeps the share");
+        assert_eq!(disk.check_for_save(Some(&disk)).unwrap().len(), 1);
+        assert!(disk.check_for_save(None).is_err());
+        let changed = edited(|c| c.shares[0].container_path = "/export/b/../movies".into());
+        assert!(changed.check_for_save(Some(&disk)).is_err());
+    }
+
+    #[test]
+    fn root_as_container_root_loads_but_is_not_newly_saved() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let next = edited(|c| c.storage.container_root = "/".into());
+        next.clone().validate_and_derive().expect("loading keeps the share");
+        let clean = minimal_cfg_with_share(minimal_share());
+        let err = next.check_for_save(Some(&clean)).unwrap_err().to_string();
+        assert!(err.contains("container_root"), "{err}");
+    }
+
+    #[test]
+    fn ordinary_paths_pass_the_save_check() {
+        let cfg = edited(|c| c.shares[0].container_path = "/export/..hidden/a..b".into());
+        assert!(cfg.check_for_save(None).unwrap().is_empty());
+    }
+
+    fn standalone_cfg() -> NfsKlldapConfig {
+        NfsKlldapConfig {
+            standalone: true,
+            shares: vec![minimal_share()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn standalone_needs_no_directory_settings() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let mut cfg = standalone_cfg();
+        cfg.validate_and_derive().expect("valid");
+        assert_eq!(cfg.effective_default_security(), "sys");
+        assert_eq!(cfg.nfsv4_domain(), "localdomain");
+        assert_eq!(cfg.effective_realm(), "");
+    }
+
+    #[test]
+    fn empty_ldap_uri_without_standalone_is_still_unfinished() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let mut cfg = standalone_cfg();
+        cfg.standalone = false;
+        let err = cfg.validate_and_derive().unwrap_err().to_string();
+        assert!(err.contains("ldap_uri"), "{err}");
+    }
+
+    #[test]
+    fn standalone_keeps_the_directory_settings_and_exports_by_security() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let mut cfg = minimal_cfg_with_share(minimal_share());
+        cfg.standalone = true;
+        cfg.ganesha.default_security = "krb5p".into();
+        cfg.validate_and_derive().expect("valid");
+        assert_eq!(cfg.ldap_uri, "ldaps://klldap.test:6360");
+        assert_eq!(cfg.ganesha.default_security, "krb5p");
+        assert!(cfg.share_is_exported(&cfg.shares[0]));
+        assert!(!cfg.effective_manage_gids(&cfg.shares[0]));
+
+        cfg.shares[0].security = Some("krb5i".into());
+        cfg.validate_and_derive().expect("the share is left out, not refused");
+        assert!(!cfg.share_is_exported(&cfg.shares[0]));
+
+        cfg.shares[0].security = Some("sys".into());
+        cfg.shares[0].manage_gids = Some(true);
+        cfg.validate_and_derive().expect("valid");
+        assert!(cfg.share_is_exported(&cfg.shares[0]));
+        assert!(cfg.effective_manage_gids(&cfg.shares[0]));
     }
 }

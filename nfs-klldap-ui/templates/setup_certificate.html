@@ -1,0 +1,30 @@
+{# What is known about KLLDAP's certificate: part of the setup page, and the answer to its Check button. #}
+{% if let Some(address) = certificate.in_order %}
+<p class="alert alert-success">Found KLLDAP at {{ address }}. Its certificate is in order.</p>
+{% endif %}
+{% if let Some(why) = certificate.problem %}
+<p class="alert alert-danger" id="error-certificate">{{ why }}</p>
+{% endif %}
+{% if let Some(sha256) = certificate.fingerprint %}
+<div class="alert alert-warning">
+    <strong>Is this your KLLDAP?</strong> This server does not know its certificate yet.
+    <div style="margin:0.5rem 0;">Fingerprint (SHA-256):<br><code style="word-break:break-all;">{{ sha256 }}</code></div>
+    {% if let Some(file) = certificate.compare_with %}
+    <div>To be sure, run this on the KLLDAP server with {{ file }}. It must print the same fingerprint:<br>
+        <code>openssl x509 -in cert.pem -noout -fingerprint -sha256</code></div>
+    {% endif %}
+    <label style="margin-top:0.5rem;">
+        <input type="checkbox" name="certificate_sha256" value="{{ sha256 }}"{% if certificate.confirmed %} checked{% endif %}>
+        I trust this certificate
+    </label>
+</div>
+{% endif %}
+{% if certificate.needs_authority %}
+<div class="alert alert-warning">
+    <label for="certificate_pem">
+        KLLDAP's certificate was issued by an authority this server does not know. Paste that authority's certificate here. Get it from whoever set up KLLDAP (the CA that signed KLLDAP's certificate).
+    </label>
+    <textarea id="certificate_pem" name="certificate_pem" rows="5" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"
+              style="width:100%; box-sizing:border-box; margin-top:0.5rem; font-family:monospace;">{{ certificate.pasted }}</textarea>
+</div>
+{% endif %}

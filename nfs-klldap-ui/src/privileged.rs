@@ -8,14 +8,40 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // chown uses nix::unistd (requires "user" feature) for direct syscall; keeps error shape
-// compatible with prior. chmod on std. (libc dep retained only if other unix needs; unused import cleaned)
-pub fn chown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+// compatible with prior. chmod on std. None for uid or gid leaves that field unchanged.
+pub fn chown(path: &Path, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+    if uid.is_none() && gid.is_none() {
+        return Ok(());
+    }
     nix::unistd::chown(
         path,
-        Some(nix::unistd::Uid::from_raw(uid)),
-        Some(nix::unistd::Gid::from_raw(gid)),
+        uid.map(nix::unistd::Uid::from_raw),
+        gid.map(nix::unistd::Gid::from_raw),
     )
     .map_err(|e| std::io::Error::other(format!("chown: {}", e)))
+}
+
+/// Removes any inherited default POSIX ACL from a newly created directory.
+/// Filesystems without POSIX ACL support are treated as having nothing to strip.
+pub fn strip_default_acl(path: &Path) -> io::Result<()> {
+    let mut cmd = std::process::Command::new("setfacl");
+    cmd.arg("-k").arg("--").arg(path);
+    let out = match nfs_klldap_config::proc_run::run_with_timeout(&mut cmd, SETFACL_CHUNK_TIMEOUT) {
+        Ok(out) => out,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io::Error::other(format!("setfacl -k: {e}"))),
+    };
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    if stderr.contains("not supported") || stderr.contains("operation not supported") {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "setfacl -k failed: {}",
+        String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("unknown error")
+    )))
 }
 
 pub fn chmod(path: &Path, mode: u32) -> io::Result<()> {
@@ -308,6 +334,33 @@ pub fn modification_spec(m: &AclModification) -> (bool, &'static str, String) {
     }
 }
 
+/// Unescapes GNU `getfacl` octal byte escapes (`\NNN`) in `# file: ` headers
+/// so filenames with spaces or non-ASCII UTF-8 bytes match their real paths.
+fn unescape_getfacl_path(raw: &str) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() {
+            let (d0, d1, d2) = (b[i + 1], b[i + 2], b[i + 3]);
+            if (b'0'..=b'3').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let byte = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
 /// One batched getfacl over many paths: returns the subset whose ACL is
 /// extended (named entries, mask, or default entries). Powers the tree's
 /// `+` marker without a subprocess per row. Unreadable paths are skipped by
@@ -335,7 +388,7 @@ pub fn extended_acl_paths(paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
             if let (Some(p), true) = (current.take(), current_extended) {
                 result.push(p);
             }
-            current = Some(PathBuf::from(file));
+            current = Some(unescape_getfacl_path(file));
             current_extended = false;
             continue;
         }
@@ -542,12 +595,21 @@ mod direct_privileged_fs_tests {
         // Use current ids (safe values); proves nix::unistd::chown body executed.
         let uid = nix::unistd::getuid().as_raw();
         let gid = nix::unistd::getgid().as_raw();
-        let r = chown(&p, uid, gid);
+        assert!(chown(&p, None, None).is_ok(), "None/None chown is a no-op");
+        let r = chown(&p, Some(uid), Some(gid));
         if let Err(e) = r {
             let s = e.to_string();
             assert!(s.contains("chown") || s.contains("EPERM") || s.contains("Operation not permitted"), "chown error must originate from nix path: {}", s);
         }
         // At minimum the file remains accessible.
         assert!(std::fs::metadata(&p).is_ok());
+    }
+
+    #[test]
+    fn getfacl_octal_escapes_decode_spaces_and_utf8() {
+        assert_eq!(
+            unescape_getfacl_path("/export/my\\040dir/caf\\303\\251.txt"),
+            PathBuf::from("/export/my dir/café.txt")
+        );
     }
 }

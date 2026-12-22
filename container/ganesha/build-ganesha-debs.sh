@@ -3,20 +3,23 @@
 # Runs as root inside the ganesha-build Docker stage (debian:13-slim).
 # Fetches the stock Debian unstable source, applies klldap-packaging.patch,
 # builds arch packages, and gates the result on the Phase 2 invariants
-# (no wbclient, POSIX-ACL capability present, VFS as the only FSAL).
+# (no wbclient, POSIX-ACL capability present, VFS as the only FSAL) and on
+# the security backports (reply-cache patch applied, NFSACL not built).
 set -eu
 
 GANESHA_DEBVER="${GANESHA_DEBVER:-9.13-1}"
-KLLDAP_DEBVER="${KLLDAP_DEBVER:-9.13-1+klldap3}"
+KLLDAP_DEBVER="${KLLDAP_DEBVER:-9.13-1+klldap4}"
 GANESHA_UPSTREAM="${GANESHA_UPSTREAM:-9.13}"
 POOL="https://deb.debian.org/debian/pool/main/n/nfs-ganesha"
+# Permanent copy of the same files, as Debian first published them.
+SNAPSHOT="https://snapshot.debian.org/archive/debian/20260626T144905Z/pool/main/n/nfs-ganesha"
 PATCH="/ganesha-build/klldap-packaging.patch"
 OUT="/debs"
 
 # Content pins recorded 2026-07-10 from the .dsc (see
 # container/ganesha/README.md). Unstable sources rotate out of the pool when
-# superseded — if the download 404s, fetch the same filenames from
-# snapshot.debian.org and verify against these same hashes.
+# superseded, so the download falls back to snapshot.debian.org. Both are
+# checked against these hashes.
 DSC_SHA256="9dddb6a05a56813eb21f9c46dfb638254480ac3084adbf0d8ebf0291ba0b71a2"
 DEBTAR_SHA256="9154868dcc437555c0e13324dfd0939e01acee238bdc1c4bf4e87c40243b425c"
 ORIG_SHA256="d618efdd3284698c81d50c19330d69fd12ae160732eaf3750085cf14d4eb4efa"
@@ -35,7 +38,8 @@ cd /ganesha-src
 for f in "nfs-ganesha_${GANESHA_DEBVER}.dsc" \
          "nfs-ganesha_${GANESHA_DEBVER}.debian.tar.xz" \
          "nfs-ganesha_${GANESHA_UPSTREAM}.orig.tar.gz"; do
-    curl -fsSL --retry 3 -o "$f" "${POOL}/${f}"
+    curl -fsSL --retry 3 -o "$f" "${POOL}/${f}" ||
+        curl -fsSL --retry 5 --retry-delay 5 -o "$f" "${SNAPSHOT}/${f}"
 done
 cat > SHA256SUMS <<EOF
 ${DSC_SHA256}  nfs-ganesha_${GANESHA_DEBVER}.dsc
@@ -55,6 +59,21 @@ built_ver="$(dpkg-parsechangelog -S Version)"
     echo "FATAL: changelog version '$built_ver' != expected '$KLLDAP_DEBVER'" >&2
     exit 1
 }
+
+# Apply the debian/patches series now (dpkg-buildpackage would do it later), so
+# that a missing backport fails the build before the long compile. Each line
+# below exists only after klldap-nfs4-reply-cache.patch.
+dpkg-source --before-build .
+require_line() {
+    grep -qF "$2" "$1" || {
+        echo "FATAL: reply-cache patch not applied: '$2' missing from $1" >&2; exit 1
+    }
+}
+require_line src/Protocols/NFS/nfs4_op_read.c 'res_READ4->status = NFS4ERR_REP_TOO_BIG_TO_CACHE;'
+require_line src/Protocols/NFS/nfs4_op_read.c 'resp->nfs_resop4_u.opread_plus.rpr_status ='
+require_line src/Protocols/NFS/nfs4_op_readdir.c 'res_READDIR4->status = NFS4ERR_REP_TOO_BIG_TO_CACHE;'
+require_line src/Protocols/NFS/nfs4_op_sequence.c 'data->sa_cachethis = false;'
+echo "source gate passed: reply-cache patch applied"
 
 apt-get build-dep -y -t trixie-backports --no-install-recommends ./
 dpkg-buildpackage -us -uc -B -jauto
@@ -79,7 +98,10 @@ fi
 if grep -q '^#define ENABLE_VFS_DEBUG_ACL' "$cfg"; then
     echo "FATAL: ENABLE_VFS_DEBUG_ACL defined in $cfg (in-memory debug store must stay off)" >&2; exit 1
 fi
-echo "config.h gates passed ($cfg): MSPAC off, POSIX-ACL backend on, debug store off"
+if grep -q '^#define USE_NFSACL3' "$cfg"; then
+    echo "FATAL: USE_NFSACL3 defined in $cfg (NFSACL must not be built)" >&2; exit 1
+fi
+echo "config.h gates passed ($cfg): MSPAC off, POSIX-ACL backend on, debug store off, NFSACL off"
 
 arch="$(dpkg-architecture -qDEB_HOST_ARCH)"
 core_deb="../nfs-ganesha_${KLLDAP_DEBVER}_${arch}.deb"

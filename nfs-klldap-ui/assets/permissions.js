@@ -72,10 +72,15 @@
             if (inp.dataset.clrWired) return;
             inp.dataset.clrWired = '1';
             inp.addEventListener('input', () => {
-                const hidden = inp.name === 'owner_user'
-                    ? root.querySelector('input[name="owner_user_uid"]')
-                    : root.querySelector('input[name="owner_group_gid"]');
+                const isUser = inp.name === 'owner_user';
+                const hidden = root.querySelector(
+                    isUser ? 'input[name="owner_user_uid"]' : 'input[name="owner_group_gid"]'
+                );
                 if (hidden) hidden.value = '';
+                const changed = root.querySelector(
+                    isUser ? 'input[name="owner_user_changed"]' : 'input[name="owner_group_changed"]'
+                );
+                if (changed) changed.value = '1';
             });
         });
     }
@@ -253,9 +258,10 @@
         const perms = addFormPerms(form);
         if (!name || perms === '---') return;
         const typ = form.dataset.typ || 'user';
-        const idm = name.match(/(\d+)/);
+        // Only a bare number or a picked "(UID n)" label is an id; "user2" is a name.
+        const idm = name.match(/^(\d+)$/) || name.match(/\((?:[UG]ID )?(\d+)\)$/);
         const id = inp.dataset.pickId || (idm ? idm[1] : '');
-        const clean = name.replace(/\s*\(?\d+\)?\s*$/, '').trim() || name;
+        const clean = name.replace(/\s*\((?:[UG]ID )?\d+\)$/, '').trim() || name;
         const cat = pane.querySelector('.acl-cat[data-cat="' + typ + '"]');
         const rows = cat && cat.nextElementSibling;
         if (!rows) return;
@@ -470,10 +476,23 @@
             const ffield = form.querySelector('.file-mode-field');
             const fmNote = ffield && ffield.value
                 ? '\nFiles will get mode ' + ffield.value + '; directories keep execute wherever read is granted.' : '';
+            const ownerChanged = (form.querySelector('input[name="owner_user_changed"]') || {}).value === '1';
+            const groupChanged = (form.querySelector('input[name="owner_group_changed"]') || {}).value === '1';
+            const ownParts = [];
+            if (ownerChanged) {
+                const u = ((form.querySelector('input[name="owner_user"]') || {}).value || '').trim();
+                if (u) ownParts.push('owner ' + u);
+            }
+            if (groupChanged) {
+                const g = ((form.querySelector('input[name="owner_group"]') || {}).value || '').trim();
+                if (g) ownParts.push('group ' + g);
+            }
+            const ownNote = ownParts.length
+                ? '\nOwnership will be set to ' + ownParts.join(' and ') + '.' : '';
             if (scope === 'all'
-                && !confirm('Recursively apply to EVERYTHING under\n' + state.currentPath + ' (all subdirectories and files)?' + fmNote)) return;
+                && !confirm('Recursively apply to EVERYTHING under\n' + state.currentPath + ' (all subdirectories and files)?' + fmNote + ownNote)) return;
             if (scope === 'single'
-                && !confirm('Apply to ' + state.currentPath + ' and every file directly inside it?' + fmNote)) return;
+                && !confirm('Apply to ' + state.currentPath + ' and every file directly inside it?' + fmNote + ownNote)) return;
             // Read the staged ACL edits now — the /apply response swaps the
             // panel body for the applying placeholder.
             const opsField = form.querySelector('.acl-ops-field');
@@ -622,9 +641,12 @@
             const label = (suggestion.textContent || '').trim();
             const nameInput = container.querySelector('input[name="owner_user"]');
             const uidInput  = container.querySelector('input[name="owner_user_uid"]');
+            const changedInput = container.querySelector('input[name="owner_user_changed"]');
             if (nameInput) nameInput.value = label || userId;
             // uid 0 (nobody) is a real id — `uid || ''` would drop it.
             if (uidInput)  uidInput.value = Number.isFinite(uid) ? String(uid) : '';
+            if (changedInput) changedInput.value = '1';
+            state.dirty = true;
             if (suggBox) suggBox.innerHTML = '';
             return;
         }
@@ -634,9 +656,12 @@
             const label = (suggestion.textContent || '').trim();
             const nameInput = container.querySelector('input[name="owner_group"]');
             const gidInput  = container.querySelector('input[name="owner_group_gid"]');
+            const changedInput = container.querySelector('input[name="owner_group_changed"]');
             if (nameInput) nameInput.value = label || groupId;
             // gid 0 (nobody) is a real id — `gid || ''` would drop it.
             if (gidInput)  gidInput.value = Number.isFinite(gid) ? String(gid) : '';
+            if (changedInput) changedInput.value = '1';
+            state.dirty = true;
             if (suggBox) suggBox.innerHTML = '';
         }
     });

@@ -40,8 +40,18 @@ pub fn request_full_recycle() {
 }
 
 #[cfg(unix)]
+fn valid_pid(pid: u32) -> Option<Pid> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    Some(Pid::from_raw(pid as i32))
+}
+
+#[cfg(unix)]
 fn signal_process(pid: u32, sig: Signal) {
-    let _ = kill(Pid::from_raw(pid as i32), sig);
+    if let Some(p) = valid_pid(pid) {
+        let _ = kill(p, sig);
+    }
 }
 
 pub fn signal_process_term(pid: u32) {
@@ -103,8 +113,8 @@ pub fn install_signal_handlers() -> Result<(), String> {
 }
 
 pub fn signal_supervisor_hup(pid: u32) -> Result<(), String> {
-    if pid == 0 {
-        return Err("invalid supervisor pid 0".to_string());
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(format!("invalid supervisor pid {pid}"));
     }
     #[cfg(unix)]
     {
@@ -121,8 +131,8 @@ pub fn signal_supervisor_hup(pid: u32) -> Result<(), String> {
 /// Asks the supervisor for a forced full service recycle (SIGUSR1), as opposed
 /// to the scoped graceful apply that SIGHUP performs.
 pub fn signal_supervisor_full_recycle(pid: u32) -> Result<(), String> {
-    if pid == 0 {
-        return Err("invalid supervisor pid 0".to_string());
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(format!("invalid supervisor pid {pid}"));
     }
     #[cfg(unix)]
     {

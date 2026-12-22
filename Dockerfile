@@ -2,7 +2,7 @@
 ARG FEDORA_VERSION=44
 FROM registry.fedoraproject.org/fedora-minimal:${FEDORA_VERSION} AS chef
 
-# Build deps for Rust (openldap-clients for ldapsearch is in runtime only; used by setup wizard probes)
+# Build deps for Rust
 # openssl-devel + krb5-devel removed (2026 audit): we only use rustls+ring (no openssl-sys linking).
 # perl + pkgconf also removed: ring ships pregenerated asm; no pkg-config crate in the tree.
 #
@@ -62,8 +62,16 @@ RUN mkdir -p nfs-klldap-identity/src \
     printf '%s\n' 'fn main() {}' > nfs-klldap-config/src/bin/nfs_klldap_startup.rs && \
     printf '%s\n' 'fn main() {}' > nfs-klldap-config/src/bin/idhelper/main.rs && \
     printf '%s\n' 'fn main() {}' > nfs-klldap-ui/src/main.rs
-RUN cargo chef cook --release --recipe-path recipe.json
+RUN set -euxo pipefail && \
+    case "$(uname -m)" in \
+        x86_64)  TARGET="x86_64-unknown-linux-gnu" ;; \
+        aarch64) TARGET="aarch64-unknown-linux-gnu" ;; \
+        *)       echo "Unsupported architecture: $(uname -m)" && exit 1 ;; \
+    esac && \
+    cargo chef cook --release --target "$TARGET" --recipe-path recipe.json
 
+# The cook step leaves its own manifest with version 0.0.1 here.
+COPY --chown=nfs:nfs Cargo.toml Cargo.lock ./
 COPY --chown=nfs:nfs nfs-klldap-identity /build/nfs-klldap-identity
 COPY --chown=nfs:nfs nfs-klldap-config /build/nfs-klldap-config
 COPY --chown=nfs:nfs nfs-klldap-ui /build/nfs-klldap-ui
@@ -80,7 +88,6 @@ RUN set -euxo pipefail && \
         aarch64) TARGET="aarch64-unknown-linux-gnu" ;; \
         *)       echo "Unsupported architecture: $(uname -m)" && exit 1 ;; \
     esac && \
-    rm -rf target && \
     cargo build --release --target "$TARGET" -p nfs-klldap-config --bin nfs-klldap-config --bin nfs-klldap-startup --bin nfs-klldap-idhelper && \
     cargo build --release --target "$TARGET" -p nfs-klldap-ui --bin nfs-klldap-ui && \
     cp "target/$TARGET/release/nfs-klldap-config" "target/$TARGET/release/nfs-klldap-startup" "target/$TARGET/release/nfs-klldap-idhelper" "target/$TARGET/release/nfs-klldap-ui" /output/ && \
@@ -107,7 +114,7 @@ FROM debian:13-slim
 # getgrouplist return fix; see container/ganesha/README.md). Rollback: the
 # tagged 9.6+klldap1 image (Phase 1 anchor), or stock
 # nfs-ganesha=9.6-1~bpo13+1 from trixie-backports.
-ARG GANESHA_VERSION=9.13-1+klldap3
+ARG GANESHA_VERSION=9.13-1+klldap4
 
 # Version label rides in from make (branch-as-version; "dev" for a bare
 # docker build). The binaries stamp themselves from .git independently.
@@ -134,7 +141,7 @@ ENV NSS_EXTRAUSERS_GROUP=/var/lib/extrausers/group
 #         avahi-daemon (Navahi mDNS advertisement: static XMLs in /etc/avahi/services, enable-dbus=no,
 #         supervised by pid-1 only while navahi_discovery = true; /run/avahi-daemon is daemon-created),
 #         inotify-tools (conf-watcher), procps (pgrep/pkill in supervisor/health), iproute2 (ip/ss for bridge/net checks).
-#   Probes: ldap-utils (ldapsearch in startup wizard bind/DNS checks), netcat-openbsd (nc in ldap reachability).
+#   Probes: netcat-openbsd (nc in ldap reachability and for the idhelper socket in ganesha-ctl).
 #   Base debian:13-slim already provides: hostname, findutils, dpkg (for dpkg-architecture), coreutils (id/getent/timeout), etc.
 #   Removed as unused: openssl (no /usr/bin/openssl calls anywhere), hostname (redundant with base).
 COPY --from=ganesha-build /debs/ /tmp/ganesha-debs/
@@ -156,7 +163,6 @@ RUN set -eux; \
         krb5-user \
         dbus rpcbind avahi-daemon \
         inotify-tools procps iproute2 netcat-openbsd \
-        ldap-utils \
         libnss-wrapper libnss-extrausers \
         acl; \
     apt-get clean; \

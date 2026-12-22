@@ -4,12 +4,14 @@
 #![deny(clippy::unwrap_used)]
 
 use std::fs;
+use std::io;
+use std::ops::ControlFlow;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 
-use walkdir::{DirEntry, WalkDir};
+use crate::share_handle::{name_handles, walk, ShareHandle, WalkEntry, Walked};
 
 /// Kind of a listed child: directory (expandable, condensed perms editor) or regular file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +55,7 @@ pub enum ApplyScope {
 }
 
 impl ApplyScope {
-    /// WalkDir depth budget for the scope (0 = the root entry only).
+    /// Walk depth budget for the scope (0 = the root entry only).
     fn max_depth(self) -> usize {
         match self {
             ApplyScope::DirOnly => 0,
@@ -166,9 +168,11 @@ impl FsManager {
             .map(|s| self.config.serve_path_for(s))
             .unwrap_or_default();
         let container_path = self.host_path_to_container_path(host_path).ok();
-        let container_exists = container_path
-            .as_ref()
-            .is_some_and(|p| std::path::Path::new(p).is_dir());
+        let container_exists = self
+            .open_in_share(host_path)
+            .ok()
+            .and_then(|(_, opened)| opened.ok()?.metadata().ok())
+            .is_some_and(|m| m.is_dir());
         PathDiagnostic {
             allowed,
             container_path,
@@ -189,10 +193,10 @@ impl FsManager {
         if !self.is_allowed(&normalized) {
             return None;
         }
-        let real_root = self.host_path_to_container_path(&normalized).ok()?;
+        let dir = self.open_in_share(&normalized).ok()?.1.ok()?;
 
         let mut entries: Vec<FsEntry> = Vec::new();
-        for entry in fs::read_dir(&real_root).ok()?.flatten() {
+        for entry in fs::read_dir(dir.path()).ok()?.flatten() {
             // read_dir's file_type does not follow symlinks, so symlinked
             // dirs/files stay excluded — matching the apply walk's skip policy.
             let Ok(ft) = entry.file_type() else { continue };
@@ -226,8 +230,7 @@ impl FsManager {
             return None;
         }
 
-        let real = self.host_path_to_container_path(&normalized).ok()?;
-        let meta = fs::metadata(&real).ok()?;
+        let meta = self.open_in_share(&normalized).ok()?.1.ok()?.metadata().ok()?;
         Some(NodeMeta {
             uid: meta.uid(),
             gid: meta.gid(),
@@ -249,8 +252,8 @@ impl FsManager {
         if !self.is_allowed(&normalized) {
             return None;
         }
-        let real = self.host_path_to_container_path(&normalized).ok()?;
-        crate::privileged::get_acl_table(&real).ok()
+        let node = self.open_in_share(&normalized).ok()?.1.ok()?;
+        crate::privileged::get_acl_table(&node.path()).ok()
     }
 
     /// Applies a single ACL modification (Set one entry or Remove one-or-more) to a real FS path
@@ -261,17 +264,21 @@ impl FsManager {
         if !self.is_allowed(&normalized) {
             return Err("Path is outside allowed managed roots".into());
         }
-        let real = self.host_path_to_container_path(&normalized).map_err(|e| e.to_string())?;
-        crate::privileged::apply_acl(&real, modification)
+        let (shown, opened) = self.open_in_share(&normalized)?;
+        let node = opened.map_err(|e| format!("ACL apply failed: {}: {}", shown.display(), e))?;
+        crate::privileged::apply_acl(&node.path(), modification)
             .map(|_| "ACL entry updated on disk".to_string())
-            .map_err(|e| format!("ACL apply failed: {}", e))
+            .map_err(|e| {
+                let msg = name_handles(&e.to_string(), &[(node, shown)]);
+                format!("ACL apply failed: {}", msg)
+            })
     }
 
     /// Whether an ACL walk entry takes the modification: symlinks never;
     /// default-layer entries exist on directories only; otherwise the POSIX
     /// scope rules apply unchanged.
-    fn acl_entry_applies(entry: &DirEntry, opts: &ApplyOptions, default_layer: bool) -> bool {
-        if default_layer && !entry.file_type().is_dir() {
+    fn acl_entry_applies(entry: &WalkEntry, opts: &ApplyOptions, default_layer: bool) -> bool {
+        if default_layer && !entry.is_dir {
             return false;
         }
         Self::should_apply_entry(entry, opts)
@@ -290,7 +297,7 @@ impl FsManager {
         if !self.is_allowed(&normalized) {
             return Err("Path is outside allowed managed roots".into());
         }
-        let real = self.host_path_to_container_path(&normalized)?;
+        let (shown, opened) = self.open_in_share(&normalized)?;
         let default_layer = matches!(
             modification,
             crate::privileged::AclModification::Set { default: true, .. }
@@ -299,23 +306,20 @@ impl FsManager {
         );
         let opts = ApplyOptions { scope, ..Default::default() };
         let mut count = 0usize;
-        for entry_res in WalkDir::new(&real)
-            .follow_links(false)
-            .max_depth(scope.max_depth())
-            .into_iter()
-        {
+        // A path that cannot be opened counts as nothing; the apply reports it.
+        let Ok(start) = opened else { return Ok(count) };
+        walk(&start, &shown, scope.max_depth(), &mut |step| {
             if progress.cancelled.load(Ordering::Relaxed) {
-                break;
+                return ControlFlow::Break(());
             }
-            let entry: DirEntry = match entry_res {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            if Self::acl_entry_applies(&entry, &opts, default_layer) {
-                count += 1;
-                progress.processed.fetch_add(1, Ordering::Relaxed);
+            if let Walked::Entry(entry) = step {
+                if Self::acl_entry_applies(&entry, &opts, default_layer) {
+                    count += 1;
+                    progress.processed.fetch_add(1, Ordering::Relaxed);
+                }
             }
-        }
+            ControlFlow::Continue(())
+        });
         Ok(count)
     }
 
@@ -335,7 +339,7 @@ impl FsManager {
         if !self.is_allowed(&normalized) {
             return Err("Path is outside allowed managed roots".into());
         }
-        let real = self.host_path_to_container_path(&normalized)?;
+        let (shown, opened) = self.open_in_share(&normalized)?;
         let default_layer = matches!(
             dir_modification,
             crate::privileged::AclModification::Set { default: true, .. }
@@ -348,22 +352,25 @@ impl FsManager {
         let opts = ApplyOptions { scope, continue_on_error: true, ..Default::default() };
 
         let mut result = ApplyResult::default();
-        let mut dir_chunk: Vec<PathBuf> = Vec::with_capacity(CHUNK);
-        let mut file_chunk: Vec<PathBuf> = Vec::with_capacity(CHUNK);
-        let flush = |chunk: &mut Vec<PathBuf>,
+        // The handles stay open until setfacl has run on their chunk.
+        let mut dir_chunk: Vec<(ShareHandle, PathBuf)> = Vec::with_capacity(CHUNK);
+        let mut file_chunk: Vec<(ShareHandle, PathBuf)> = Vec::with_capacity(CHUNK);
+        let flush = |chunk: &mut Vec<(ShareHandle, PathBuf)>,
                      m: &crate::privileged::AclModification,
                      result: &mut ApplyResult| {
             if chunk.is_empty() {
                 return;
             }
-            match crate::privileged::apply_acl_many(chunk, m) {
+            let targets: Vec<PathBuf> = chunk.iter().map(|(h, _)| h.path()).collect();
+            match crate::privileged::apply_acl_many(&targets, m) {
                 Ok(()) => {
                     result.changed += chunk.len();
                     progress.changed.fetch_add(chunk.len(), Ordering::Relaxed);
                 }
                 Err(e) => {
-                    let first = chunk.first().cloned().unwrap_or_default();
-                    let msg = format!("setfacl on {} paths: {}", chunk.len(), e);
+                    let first = chunk.first().map(|(_, shown)| shown.clone()).unwrap_or_default();
+                    let reason = name_handles(&e.to_string(), chunk);
+                    let msg = format!("setfacl on {} paths: {}", chunk.len(), reason);
                     result.errors.push((first.clone(), msg.clone()));
                     progress.error_count.fetch_add(1, Ordering::Relaxed);
                     if let Ok(mut errs) = progress.recent_errors.lock() {
@@ -378,50 +385,42 @@ impl FsManager {
             chunk.clear();
         };
 
-        for entry_res in WalkDir::new(&real)
-            .follow_links(false)
-            .max_depth(scope.max_depth())
-            .into_iter()
-        {
-            if progress.cancelled.load(Ordering::Relaxed) {
-                break;
+        let start = match opened {
+            Ok(h) => h,
+            Err(e) => {
+                Self::record_error(&mut result, progress, shown, e.to_string());
+                return Ok(result);
             }
-            let entry: DirEntry = match entry_res {
-                Ok(e) => e,
-                Err(e) => {
-                    let p = e
-                        .path()
-                        .map(|pp| pp.to_path_buf())
-                        .unwrap_or_else(|| PathBuf::from("<unknown>"));
-                    result.errors.push((p, e.to_string()));
-                    progress.error_count.fetch_add(1, Ordering::Relaxed);
-                    continue;
+        };
+        walk(&start, &shown, scope.max_depth(), &mut |step| {
+            if progress.cancelled.load(Ordering::Relaxed) {
+                return ControlFlow::Break(());
+            }
+            let entry = match step {
+                Walked::Entry(entry) if Self::acl_entry_applies(&entry, &opts, default_layer) => entry,
+                Walked::Entry(_) | Walked::Link => {
+                    result.skipped += 1;
+                    progress.skipped.fetch_add(1, Ordering::Relaxed);
+                    return ControlFlow::Continue(());
+                }
+                Walked::Failed(path, e) => {
+                    Self::record_error(&mut result, progress, path, e.to_string());
+                    return ControlFlow::Continue(());
                 }
             };
-            if entry.file_type().is_symlink() {
-                result.skipped += 1;
-                progress.skipped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            if !Self::acl_entry_applies(&entry, &opts, default_layer) {
-                result.skipped += 1;
-                progress.skipped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
             *progress.last_path.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(entry.path().display().to_string());
-            if entry.file_type().is_dir() {
-                dir_chunk.push(entry.path().to_path_buf());
-                if dir_chunk.len() >= CHUNK {
-                    flush(&mut dir_chunk, dir_modification, &mut result);
-                }
+                Some(entry.shown.display().to_string());
+            let (chunk, modification) = if entry.is_dir {
+                (&mut dir_chunk, dir_modification)
             } else {
-                file_chunk.push(entry.path().to_path_buf());
-                if file_chunk.len() >= CHUNK {
-                    flush(&mut file_chunk, file_modification, &mut result);
-                }
+                (&mut file_chunk, file_modification)
+            };
+            chunk.push((entry.handle, entry.shown));
+            if chunk.len() >= CHUNK {
+                flush(chunk, modification, &mut result);
             }
-        }
+            ControlFlow::Continue(())
+        });
         flush(&mut dir_chunk, dir_modification, &mut result);
         flush(&mut file_chunk, file_modification, &mut result);
         Ok(result)
@@ -438,11 +437,12 @@ impl FsManager {
         if !self.is_allowed(&normalized) {
             return extended;
         }
-        let Ok(real_dir) = self.host_path_to_container_path(&normalized) else {
+        let Ok((real_dir, Ok(dir_handle))) = self.open_in_share(&normalized) else {
             return extended;
         };
+        let handle_dir = dir_handle.path();
         for chunk in names.chunks(CHUNK) {
-            let paths: Vec<PathBuf> = chunk.iter().map(|n| real_dir.join(n)).collect();
+            let paths: Vec<PathBuf> = chunk.iter().map(|n| handle_dir.join(n)).collect();
             match crate::privileged::extended_acl_paths(&paths) {
                 Ok(marked) => {
                     for abs in marked {
@@ -477,7 +477,7 @@ impl FsManager {
             return Err("Path is outside allowed managed roots".into());
         }
 
-        let target_path = self.host_path_to_container_path(&normalized)?;
+        let (shown, opened) = self.open_in_share(&normalized)?;
 
         let opts = ApplyOptions {
             scope,
@@ -485,8 +485,8 @@ impl FsManager {
             continue_on_error: true,
         };
 
-        self.count_tree(&target_path, &opts, progress)
-            .map_err(|e| format!("count failed: {}", e))
+        // A path that cannot be opened counts as nothing; the apply reports it.
+        Ok(opened.map_or(0, |start| self.count_tree(&start, &shown, &opts, progress)))
     }
 
     /// Applies permissions with progress atomics after progress.total is set.
@@ -524,7 +524,7 @@ impl FsManager {
             }
         }
 
-        let target_path = self.host_path_to_container_path(&normalized)?;
+        let (shown, opened) = self.open_in_share(&normalized)?;
 
         let opts = ApplyOptions {
             scope: spec.scope,
@@ -532,8 +532,57 @@ impl FsManager {
             continue_on_error: true,
         };
 
-        self.apply_direct_with_progress(&target_path, owner_uid, group_gid, spec.mode, &opts, progress)
+        let start = match opened {
+            Ok(h) => h,
+            Err(e) => {
+                let mut result = ApplyResult::default();
+                Self::record_error(&mut result, progress, shown, e.to_string());
+                return Ok(result);
+            }
+        };
+        self.apply_tree_with_progress(&start, &shown, owner_uid, group_gid, spec.mode, &opts, progress)
             .map_err(|e| format!("apply failed: {}", e))
+    }
+
+    /// Opens a logical path without following any link below the share's own
+    /// folder. Returns the container path to show, and the handle to work on.
+    /// The outer error means the path belongs to no share.
+    fn open_in_share(&self, host_path: &Path) -> Result<(PathBuf, io::Result<ShareHandle>), String> {
+        let real = self.host_path_to_container_path(host_path)?;
+        // A share can lie inside another one. Start from the outermost, so the
+        // inner share's own folder is checked like everything else.
+        let root = self
+            .config
+            .shares
+            .iter()
+            .map(|s| PathBuf::from(self.config.serve_path_for(s)))
+            .filter(|p| real.starts_with(p))
+            .min_by_key(|p| p.components().count())
+            .unwrap_or_else(|| real.clone());
+        let rel = real.strip_prefix(&root).unwrap_or(Path::new("")).to_path_buf();
+        let opened = ShareHandle::share_root(&root).and_then(|h| h.descend(&rel));
+        Ok((real, opened))
+    }
+
+    /// The container path of a node, for checks that need a path. None when
+    /// the node is missing or a link leads to it.
+    pub(crate) fn node_container_path(&self, host_path: &Path) -> Option<PathBuf> {
+        if !self.is_allowed(host_path) {
+            return None;
+        }
+        let (real, opened) = self.open_in_share(host_path).ok()?;
+        opened.ok().map(|_| real)
+    }
+
+    fn record_error(result: &mut ApplyResult, progress: &ApplyProgress, path: PathBuf, msg: String) {
+        result.errors.push((path.clone(), msg.clone()));
+        progress.error_count.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut errs) = progress.recent_errors.lock() {
+            errs.push((path, msg));
+            if errs.len() > 10 {
+                errs.remove(0);
+            }
+        }
     }
 
     /// Maps host_path to the container path for the matching share.
@@ -582,28 +631,9 @@ impl FsManager {
         ))
     }
 
-    fn apply_direct_with_progress(
-        &self,
-        path: &Path,
-        uid: u32,
-        gid: u32,
-        mode: u32,
-        opts: &ApplyOptions,
-        progress: &ApplyProgress,
-    ) -> Result<ApplyResult, String> {
-        self.apply_tree_with_progress(path, uid, gid, mode, opts, progress)
-            .map_err(|e| format!("apply failed: {}", e))
-    }
-
-    /// Returns whether this walk entry gets chown/chmod under the options. (short circuit for symlinks)
-    fn should_apply_entry(entry: &DirEntry, opts: &ApplyOptions) -> bool {
-        let ft = entry.file_type();
-        if ft.is_symlink() {
-            return false;
-        }
-        let is_dir = ft.is_dir();
-        let is_file = ft.is_file();
-        let depth = entry.depth();
+    /// Whether this walk entry gets chown/chmod under the options.
+    fn should_apply_entry(entry: &WalkEntry, opts: &ApplyOptions) -> bool {
+        let (is_dir, is_file, depth) = (entry.is_dir, entry.is_file, entry.depth);
         match opts.scope {
             // The selected node only. A file at depth 0 happens only when the
             // walk root itself is a file (the file-target panel flow).
@@ -619,155 +649,119 @@ impl FsManager {
     /// Count-only walk that updates progress.processed and honors cancel. Used for scanning phase before apply.
     fn count_tree(
         &self,
-        root: &Path,
+        start: &ShareHandle,
+        shown: &Path,
         opts: &ApplyOptions,
         progress: &ApplyProgress,
-    ) -> std::io::Result<usize> {
+    ) -> usize {
         // Walk body is sync; always invoked from spawn_blocking in web handler for async safety.
-        let max_d = opts.scope.max_depth();
-
-        let walker = WalkDir::new(root)
-            .follow_links(false)
-            .max_depth(max_d)
-            .into_iter();
-
         let mut count = 0usize;
-        for entry_res in walker {
+        walk(start, shown, opts.scope.max_depth(), &mut |step| {
             if progress.cancelled.load(Ordering::Relaxed) {
-                break;
+                return ControlFlow::Break(());
             }
-            let entry: DirEntry = match entry_res {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            if entry.file_type().is_symlink() {
-                continue;
+            if let Walked::Entry(entry) = step {
+                if Self::should_apply_entry(&entry, opts) {
+                    *progress.last_path.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(entry.shown.display().to_string());
+                    count += 1;
+                    progress.processed.fetch_add(1, Ordering::Relaxed);
+                }
             }
-            if Self::should_apply_entry(&entry, opts) {
-                let p = entry.path().to_path_buf();
-                *progress.last_path.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(p.display().to_string());
-                count += 1;
-                progress.processed.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        Ok(count)
+            ControlFlow::Continue(())
+        });
+        count
     }
 
-    /// Applies WalkDir (sync body; caller wraps in spawn_blocking for async). Progress atomics updated live for UI apply log.
+    /// Walks and changes the tree (sync body; caller wraps in spawn_blocking for async).
+    /// Progress atomics are updated live for the UI apply log.
+    #[allow(clippy::too_many_arguments)]
     fn apply_tree_with_progress(
         &self,
-        root: &Path,
+        start: &ShareHandle,
+        shown: &Path,
         uid: u32,
         gid: u32,
         mode: u32,
         opts: &ApplyOptions,
         progress: &ApplyProgress,
-    ) -> std::io::Result<ApplyResult> {
-        // Sync walk + direct privileged calls. Progress atomics (processed/changed/phase) mutated here for live UI feedback.
+    ) -> io::Result<ApplyResult> {
         let mut result = ApplyResult::default();
-
+        let mut stopped_by: Option<io::Error> = None;
         let fusion_active = dir_mode_r_implies_x(mode) != mode;
-        let max_d = opts.scope.max_depth();
 
-        let walker = WalkDir::new(root)
-            .follow_links(false)
-            .max_depth(max_d)
-            .into_iter();
-
-        for entry_res in walker {
+        walk(start, shown, opts.scope.max_depth(), &mut |step| {
             if progress.cancelled.load(Ordering::Relaxed) {
-                break;
+                return ControlFlow::Break(());
             }
-
-            let entry: DirEntry = match entry_res {
-                Ok(e) => e,
-                Err(e) => {
-                    let p = e.path().map(|pp| pp.to_path_buf()).unwrap_or_else(|| PathBuf::from("<unknown>"));
-                    let msg = e.to_string();
-                    result.errors.push((p.clone(), msg.clone()));
-                    progress.error_count.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut errs) = progress.recent_errors.lock() {
-                        errs.push((p, msg));
-                        if errs.len() > 10 { errs.remove(0); }
-                    }
+            let entry = match step {
+                Walked::Entry(entry) if Self::should_apply_entry(&entry, opts) => entry,
+                Walked::Entry(_) | Walked::Link => {
+                    result.skipped += 1;
+                    progress.skipped.fetch_add(1, Ordering::Relaxed);
+                    return ControlFlow::Continue(());
+                }
+                Walked::Failed(path, e) => {
+                    Self::record_error(&mut result, progress, path, e.to_string());
                     if !opts.continue_on_error {
-                        return Err(std::io::Error::other(
+                        stopped_by = Some(io::Error::other(
                             "aborted on walk error (continue_on_error=false)",
                         ));
+                        return ControlFlow::Break(());
                     }
-                    continue;
+                    return ControlFlow::Continue(());
                 }
             };
 
-            let p = entry.path().to_path_buf();
-            let ft = entry.file_type();
-
-            if ft.is_symlink() {
-                result.skipped += 1;
-                progress.skipped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-
-            let should_apply = Self::should_apply_entry(&entry, opts);
-
-            if !should_apply {
-                result.skipped += 1;
-                progress.skipped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-
             // Record the path we are about to touch (for cancel reporting).
-            *progress.last_path.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(p.display().to_string());
+            *progress.last_path.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(entry.shown.display().to_string());
 
-            // Perform the actual privileged operations. Directories take the
-            // r-implies-x normalized mode; files take the explicit file mode
-            // when one was chosen (recursive scopes), else the raw main mode.
-            let entry_mode = if entry.file_type().is_dir() {
+            // Directories take the r-implies-x normalized mode; files take the
+            // explicit file mode when one was chosen (recursive scopes), else
+            // the raw main mode.
+            let entry_mode = if entry.is_dir {
                 dir_mode_r_implies_x(mode)
             } else {
                 opts.file_mode.unwrap_or(mode)
             };
-            if let Err(e) = crate::privileged::chown(&p, uid, gid) {
-                result.errors.push((p.clone(), format!("chown: {}", e)));
-                progress.error_count.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut errs) = progress.recent_errors.lock() {
-                    errs.push((p.clone(), format!("chown: {}", e)));
-                    if errs.len() > 10 { errs.remove(0); }
+            let target = entry.handle.path();
+            let done = crate::privileged::chown(&target, uid, gid)
+                .map_err(|e| ("chown", e))
+                .and_then(|()| crate::privileged::chmod(&target, entry_mode).map_err(|e| ("chmod", e)));
+            match done {
+                Ok(()) => {
+                    result.changed += 1;
+                    progress.changed.fetch_add(1, Ordering::Relaxed);
+                    // Notice only after the chmod landed: the Apply Log line
+                    // claims the fused mode is on disk.
+                    if fusion_active && entry.is_dir {
+                        result.fused_dir_count += 1;
+                        if result.fused_dirs.len() < 10 {
+                            result.fused_dirs.push(entry.shown);
+                        }
+                    }
                 }
-                if !opts.continue_on_error {
-                    return Err(e);
-                }
-            } else if let Err(e) = crate::privileged::chmod(&p, entry_mode) {
-                result.errors.push((p.clone(), format!("chmod: {}", e)));
-                progress.error_count.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut errs) = progress.recent_errors.lock() {
-                    errs.push((p.clone(), format!("chmod: {}", e)));
-                    if errs.len() > 10 { errs.remove(0); }
-                }
-                if !opts.continue_on_error {
-                    return Err(e);
-                }
-            } else {
-                result.changed += 1;
-                progress.changed.fetch_add(1, Ordering::Relaxed);
-                // Notice only after the chmod landed: the Apply Log line
-                // claims the fused mode is on disk.
-                if fusion_active && ft.is_dir() {
-                    result.fused_dir_count += 1;
-                    if result.fused_dirs.len() < 10 {
-                        result.fused_dirs.push(p.clone());
+                Err((what, e)) => {
+                    Self::record_error(&mut result, progress, entry.shown, format!("{what}: {e}"));
+                    if !opts.continue_on_error {
+                        stopped_by = Some(e);
+                        return ControlFlow::Break(());
                     }
                 }
             }
-
             progress.processed.fetch_add(1, Ordering::Relaxed);
-        }
+            ControlFlow::Continue(())
+        });
 
         // The finished flag belongs to the spawning handler (FinishOnDrop):
         // the walker is only the first phase of an apply — a staged ACL batch
         // and the final result text still follow, and a poll seeing finished
         // early would stop the Apply Log at "Finished." without them.
-        Ok(result)
+        match stopped_by {
+            Some(e) => Err(e),
+            None => Ok(result),
+        }
     }
 
     pub(crate) fn is_allowed(&self, path: &Path) -> bool {
@@ -1436,6 +1430,54 @@ mod tests {
             .expect("apply must run");
         assert_eq!(res2.fused_dir_count, 0, "an x-complete mode records no fusion");
         assert!(res2.fused_dirs.is_empty());
+    }
+
+    // Links inside a share are never followed, wherever they sit in the path.
+    #[test]
+    fn node_calls_refuse_a_path_through_a_link() {
+        let (tmp, root, fs) = make_scope_tree();
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("o.txt"), b"o").unwrap();
+        let before = mode_of(&other.join("o.txt"));
+        std::os::unix::fs::symlink(&other, root.join("link")).unwrap();
+        let (u, g) = (nix::unistd::getuid().as_raw(), nix::unistd::getgid().as_raw());
+
+        for path in ["/rootbind/link", "/rootbind/link/o.txt"] {
+            let path = Path::new(path);
+            assert!(fs.get_node_meta(path).is_none(), "{path:?}");
+            assert!(fs.list_dir(path).is_none(), "{path:?}");
+            assert!(fs.get_acl_table(path).is_none(), "{path:?}");
+            assert!(fs.node_container_path(path).is_none(), "{path:?}");
+            for scope in [ApplyScope::DirOnly, ApplyScope::ImmediateFiles, ApplyScope::All] {
+                let prog = ApplyProgress::default();
+                assert_eq!(fs.count_applicable_with_live(path, scope, &prog), Ok(0));
+                let spec = ApplySpec { mode: 0o700, scope, file_mode: Some(0o600) };
+                let res = fs.apply_permissions_with_progress(path, u, g, spec, &prog).unwrap();
+                assert_eq!((res.changed, res.errors.len()), (0, 1), "{path:?} {scope:?}");
+                assert!(res.errors[0].1.contains("never followed"), "{:?}", res.errors);
+            }
+            let m = crate::privileged::AclModification::Remove { kinds: vec![], default: false };
+            assert!(fs.apply_acl_mod(path, m).unwrap_err().contains("never followed"));
+        }
+        assert_eq!(mode_of(&other.join("o.txt")), before);
+        assert!(fs.node_container_path(Path::new("/rootbind/sub")).is_some());
+    }
+
+    #[test]
+    fn a_share_inside_another_share_is_opened_from_the_outer_one() {
+        let (tmp, root, mut fs) = make_scope_tree();
+        let mut inner = fs.config.shares[0].clone();
+        inner.host_path = "/inner".into();
+        inner.container_path = root.join("sub").to_string_lossy().into_owned();
+        fs.config.shares.push(inner);
+        assert!(fs.get_node_meta(Path::new("/inner/f2.txt")).is_some());
+
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::rename(root.join("sub"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&other, root.join("sub")).unwrap();
+        assert!(fs.get_node_meta(Path::new("/inner")).is_none());
     }
 
     // The tree browser lists one level: dirs first, then files, both sorted

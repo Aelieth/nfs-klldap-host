@@ -5,7 +5,7 @@ use axum::{
     extract::State,
     http::{
         header::{CACHE_CONTROL, CONTENT_TYPE},
-        HeaderMap, Request, Response,
+        HeaderMap, Request, Response, StatusCode,
     },
     middleware::{self, Next},
     response::{IntoResponse, Redirect},
@@ -24,15 +24,22 @@ pub mod acl_capability;
 pub(crate) mod acl_status;
 pub mod acl_watch;
 mod auth;
+mod group_share;
+pub(crate) mod certificate;
+pub(crate) mod keytab;
 mod manifest;
+mod origin;
 mod permission_tree;
+pub(crate) mod share_list;
 mod settings_form;
 mod settings;
 pub mod setup;
 
 // Pub(crate) re-exports for router assembly and in-module integration tests.
 pub(crate) use auth::{
-    current_session_token, login, login_page, logout, require_auth, setup_password,
+    check_localhost_password, current_session_token, end_first_run, enter_setup_token,
+    has_setup_proof, login, login_page, logout, open_setup_link, require_auth, setup_password,
+    setup_token_page, setup_token_refused, store_localhost_password,
 };
 pub(crate) use permission_tree::{
     acl_apply, apply_permissions, apply_progress, cancel_apply, dir_perms, index,
@@ -42,7 +49,7 @@ pub(crate) use settings::{
     clear_ldap_cache, lldap_status, reload_nfs_client, restart_status, settings_change_password,
     settings_page, settings_refresh_identity, settings_reprobe_filesystems, settings_save_raw,
     settings_save_structured, settings_save_shares, settings_test_bind, settings_test_ldap,
-    share_card_blank, system_restart,
+    share_card_blank, system_restart, webui_display_urls,
 };
 
 /// Which supervisor recycle a caller wants: the graceful shares/export apply
@@ -85,10 +92,12 @@ pub struct AppState {
     /// Best-effort primary local IP resolved once at startup (kernel route
     /// choice, no packet sent); None on routeless hosts. Overview webui row.
     pub webui_ip: Option<std::net::IpAddr>,
-    /// Overrides the setup marker path during tests only.
-    pub setup_marker_override: Option<PathBuf>,
-    /// Stores last wizard test inputs until the user clicks continue.
-    pub setup_test: Arc<StdMutex<setup::SetupTestState>>,
+    /// Whether the setup page is still needed.
+    pub setup: Arc<setup::SetupState>,
+    /// The token in the setup link and the cookies it was exchanged for.
+    pub setup_access: Arc<crate::setup_access::SetupAccess>,
+    /// Slows down repeated wrong passwords and setup links.
+    pub tries: Arc<crate::throttle::Throttle>,
     /// Enables HOST_NFS mode where the sidecar writes Ganesha fragments.
     pub host_nfs_mode: bool,
     /// Points at a mountinfo fixture that drives fs_warning badges in tests.
@@ -98,9 +107,16 @@ pub struct AppState {
     /// Persistent banner set by the ACL re-probe loop when an explicit-ACL
     /// share lands on a filesystem that can no longer store ACLs.
     pub acl_alert: Arc<StdMutex<Option<String>>>,
+    /// Asks for a KLLDAP check-in and holds its status line.
+    pub check_in: crate::check_in::CheckIn,
 }
 
 impl AppState {
+    /// False on a standalone server, where no directory is contacted.
+    pub(crate) fn directory_in_use(&self) -> bool {
+        !self.config.read().unwrap_or_else(|p| p.into_inner()).standalone
+    }
+
     /// Returns true for direct TLS or X-Forwarded-Proto https (cookie Secure).
     pub fn is_https(&self, headers: &HeaderMap) -> bool {
         self.direct_tls
@@ -187,7 +203,7 @@ async fn style_css() -> impl IntoResponse {
 }
 
 /// Stamps Cache-Control: no-store on HTML responses that set no cache policy.
-/// Auth-sensitive pages (login, wizard) must never be replayed from browser
+/// Auth-sensitive pages (login, setup) must never be replayed from browser
 /// cache: a cached first-run form re-posts to /setup-password after the
 /// password exists and dead-ends on a 400.
 async fn html_no_store(req: Request<Body>, next: Next) -> Response<Body> {
@@ -206,61 +222,119 @@ async fn html_no_store(req: Request<Body>, next: Next) -> Response<Body> {
     res
 }
 
-/// Redirect to the setup wizard when first-run steps are incomplete.
+/// Answers without sign-in at any time, and only with two words.
+const SETUP_STATUS_PATH: &str = "/setup/status";
+
+/// The setup page's own routes, matched by prefix so that a route added later
+/// is covered too. /setup-password and /setup-complete are not among them:
+/// they are used once the setup file is complete.
+fn is_setup_path(path: &str) -> bool {
+    path == "/setup" || path.starts_with("/setup/")
+}
+
+/// Setup runs once. When it has finished, every setup route is answered here,
+/// for every method and every visitor, and its handler does not run.
+fn refuse_finished_setup(state: &AppState, req: &Request<Body>) -> Option<Response<Body>> {
+    if !is_setup_path(req.uri().path()) || !state.setup.finished() {
+        return None;
+    }
+    Some(if req.method().is_safe() {
+        Redirect::to("/login").into_response()
+    } else {
+        setup_closed()
+    })
+}
+
+pub(crate) fn setup_closed() -> Response<Body> {
+    (
+        StatusCode::FORBIDDEN,
+        "Setup is already finished. Sign in at /login to change settings.\n",
+    )
+        .into_response()
+}
+
+/// First-run routes need proof that the visitor runs this host: the cookie
+/// that the setup link gives, or an admin's session. This is the only place
+/// that asks for it. /setup-password needs it only while no password exists;
+/// after that its handler refuses everybody.
+fn refuse_setup_without_proof(state: &AppState, req: &Request<Body>) -> Option<Response<Body>> {
+    let path = req.uri().path();
+    let guarded = is_setup_path(path)
+        || (path == "/setup-password" && !state.auth.has_simple_password());
+    if !guarded || has_setup_proof(state, req.headers()) {
+        return None;
+    }
+    Some(if req.method().is_safe() {
+        Redirect::to("/setup-token").into_response()
+    } else {
+        setup_token_refused(state)
+    })
+}
+
+/// Leads every page to /setup until the setup file is complete.
 async fn require_setup_complete(
     State(state): State<AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response<Body> {
+    if req.uri().path() == SETUP_STATUS_PATH {
+        return next.run(req).await;
+    }
+    if let Some(answer) = open_setup_link(&state, &req) {
+        return answer;
+    }
+    if let Some(refusal) = refuse_finished_setup(&state, &req) {
+        return refusal;
+    }
+    if let Some(refusal) = refuse_setup_without_proof(&state, &req) {
+        return refusal;
+    }
     let path = req.uri().path();
-    if path.starts_with("/setup")
+    if is_setup_path(path)
         || path.starts_with("/assets/")
         || path == "/login"
         || path == "/setup-password"
+        || path == "/setup-token"
         || path == "/restart-status"
         || path == "/logout"
         // Machine endpoint: clients need JSON even pre-setup (it then reports
-        // the empty share set), never a wizard redirect.
+        // the empty share set), never a redirect to a page.
         || path == "/client-manifest.json"
     {
         return next.run(req).await;
     }
-    if setup::setup_wizard_required_with_marker(
-        &state.config_path,
-        state.setup_marker_override.as_deref(),
-    ) {
-        let target = setup::setup_redirect_for_step(&state.config_path);
-        return Redirect::to(&target).into_response();
+    if !state.setup.finished() {
+        return Redirect::to("/setup").into_response();
     }
     next.run(req).await
 }
 
 pub fn router(state: AppState) -> Router {
     let setup_gate_state = state.clone();
+    let membership_state = state.clone();
     let app = Router::new()
         // Public routes that do not require authentication.
         .route("/assets/htmx-1.9.12.min.js", get(htmx_js))
         .route("/assets/permissions.js", get(permissions_js))
         .route("/assets/style.css", get(style_css))
         .route("/login", get(login_page).post(login))
+        .route("/setup-token", get(setup_token_page).post(enter_setup_token))
         .route("/setup-password", post(setup_password))
-        .route("/logout", get(logout).post(logout))
+        .route("/logout", post(logout))
         // Public status for the post-restart poller (no auth required).
         .route("/restart-status", get(restart_status))
         // Public per-share ACL/Non-ACL manifest for the client setup script
         // (clients cannot detect the class over NFSv4; the host declares it).
         .route("/client-manifest.json", get(manifest::client_manifest))
-        // Public first-run setup wizard (replaces the old terminal TUI).
-        .route("/setup", get(setup::setup_redirect))
-        .route("/setup/1", get(setup::setup_step1))
-        .route("/setup/1/verify", post(setup::setup_step1_verify))
-        .route("/setup/2", get(setup::setup_step2))
-        .route("/setup/2/test", post(setup::setup_step2_test))
-        .route("/setup/2/continue", post(setup::setup_step2_continue))
-        .route("/setup/3", get(setup::setup_step3))
-        .route("/setup/3/test", post(setup::setup_step3_test))
-        .route("/setup/3/status", get(setup::setup_step3_status))
-        .route("/setup/3/continue", post(setup::setup_step3_continue))
+        // First run: open to whoever has the setup link, until it is finished
+        // (see require_setup_complete). Only the status is open to everybody.
+        .route("/setup", get(setup::setup_page).post(setup::finish_setup))
+        .route("/setup/check", post(setup::check_address))
+        .route(SETUP_STATUS_PATH, get(setup::setup_status))
+        .route("/setup/1", get(setup::old_setup_page))
+        .route("/setup/2", get(setup::old_setup_page))
+        .route("/setup/3", get(setup::old_setup_page))
+        .route("/setup-complete", get(setup::setup_complete))
 
         // The === protected is Main permission tree UI (/) ===.
         .route("/", get(index))
@@ -279,10 +353,16 @@ pub fn router(state: AppState) -> Router {
         // The === protected is System Settings + LLDAP client management ===.
         .route("/settings", get(settings_page))
         .route("/settings/share-card", get(share_card_blank))
+        .route("/settings/group-share", get(group_share::preview).post(group_share::create_share))
         .route("/settings/save-raw", post(settings_save_raw))
         .route("/settings/save", post(settings_save_structured))
         .route("/settings/save-shares", post(settings_save_shares))
         .route("/settings/lldap-status", get(lldap_status))
+        .route(
+            "/certificate",
+            get(certificate::certificate_card).post(certificate::trust_certificate),
+        )
+        .route("/keytab", get(keytab::keytab_card).post(keytab::import_keytab))
         .route("/settings/reload-nfs-client", post(reload_nfs_client))
         .route("/settings/clear-ldap-cache", post(clear_ldap_cache))
         .route("/settings/restart", post(system_restart))
@@ -299,6 +379,12 @@ pub fn router(state: AppState) -> Router {
         setup_gate_state,
         require_setup_complete,
     ))
+    // Before the setup gate, which also accepts an admin's session.
+    .layer(middleware::from_fn_with_state(
+        membership_state,
+        auth::recheck_membership,
+    ))
+    .layer(middleware::from_fn(origin::own_pages_only))
     .layer(middleware::from_fn(html_no_store))
     .layer(NormalizePathLayer::trim_trailing_slash())
 }

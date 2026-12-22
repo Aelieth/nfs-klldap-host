@@ -2,13 +2,11 @@
 
 {% block content %}
 <div class="content-narrow">
-<h2>{% if first_run %}First-run setup{% else %}Login{% endif %}</h2>
+<h2>{% if first_run %}Set the password{% else %}Login{% endif %}</h2>
 
 {% if first_run %}
-<p style="max-width: 620px; color: var(--warning-text); background: var(--warning-bg); padding: 0.75rem 1rem; border-left: 4px solid var(--warning-border); border-radius: 2px;">
-    <strong>Welcome.</strong> No local admin password has been set yet.<br>
-    Create the initial password for the special <code>localhost</code> account.
-    This gives you (and anyone with the password) the ability to manage shares on <em>this machine</em>.
+<p>
+    Choose the password for the account <code>localhost</code>. You sign in to this server with it.
 </p>
 
 <form method="post" action="/setup-password" style="max-width: 420px; margin-top: 1rem;">
@@ -20,26 +18,27 @@
         <input type="hidden" name="username" value="localhost">
     </div>
     <div style="margin-bottom: 0.75rem;">
-        <label for="setup-password">Choose a strong password (min 8 chars)<br>
-            <input id="setup-password" type="password" name="password" required autocomplete="new-password"
+        <label for="setup-password">Password, at least 8 characters<br>
+            <input id="setup-password" type="password" name="password" required minlength="8" autocomplete="new-password"
                    style="width: 100%; padding: 8px;">
         </label>
     </div>
     <button type="submit" class="btn btn-primary" style="padding: 10px 20px;">
-        Set password &amp; log in as localhost
+        Set password and sign in
     </button>
 </form>
 
+{% if directory %}
 <p style="margin-top: 1.5rem; font-size: 0.9em; color: var(--text-light);">
-    After this one-time step you (or anyone with the password) can log in as <code>localhost</code>.<br>
-    Members of the <code>{{ admin_group }}</code> group in LLDAP can also log in from any machine and manage this host remotely.
+    Members of the KLLDAP group <code>{{ admin_group }}</code> can also sign in, with their own name and password.
 </p>
+{% endif %}
 
 {% else %}
 <form method="post" action="/login" style="max-width: 420px; margin-top: 1rem;">
     <div style="margin-bottom: 0.75rem;">
         <label for="login-username">Username<br>
-            <input id="login-username" type="text" name="username" required autocomplete="username" placeholder="localhost or your-ldap-user"
+            <input id="login-username" type="text" name="username" required autocomplete="username" placeholder="localhost{% if directory %} or your KLLDAP user name{% endif %}"
                    style="width: 100%; padding: 8px;">
         </label>
     </div>
@@ -51,6 +50,11 @@
     </div>
     <button type="submit" class="btn btn-primary" style="padding: 10px 20px;">Log in</button>
 </form>
+{% if no_local_password %}
+<p style="margin-top: 1.5rem; font-size: 0.9em; color: var(--text-light);">
+    The account <code>localhost</code> has no password yet. To choose one, open the setup link from the container's log.
+</p>
+{% endif %}
 {% endif %}
 
 {% if let Some(err) = error %}

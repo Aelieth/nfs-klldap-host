@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="content-narrow">
+<h2>Setup complete</h2>
+
+<p id="waiting">Starting the services. This takes a moment…</p>
+<div id="slow" hidden>
+    <p class="alert alert-warning">
+        The services have not started yet. <code>docker logs nfs-klldap-host</code> on the Docker host shows why.
+    </p>
+    <p><a href="/settings">Open Settings</a></p>
+</div>
+<p id="lost" class="alert alert-warning" hidden>
+    This page cannot reach the server at the moment. <a href="/setup-complete">Load it again</a>. Your browser may
+    ask once more whether to trust this server.
+</p>
+<div id="ready" hidden>
+    <p class="alert alert-success">Everything is running.</p>
+    <p><a id="first-share" class="btn btn-primary" href="/settings" style="text-decoration:none;">Add your first share</a></p>
+</div>
+
+{% if needs_keytab %}
+<p class="alert alert-warning">
+    Other computers cannot open the shares yet: this server still needs its keytab. <a href="/settings">Settings</a> shows how to get it.
+</p>
+{% endif %}
+</div>
+
+<script>
+(function () {
+    const began = Date.now();
+    let missed = 0;
+
+    function show(id, visible) { document.getElementById(id).hidden = !visible; }
+
+    document.getElementById('first-share').addEventListener('click', function () {
+        try { localStorage.setItem('settings-pane', 'shares'); } catch (e) {}
+    });
+
+    async function ask() {
+        try {
+            const answer = await fetch('/setup/status', { cache: 'no-store' });
+            const status = await answer.json();
+            missed = 0;
+            if (status.setup === 'finished' && status.services === 'running') {
+                show('waiting', false);
+                show('slow', false);
+                show('lost', false);
+                show('ready', true);
+                return;
+            }
+        } catch (e) {
+            // The WebUI restarts once meanwhile, so a few misses are normal.
+            missed += 1;
+        }
+        const slow = Date.now() - began > 60000;
+        show('lost', missed > 7);
+        show('slow', slow && missed === 0);
+        show('waiting', !slow && missed <= 7);
+        setTimeout(ask, 2000);
+    }
+    ask();
+})();
+</script>
+{% endblock %}

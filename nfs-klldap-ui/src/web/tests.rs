@@ -21,13 +21,20 @@ fn test_acl_alert() -> Arc<StdMutex<Option<String>>> {
     Arc::new(StdMutex::new(None))
 }
 
-/// The one AppState literal for router tests: scenario config path, setup
-/// marker, and mountinfo fixture vary; every other field is fixed.
-fn test_app_state(
-    cp: &std::path::Path,
-    setup_marker: PathBuf,
-    mountinfo: Option<PathBuf>,
-) -> AppState {
+/// Setup counts as finished only on a kept folder, which a temp folder is not
+/// on every machine. The variable is the same for all tests and never unset.
+fn setup_state(cp: &std::path::Path) -> Arc<setup::SetupState> {
+    static KEPT_FOLDER: std::sync::Once = std::sync::Once::new();
+    KEPT_FOLDER.call_once(|| std::env::set_var("NFS_KLLDAP_TEST_PERSISTENT", "1"));
+    let mut state = setup::SetupState::new(cp);
+    // Never the keytab of the machine that runs the tests.
+    state.keytab_path = cp.with_file_name("system.keytab");
+    Arc::new(state)
+}
+
+/// The one AppState literal for router tests: scenario config path and
+/// mountinfo fixture vary; every other field is fixed.
+fn test_app_state(cp: &std::path::Path, mountinfo: Option<PathBuf>) -> AppState {
     let cfg_val = nfs_klldap_config::NfsKlldapConfig::load(cp).expect("load test config");
     let cfg = Arc::new(RwLock::new(cfg_val.clone()));
     let fs = Arc::new(RwLock::new(FsManager::new(cfg_val)));
@@ -45,20 +52,15 @@ fn test_app_state(
         direct_tls: true,
         webui_bind: "0.0.0.0:9630".into(),
         webui_ip: Some(std::net::IpAddr::from([192, 0, 2, 7])),
-        setup_marker_override: Some(setup_marker),
-        setup_test: Arc::new(StdMutex::new(setup::SetupTestState::default())),
+        setup: setup_state(cp),
+        setup_access: Arc::new(crate::setup_access::SetupAccess::new(cp, true).0),
+        tries: Arc::new(crate::throttle::Throttle::default()),
         host_nfs_mode: false,
         fs_probe_mountinfo_path: mountinfo,
         acl_caps: test_acl_caps(),
         acl_alert: test_acl_alert(),
+        check_in: Default::default(),
     }
-}
-
-/// Writes the standard "ok" setup marker and returns its path.
-fn write_setup_marker(tmp: &tempfile::TempDir, name: &str) -> PathBuf {
-    let sm = tmp.path().join(name);
-    std::fs::write(&sm, "ok\n").ok();
-    sm
 }
 
 // The claim is the authoritative apply-concurrency gate: check-and-set in ONE
@@ -74,8 +76,7 @@ async fn apply_slot_claim_is_atomic_and_reclaimable_after_finish() {
         "ldap_uri = \"ldaps://klldap.test:6360\"\n[storage]\ncontainer_root = \"/tmp\"\n[sssd]\nldap_default_bind_dn = \"uid=admin\"\nldap_default_authtok = \"s\"\n",
     )
     .unwrap();
-    let sm = write_setup_marker(&tmp, ".s");
-    let st = test_app_state(&cp, sm, None);
+    let st = test_app_state(&cp, None);
     let p1 = Arc::new(crate::fs::ApplyProgress::default());
     let p2 = Arc::new(crate::fs::ApplyProgress::default());
     assert!(
@@ -113,12 +114,18 @@ fn write_capable_mountinfo(
     mi
 }
 
+/// Puts the untouched setup file of a new host in place.
+fn reopen_setup(state: &mut AppState) {
+    let template = nfs_klldap_config::generate_default_template();
+    std::fs::write(&state.config_path, template).unwrap();
+    state.setup = setup_state(&state.config_path);
+}
+
 fn make_test_state_with_limited_fs_mountinfo() -> (AppState, tempfile::TempDir) {
     let tmp = tempfile::TempDir::new().unwrap();
     let mp = tmp.path().join("m");
     std::fs::write(&mp, "24 1 8:1 / /data rw - ext4 /dev/sda1 rw,noacl\n").ok();
     let cp = tmp.path().join("c");
-    let sm = write_setup_marker(&tmp, ".s");
     let min = r#"ldap_uri = "ldaps://klldap.test:6360"
 [storage]
 container_root = "/"
@@ -131,7 +138,7 @@ host_path = "/foo/data"
 container_path = "/data"
 "#;
     std::fs::write(&cp, min).ok();
-    let st = test_app_state(&cp, sm, Some(mp));
+    let st = test_app_state(&cp, Some(mp));
     (st, tmp)
 }
 
@@ -491,8 +498,7 @@ container_path = "{serve}"
         acl = enable_acl_line
     );
     std::fs::write(&cp, cfg_txt).unwrap();
-    let sm = write_setup_marker(tmp, ".s");
-    let st = test_app_state(&cp, sm, Some(mi.clone()));
+    let st = test_app_state(&cp, Some(mi.clone()));
     (st, mi)
 }
 
@@ -648,8 +654,7 @@ container_path = "{}"
         real_root.display()
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(&tmp, ".s");
-    let st = test_app_state(&cp, sm, Some(mi));
+    let st = test_app_state(&cp, Some(mi));
     let fs_for_assert = st.fs.clone();
     // Keep handle to progress slot before moving state into router so we can wait on it.
     let progress_slot = st.apply_progress.clone();
@@ -752,8 +757,7 @@ container_path = "{}"
         share_extra
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(tmp, ".s");
-    let st = test_app_state(&cp, sm, Some(mi));
+    let st = test_app_state(&cp, Some(mi));
     let fs_for_assert = st.fs.clone();
     let progress_slot = st.apply_progress.clone();
     let token = st.auth.create_privileged_session("acltest");
@@ -868,8 +872,7 @@ container_path = "{}"
         real_root.display()
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(tmp, ".s");
-    let st = test_app_state(&cp, sm, Some(mi));
+    let st = test_app_state(&cp, Some(mi));
     let token = st.auth.create_privileged_session("acltest");
     (token, router(st))
 }
@@ -981,15 +984,12 @@ async fn client_manifest_acl_share_reports_acl() {
 }
 
 // Pre-setup the manifest must answer JSON (the empty/default share set), not
-// redirect a machine client into the HTML wizard.
+// redirect a machine client to the setup page.
 #[tokio::test]
 async fn client_manifest_bypasses_setup_gate() {
-    let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
-    let marker = state.setup_marker_override.clone();
+    let (mut state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    reopen_setup(&mut state);
     let app = router(state);
-    if let Some(m) = &marker {
-        std::fs::remove_file(m).ok();
-    }
     let req = Request::builder()
         .uri("/client-manifest.json")
         .body(Body::empty())
@@ -998,7 +998,7 @@ async fn client_manifest_bypasses_setup_gate() {
     assert_eq!(
         resp.status(),
         StatusCode::OK,
-        "machine endpoint must bypass the wizard redirect"
+        "machine endpoint must bypass the setup redirect"
     );
     let ct = resp
         .headers()
@@ -1043,8 +1043,7 @@ navahi_insecure = true
             root = root.display()
         );
         std::fs::write(&cp, cfg).unwrap();
-        let sm = write_setup_marker(&tmp, ".navahimanifest");
-        let state = test_app_state(&cp, sm, None);
+        let state = test_app_state(&cp, None);
         let app = router(state);
         let req = Request::builder()
             .uri("/client-manifest.json")
@@ -1762,9 +1761,8 @@ container_path = "{}"
         real_root.display()
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(&tmp, ".s");
     let mi = write_capable_mountinfo(&tmp, "perms-mountinfo", &real_root);
-    let st = test_app_state(&cp, sm, Some(mi));
+    let st = test_app_state(&cp, Some(mi));
     let progress_slot = st.apply_progress.clone();
     let token = st.auth.create_privileged_session("permtest");
     let app = router(st);
@@ -1959,8 +1957,7 @@ navahi_insecure = false
         root = root.display()
     );
     std::fs::write(&cp, cfg).unwrap();
-    let sm = write_setup_marker(&tmp, ".chips");
-    let state = test_app_state(&cp, sm, Some(mi));
+    let state = test_app_state(&cp, Some(mi));
     let token = state.auth.create_privileged_session("chipstest");
     let app = router(state);
     let req = Request::builder().uri("/").body(Body::empty()).unwrap();
@@ -2011,8 +2008,7 @@ navahi_insecure = true
         root = root.display()
     );
     std::fs::write(&cp, cfg).unwrap();
-    let sm = write_setup_marker(&tmp, ".navahichip");
-    let state = test_app_state(&cp, sm, None);
+    let state = test_app_state(&cp, None);
     let token = state.auth.create_privileged_session("navahichiptest");
     let app = router(state);
     let req = Request::builder().uri("/").body(Body::empty()).unwrap();
@@ -2069,8 +2065,7 @@ default_security = "{default_security}"
             ),
         )
         .unwrap();
-        let sm = write_setup_marker(&tmp, ".secchips");
-        let state = test_app_state(&cp, sm, Some(mi));
+        let state = test_app_state(&cp, Some(mi));
         let token = state.auth.create_privileged_session("secchips");
         let app = router(state);
         let req = Request::builder().uri("/").body(Body::empty()).unwrap();
@@ -2138,8 +2133,7 @@ container_path = "{root}/data"
         ),
     )
     .unwrap();
-    let sm = write_setup_marker(&tmp, ".secsave");
-    let state = test_app_state(&cp, sm, Some(mi));
+    let state = test_app_state(&cp, Some(mi));
     let token = state.auth.create_privileged_session("secsave");
     let app = router(state);
 
@@ -2238,8 +2232,7 @@ session_timeout_minutes = 30
         ),
     )
     .unwrap();
-    let sm = write_setup_marker(&tmp, ".first");
-    let state = test_app_state(&cp, sm, Some(mi));
+    let state = test_app_state(&cp, Some(mi));
     let token = state.auth.create_privileged_session("first");
     let app = router(state);
 
@@ -2278,11 +2271,11 @@ session_timeout_minutes = 30
 // The vendored htmx asset must bypass the setup gate, and served pages must reference it (no CDN).
 #[tokio::test]
 async fn htmx_asset_served_pre_setup_and_referenced_locally() {
-    let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
-    let marker = state.setup_marker_override.clone();
-    let app = router(state);
+    let (mut state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    state.auth.set_simple_password("test-password").unwrap();
+    let app = router(state.clone());
 
-    // Marker present: /login renders normally and must reference the local asset only.
+    // Setup finished: /login renders normally and must reference the local asset only.
     let lreq = Request::builder().uri("/login").body(Body::empty()).unwrap();
     let lresp = app.clone().oneshot(lreq).await.unwrap();
     assert_eq!(lresp.status(), StatusCode::OK);
@@ -2292,14 +2285,13 @@ async fn htmx_asset_served_pre_setup_and_referenced_locally() {
     assert!(lhtml.contains("/assets/permissions.js"), "pages must load the app script asset");
     assert!(!lhtml.contains("unpkg.com"), "no CDN reference may remain in served HTML");
 
-    // Marker removed (first-run state): the assets must still bypass the setup gate.
-    if let Some(m) = &marker {
-        std::fs::remove_file(m).ok();
-    }
+    // During the first run the assets must still bypass the setup gate.
+    reopen_setup(&mut state);
+    let app = router(state);
     for asset in ["/assets/htmx-1.9.12.min.js", "/assets/permissions.js"] {
         let req = Request::builder().uri(asset).body(Body::empty()).unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "{asset} must be served while the setup wizard gate is active");
+        assert_eq!(resp.status(), StatusCode::OK, "{asset} must be served during the first run");
         let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         assert!(ct.contains("javascript"), "{asset} must carry a JS content-type, got {ct}");
         let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
@@ -2339,8 +2331,7 @@ container_path = "{}"
         real_root.display(), logical.display(), real_root.display()
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(&tmp, ".s");
-    let st = test_app_state(&cp, sm, Some(mi));
+    let st = test_app_state(&cp, Some(mi));
     let token = st.auth.create_privileged_session("permtest");
     let app = router(st);
 
@@ -2461,9 +2452,8 @@ container_path = "{}"
         real_root.display()
     );
     std::fs::write(&cp, min_cfg).unwrap();
-    let sm = write_setup_marker(tmp, ".share-s");
     let mi = write_capable_mountinfo(tmp, "share-mountinfo", real_root);
-    test_app_state(&cp, sm, Some(mi))
+    test_app_state(&cp, Some(mi))
 }
 
 async fn get_html(app: &axum::Router, token: &str, uri: &str) -> String {
@@ -3009,6 +2999,7 @@ async fn web_apply_rejects_special_bits_in_file_mode() {
 #[tokio::test]
 async fn html_pages_are_no_store_but_assets_keep_their_cache_policy() {
     let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    state.auth.set_simple_password("test-password").unwrap();
     let app = router(state);
 
     let login = app
@@ -3115,16 +3106,16 @@ async fn settings_change_password_localhost_matrix() {
 
 #[tokio::test]
 async fn settings_change_password_ldap_admin_paths() {
-    // One test drives all three live-check outcomes so the TEST_LIVE_ADMIN_CHECK
-    // env hook is never observed half-set by a parallel test.
+    use crate::ldap::MembershipError;
     let (state, _tmp) = make_test_state_with_limited_fs_mountinfo();
+    let client = state.lldap.read().await.clone();
     state.auth.set_simple_password("oldpassword").unwrap();
     let auth = state.auth.clone();
     let admin = auth.create_privileged_session("someadmin");
     let stale_local = auth.create_privileged_session("localhost");
     let app = router(state);
 
-    // Env unset: the offline test client has no service creds -> fail closed.
+    // The offline test client has no service creds -> fail closed.
     let (st, html) =
         post_change_password(&app, &admin, change_pw_body(None, "newpassword1", "newpassword1")).await;
     assert_eq!(st, StatusCode::OK);
@@ -3133,19 +3124,19 @@ async fn settings_change_password_ldap_admin_paths() {
 
     // Live member: rotates without the current password (recovery path) and
     // signs out localhost sessions while keeping the acting LDAP session.
-    std::env::set_var("TEST_LIVE_ADMIN_CHECK", "member");
+    *client.live_check_answer.lock().unwrap() = Some(Ok(()));
     let (_, html) =
         post_change_password(&app, &admin, change_pw_body(None, "newpassword1", "newpassword1")).await;
-    std::env::set_var("TEST_LIVE_ADMIN_CHECK", "not-member");
     assert!(html.contains("alert-success"), "{html}");
     assert!(auth.validate_simple_password("localhost", "newpassword1").is_ok());
     assert!(auth.validate(&stale_local).is_none(), "localhost sessions dropped");
     assert_eq!(auth.validate(&admin).as_deref(), Some("someadmin"), "acting admin kept");
 
     // Live non-member: denied.
+    *client.live_check_answer.lock().unwrap() =
+        Some(Err(MembershipError::NotMember("'someadmin' is not a member".into())));
     let (_, html) =
         post_change_password(&app, &admin, change_pw_body(None, "anotherpw123", "anotherpw123")).await;
-    std::env::remove_var("TEST_LIVE_ADMIN_CHECK");
     assert!(html.contains("alert-danger") && html.contains("not a member"), "{html}");
     assert!(auth.validate_simple_password("localhost", "newpassword1").is_ok());
 }
@@ -3449,4 +3440,157 @@ async fn settings_navahi_share_roundtrip_and_muting() {
     let xml = std::fs::read_to_string(out.join("avahi-services/nfs-klldap-data.service"))
         .expect("advert xml");
     assert!(xml.contains("<txt-record>path=/data</txt-record>"), "{xml}");
+}
+
+// First run: setup page, setup token, localhost password.
+mod first_run;
+// A share made from a group.
+mod group_share;
+mod keytab;
+// Escaping and private files.
+mod safe_output;
+// Sign-in, cross-site requests, throttling, sessions.
+mod sign_in;
+
+// ---------- standalone: a server without KLLDAP ----------
+
+fn standalone_state(tmp: &tempfile::TempDir, shares: &str) -> (AppState, PathBuf) {
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let cp = tmp.path().join("c");
+    // Extra shares may name the serve root with {root}: a strict load needs
+    // every container_path under container_root.
+    let shares = shares.replace("{root}", &root.display().to_string());
+    let cfg = format!(
+        "standalone = true\n[storage]\ncontainer_root = \"{root}\"\n[[shares]]\nname = \"data\"\nhost_path = \"/data\"\ncontainer_path = \"{root}\"\n{shares}",
+        root = root.display()
+    );
+    std::fs::write(&cp, cfg).unwrap();
+    let mi = write_capable_mountinfo(tmp, "mi", &root);
+    (test_app_state(&cp, Some(mi)), root)
+}
+
+async fn send_as(app: &axum::Router, token: &str, uri: &str, form: Option<&str>) -> String {
+    let builder = Request::builder().uri(uri);
+    let req = match form {
+        Some(body) => builder
+            .method("POST")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body.to_string())),
+        None => builder.body(Body::empty()),
+    };
+    let req = add_session_cookie(req.unwrap(), token);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test]
+async fn standalone_says_the_directory_is_not_in_use() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (st, _) = standalone_state(&tmp, "");
+    assert!(!st.directory_in_use());
+    st.config.write().unwrap().standalone = false;
+    assert!(st.directory_in_use());
+}
+
+#[tokio::test]
+async fn standalone_permissions_are_numbers() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (st, root) = standalone_state(&tmp, "");
+    let token = st.auth.create_privileged_session("localhost");
+    let progress = st.apply_progress.clone();
+    let app = router(st);
+    let meta = std::fs::metadata(&root).unwrap();
+    let (uid, gid) = (meta.uid(), meta.gid());
+
+    for uri in ["/users/search?owner_user=a", "/groups/search?owner_group=0"] {
+        assert_eq!(send_as(&app, &token, uri, None).await, "", "{uri}");
+    }
+    let panel = send_as(&app, &token, "/dir-perms?path=%2Fdata", None).await;
+    assert!(panel.contains(&format!(r#"class="p-owner" value="{uid}""#)), "{panel}");
+
+    let named = "path=%2Fdata&owner_user=bob&owner_group=&mode=755&recursive_scope=none";
+    let answer = send_as(&app, &token, "/apply", Some(named)).await;
+    assert!(answer.contains("as numbers"), "{answer}");
+
+    let ops = r#"[{"op":"set","typ":"user","id":"","name":"7777","perms":"r-x","layer":"access"}]"#;
+    let typed = format!(
+        "path=%2Fdata&owner_user={uid}&owner_group={gid}&mode=755&recursive_scope=none&acl_ops={}",
+        urlencoding::encode(ops)
+    );
+    let answer = send_as(&app, &token, "/apply", Some(&typed)).await;
+    assert!(answer.contains("data-applying"), "{answer}");
+    wait_acl_progress(&progress).await;
+    let panel = send_as(&app, &token, "/dir-perms?path=%2Fdata", None).await;
+    assert!(panel.contains(r#"data-id="7777""#), "{panel}");
+    assert!(!panel.contains("(unknown)"), "{panel}");
+}
+
+#[tokio::test]
+async fn standalone_settings_drop_the_directory_controls() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (st, _) = standalone_state(&tmp, "");
+    let token = st.auth.create_privileged_session("localhost");
+    let app = router(st);
+    let note = "This server runs without KLLDAP. Owners and groups are numbers.";
+
+    let page = send_as(&app, &token, "/settings", None).await;
+    assert!(page.contains(note) && page.contains(r#"name="standalone""#), "{page}");
+    assert!(page.contains(r#"name="ldap_uri""#) && page.contains(r#"name="sssd_bind_pw""#));
+    for gone in [
+        r#"id="test-ldap-btn""#,
+        r#"id="test-bind-btn""#,
+        r#"hx-get="/settings/lldap-status""#,
+    ] {
+        assert!(!page.contains(gone), "{gone}");
+    }
+    assert!(page.contains(r#"id="sssd_bind_dn" value="" >"#), "an empty account must not block save");
+
+    for uri in ["/settings/reload-nfs-client", "/settings/clear-ldap-cache"] {
+        assert!(send_as(&app, &token, uri, Some("")).await.contains(note), "{uri}");
+    }
+    let refresh = send_as(&app, &token, "/settings/refresh-identity", Some("")).await;
+    assert!(refresh.contains(note), "{refresh}");
+}
+
+#[tokio::test]
+async fn standalone_is_turned_off_from_the_settings_page() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (st, _) = standalone_state(&tmp, "");
+    let token = st.auth.create_privileged_session("localhost");
+    let cp = st.config_path.clone();
+    let app = router(st);
+
+    send_as(&app, &token, "/settings/save", Some("webui_session_timeout_minutes=45")).await;
+    let kept = std::fs::read_to_string(&cp).unwrap();
+    assert!(kept.contains("standalone = true"), "{kept}");
+
+    let form = "standalone=false&ldap_uri=ldaps%3A%2F%2Fklldap.test%3A6360&sssd_bind_dn=uid%3Dadmin&sssd_bind_pw=s";
+    send_as(&app, &token, "/settings/save", Some(form)).await;
+    let saved = std::fs::read_to_string(&cp).unwrap();
+    assert!(saved.contains("standalone = false"), "{saved}");
+}
+
+#[tokio::test]
+async fn sys_shares_carry_a_warning_that_matches_their_squash() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let shares = "[[shares]]\nname = \"open\"\nhost_path = \"/open\"\ncontainer_path = \"{root}/open\"\nrw = false\nsquash = \"no_root_squash\"\n[[shares]]\nname = \"kerberos\"\nhost_path = \"/k\"\ncontainer_path = \"{root}/k\"\nsecurity = \"krb5p\"\n";
+    let (st, _) = standalone_state(&tmp, shares);
+    let token = st.auth.create_privileged_session("localhost");
+    let app = router(st);
+
+    let page = send_as(&app, &token, "/settings", None).await;
+    assert_eq!(page.matches("Any computer that can reach this server").count(), 2, "{page}");
+    assert!(page.contains("read and change these files as any user except root."), "{page}");
+    assert!(page.contains("read these files as any user, including root."), "{page}");
+
+    let card = send_as(&app, &token, "/settings/share-card?idx=3", None).await;
+    assert!(card.contains("Any computer that can reach this server"), "{card}");
+
+    let manifest = send_as(&app, &token, "/client-manifest.json", None).await;
+    assert!(manifest.contains(r#""security":"sys""#), "{manifest}");
+    assert!(!manifest.contains("kerberos"), "an unexported share is not offered: {manifest}");
 }

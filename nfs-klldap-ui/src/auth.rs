@@ -2,27 +2,33 @@
 //! Sessions use HttpOnly cookies and SHA-256 hashing; their TTL defaults to
 //! twelve hours and follows [webui] session_timeout_minutes.
 
+use nfs_klldap_config::atomic_write_secret;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use subtle::ConstantTimeEq;
 
 // Twelve hours when no session_timeout_minutes is configured.
 const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 const SIMPLE_PW_FILENAME: &str = "webui-password";
 const SESSIONS_FILENAME: &str = "webui-sessions";
+/// How long one lookup of a directory user's admin membership is trusted.
+const MEMBERSHIP_TRUST: Duration = Duration::from_secs(5 * 60);
+/// Pause before the next lookup when the directory did not answer.
+const MEMBERSHIP_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct Session {
     pub username: String,
     pub expires_at: SystemTime,
+    /// When the admin membership must be looked up again. None: at once, as
+    /// for sessions from before a restart. Not used for localhost.
+    recheck_at: Option<Instant>,
 }
 
 /// On-disk session entry. The map key is SHA-256(token) hex, so the sidecar
@@ -48,10 +54,21 @@ pub struct AuthManager {
 }
 
 /// SHA-256 hex of a bearer token: the only form sessions are keyed/stored by.
-fn token_hash(token: &str) -> String {
+pub(crate) fn token_hash(token: &str) -> String {
     let mut h = Sha256::new();
     h.update(token.as_bytes());
     hex_encode(&h.finalize())
+}
+
+/// Why this text cannot become the localhost password.
+pub fn password_problem(password: &str) -> Option<&'static str> {
+    if password.trim().is_empty() {
+        Some("Choose a password.")
+    } else if password.len() < 8 {
+        Some("The password must have at least 8 characters.")
+    } else {
+        None
+    }
 }
 
 /// Loads unexpired sessions from the sidecar; any read/parse failure means
@@ -77,6 +94,7 @@ fn load_sessions(path: &Path) -> HashMap<String, Session> {
                 Session {
                     username: p.username,
                     expires_at,
+                    recheck_at: None,
                 },
             ))
         })
@@ -129,12 +147,7 @@ impl AuthManager {
         let Ok(json) = serde_json::to_string(&out) else {
             return;
         };
-        let tmp = self.sessions_path.with_extension("saving");
-        if fs::write(&tmp, json.as_bytes()).is_err() {
-            return;
-        }
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        if let Err(e) = fs::rename(&tmp, &self.sessions_path) {
+        if let Err(e) = atomic_write_secret(&self.sessions_path, json.as_bytes()) {
             eprintln!(
                 "WARN: failed to persist sessions to {}: {e}",
                 self.sessions_path.display()
@@ -161,11 +174,8 @@ impl AuthManager {
 
     /// Set or overwrite the localhost simple password file with mode 0600.
     pub fn set_simple_password(&self, password: &str) -> Result<(), String> {
-        if password.trim().is_empty() {
-            return Err("Password cannot be empty".to_string());
-        }
-        if password.len() < 8 {
-            return Err("Password must be at least 8 characters".to_string());
+        if let Some(problem) = password_problem(password) {
+            return Err(problem.to_string());
         }
 
         // Use sixteen bytes of random salt.
@@ -181,32 +191,20 @@ impl AuthManager {
             let _ = fs::create_dir_all(parent);
         }
 
-        // Tmp sibling + rename so a crash mid-write can never truncate the
-        // live sidecar and lock the localhost account out.
-        let tmp = self.simple_pw_path.with_extension("saving");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("failed to open {}: {}", tmp.display(), e))?;
-        // mode() only applies on create; force 0600 in case a stale tmp existed.
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-
-        file.write_all(line.as_bytes())
-            .map_err(|e| format!("write failed: {}", e))?;
-        file.sync_all().ok();
-        drop(file);
-
-        fs::rename(&tmp, &self.simple_pw_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
+        atomic_write_secret(&self.simple_pw_path, line.as_bytes()).map_err(|e| {
             format!(
-                "failed to move password file into place at {}: {}",
+                "failed to write the password file {}: {}",
                 self.simple_pw_path.display(),
                 e
             )
         })
+    }
+
+    /// Takes back a password that was set in a step that then failed.
+    pub fn remove_simple_password(&self) {
+        if let Err(e) = fs::remove_file(&self.simple_pw_path) {
+            eprintln!("WARN: could not remove {}: {e}", self.simple_pw_path.display());
+        }
     }
 
     /// Validate the special "localhost" user against the lightweight sidecar.
@@ -219,7 +217,9 @@ impl AuthManager {
         }
         if !self.has_simple_password() {
             return Err(
-                "No simple password has been set yet. Use the first-run setup form.".to_string(),
+                "The account localhost has no password yet. To choose one, open the setup link \
+                 from the container's log."
+                    .to_string(),
             );
         }
 
@@ -263,6 +263,7 @@ impl AuthManager {
         let session = Session {
             username: username.to_string(),
             expires_at: SystemTime::now() + self.session_ttl,
+            recheck_at: Some(Instant::now() + MEMBERSHIP_TRUST),
         };
 
         let mut map = self.sessions.write().unwrap();
@@ -290,6 +291,23 @@ impl AuthManager {
                 None
             }
             None => None,
+        }
+    }
+
+    /// The user of this session, when the admin membership must be looked up
+    /// before the session may change anything.
+    pub fn membership_due(&self, token: &str) -> Option<String> {
+        let map = self.sessions.read().unwrap();
+        let session = map.get(&token_hash(token))?;
+        let due = session.recheck_at.is_none_or(|at| at <= Instant::now());
+        (due && session.username != "localhost").then(|| session.username.clone())
+    }
+
+    /// Records a lookup: `answered` is false when the directory gave none.
+    pub fn membership_checked(&self, token: &str, answered: bool) {
+        let wait = if answered { MEMBERSHIP_TRUST } else { MEMBERSHIP_RETRY };
+        if let Some(session) = self.sessions.write().unwrap().get_mut(&token_hash(token)) {
+            session.recheck_at = Some(Instant::now() + wait);
         }
     }
 
@@ -337,7 +355,7 @@ fn hash_password(salt: &[u8], pw: &[u8]) -> [u8; 32] {
     current.into()
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
@@ -367,6 +385,7 @@ fn from_hex_digit(c: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn sessions_survive_a_new_manager_and_store_only_hashes() {

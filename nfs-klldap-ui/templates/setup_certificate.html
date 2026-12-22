@@ -22,7 +22,7 @@
 {% if certificate.needs_authority %}
 <div class="alert alert-warning">
     <label for="certificate_pem">
-        KLLDAP's certificate was issued by an authority this server does not know. Paste that authority's certificate here.
+        KLLDAP's certificate was issued by an authority this server does not know. Paste that authority's certificate here. Get it from whoever set up KLLDAP (the CA that signed KLLDAP's certificate).
     </label>
     <textarea id="certificate_pem" name="certificate_pem" rows="5" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"
               style="width:100%; box-sizing:border-box; margin-top:0.5rem; font-family:monospace;">{{ certificate.pasted }}</textarea>

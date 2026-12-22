@@ -825,12 +825,16 @@ ldap_default_authtok = "sekret"
 "#
     }
 
-    struct TestPersistentEnv;
+    struct TestPersistentEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
 
     impl TestPersistentEnv {
         fn set() -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = LOCK.lock().unwrap_or_else(|p| p.into_inner());
             std::env::set_var("NFS_KLLDAP_TEST_PERSISTENT", "1");
-            Self
+            Self { _lock: lock }
         }
     }
 

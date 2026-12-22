@@ -567,11 +567,16 @@ mod tests {
     fn private_ca_is_offered_as_its_root_then_trusted() {
         let [root, inter, leaf] = chain();
         let sent = [leaf, inter, root.clone()];
-        let ServerTrust::NeedsConfirmation { anchor, is_server_cert, .. } = judge(&[], &sent, HOST)
+        let ServerTrust::NeedsConfirmation {
+            anchor,
+            sha256,
+            is_server_cert,
+        } = judge(&[], &sent, HOST)
         else {
             panic!("the root should be offered");
         };
         assert_eq!(anchor, root);
+        assert_eq!(sha256, fingerprint_sha256(&root));
         assert!(!is_server_cert);
         // Once stored, the server no longer has to send its root.
         assert_eq!(judge(&[root], &sent[..2], HOST), ServerTrust::Trusted);
@@ -633,6 +638,14 @@ mod tests {
             assert_eq!(
                 judge(std::slice::from_ref(&old), std::slice::from_ref(&old), HOST),
                 ServerTrust::Refused(CertRefusal::Expired)
+            );
+            let mut future = params(HOST, marked_as_ca);
+            future.not_before = rcgen::date_time_ymd(2099, 1, 1);
+            future.not_after = rcgen::date_time_ymd(2100, 1, 1);
+            let future = self_signed(future);
+            assert_eq!(
+                judge(std::slice::from_ref(&future), std::slice::from_ref(&future), HOST),
+                ServerTrust::Refused(CertRefusal::NotYetValid)
             );
         }
     }

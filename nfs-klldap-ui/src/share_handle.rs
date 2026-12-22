@@ -24,7 +24,25 @@ pub(crate) struct ShareHandle {
     file: File,
 }
 
+#[cfg(test)]
+thread_local! {
+    static LIVE_HANDLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Drop for ShareHandle {
+    fn drop(&mut self) {
+        LIVE_HANDLES.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
 impl ShareHandle {
+    fn from_file(file: File) -> Self {
+        #[cfg(test)]
+        LIVE_HANDLES.with(|c| c.set(c.get() + 1));
+        Self { file }
+    }
+
     // O_PATH names the object without opening its contents: no read permission
     // is needed, and a pipe or device is never activated.
     fn open(path: &Path, extra: OFlag) -> io::Result<Self> {
@@ -32,7 +50,7 @@ impl ShareHandle {
             .read(true)
             .custom_flags((OFlag::O_PATH | extra).bits())
             .open(path)?;
-        Ok(Self { file })
+        Ok(Self::from_file(file))
     }
 
     /// The share's own folder. Its path comes from the setup file, so links in
@@ -87,7 +105,7 @@ impl ShareHandle {
     }
 
     fn duplicate(&self) -> io::Result<Self> {
-        Ok(Self { file: self.file.try_clone()? })
+        Ok(Self::from_file(self.file.try_clone()?))
     }
 
     /// A path that always leads to this open object, for system calls and for
@@ -303,9 +321,6 @@ mod tests {
         assert_eq!(collect(&root, Path::new("/s"), 1).0.len(), 2);
     }
 
-    // Measures absolute fd numbers, which other tests inflate when run in
-    // parallel; run it alone: `cargo test -- --ignored --test-threads=1`.
-    #[ignore = "fd-number based; run with --test-threads=1"]
     #[test]
     fn walk_of_a_deep_tree_keeps_few_handles_open() {
         let (_tmp, share, _other) = tree();
@@ -315,19 +330,21 @@ mod tests {
         }
         std::fs::create_dir_all(&dir).unwrap();
         let root = ShareHandle::share_root(&share).unwrap();
-        // Baseline captured right before the walk, so the bound tracks the fd
-        // level under whatever other tests are running now (shared process).
-        let baseline = std::fs::File::open("/dev/null").unwrap().as_raw_fd();
-        let mut highest = 0;
+        let mut peak_handles = 0usize;
         walk(&root, Path::new("/s"), usize::MAX, &mut |step| {
-            if let Walked::Entry(e) = step {
-                highest = highest.max(e.handle.file.as_raw_fd());
+            if let Walked::Entry(_) = step {
+                let live = LIVE_HANDLES.with(|c| c.get());
+                peak_handles = peak_handles.max(live);
             }
             ControlFlow::Continue(())
         });
-        // The walker keeps only a few handles open at once, so the highest fd
-        // stays near the baseline regardless of tree depth.
-        assert!(highest < baseline + 50, "highest handle {highest} (baseline {baseline})");
+        drop(root);
+        // The walker keeps only O(1) handles open at once regardless of depth.
+        assert!(
+            peak_handles <= 8,
+            "deep tree walk kept too many live handles open: {peak_handles}"
+        );
+        assert_eq!(LIVE_HANDLES.with(|c| c.get()), 0, "all handles closed after walk");
     }
 
     #[test]

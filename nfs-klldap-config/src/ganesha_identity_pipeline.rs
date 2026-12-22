@@ -241,9 +241,48 @@ fn run_idhelper_grps(idh: &str, principal: &str, nss_passwd: &Path, nss_group: &
     let _ = cmd.output();
 }
 
+/// Minimal RAII 0700 temp directory for pipeline probes (avoids pulling
+/// `tempfile`/`getrandom` into release binaries).
+struct ScopedTempDir(std::path::PathBuf);
+
+impl ScopedTempDir {
+    fn create() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        for _ in 0..32 {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("nfs-klldap-idpipe-{pid}-{n}"));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted temp dir attempts",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Tempdir-isolated pipeline: idhelper grps → temp nss files → nss_wrapper co.
 pub fn run_identity_pipeline(principals: &IdentityPrincipals, idh: &str) -> (bool, String) {
-    let td = match tempfile::tempdir() {
+    let td = match ScopedTempDir::create() {
         Ok(t) => t,
         Err(e) => return (false, format!("identity-pipeline:fail:init:{e}")),
     };

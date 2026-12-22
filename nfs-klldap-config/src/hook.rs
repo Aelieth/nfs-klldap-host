@@ -2,22 +2,8 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
 
 use crate::{ConfigError, NfsKlldapConfig};
-
-/// Default per-share ceiling for post_generate_hook so a hung hook cannot park
-/// PID 1 forever (#28). Override via `NFS_KLLDAP_POST_GENERATE_HOOK_TIMEOUT_SECS`.
-const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 120;
-
-fn hook_timeout() -> Duration {
-    let secs = std::env::var("NFS_KLLDAP_POST_GENERATE_HOOK_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .unwrap_or(DEFAULT_HOOK_TIMEOUT_SECS);
-    Duration::from_secs(secs)
-}
 
 /// Returns the hook path from [ganesha] post_generate_hook or env override.
 pub fn effective_post_generate_hook(cfg: &NfsKlldapConfig) -> Option<String> {
@@ -66,7 +52,7 @@ pub fn run_post_generate_hooks(cfg: &NfsKlldapConfig) -> Result<(), ConfigError>
     }
 
     for share in &cfg.shares {
-        run_hook_for_share(hook_path, cfg, share)?;
+        run_hook_for_share(hook_path, cfg, share, crate::shutdown_requested)?;
     }
     Ok(())
 }
@@ -75,6 +61,7 @@ fn run_hook_for_share(
     hook_path: &Path,
     cfg: &NfsKlldapConfig,
     share: &crate::Share,
+    should_stop: impl Fn() -> bool,
 ) -> Result<(), ConfigError> {
     // serve_path = container_path (Ganesha EXPORT Path=). source_path defaults to the
     // serve path (no staging); when set distinctly, the hook stages source -> serve.
@@ -104,9 +91,17 @@ fn run_hook_for_share(
         .env("PSEUDO_PATH", &pseudo)
         .env("EXPORT_PATH", &pseudo);
 
-    // Run with wall-clock ceiling + process-group kill (#28) and concurrent
-    // stdout/stderr draining so a hung or chatty hook never parks PID 1.
-    let output = crate::proc_run::run_with_timeout(&mut cmd, hook_timeout()).map_err(|e| {
+    // Wait as long as the hook needs (a staging copy of a large share can take
+    // many minutes), but check for shutdown every tick so `docker stop` ends
+    // the hook's process group cleanly, and log a plain progress line each minute.
+    let share_name = share.name.as_str();
+    let output = crate::proc_run::run_until_stop(&mut cmd, should_stop, |elapsed| {
+        let mins = (elapsed.as_secs() / 60).max(1);
+        eprintln!(
+            "INFO [nfs-klldap-config] post_generate_hook for share '{share_name}' is still running ({mins}m); shares will start after it finishes"
+        );
+    })
+    .map_err(|e| {
         ConfigError::Validation(format!(
             "post_generate_hook {} failed for share '{}': {e}",
             hook_path.display(),
@@ -241,22 +236,32 @@ mod tests {
     }
 
     #[test]
-    fn hung_hook_is_killed_at_timeout() {
-        let _lock = crate::ENV_TEST_LOCK.lock().unwrap();
-        std::env::remove_var("NFS_KLLDAP_POST_GENERATE_HOOK");
-        std::env::set_var("NFS_KLLDAP_POST_GENERATE_HOOK_TIMEOUT_SECS", "1");
+    fn long_hook_is_ended_on_shutdown_request() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
         let tmp = tempfile::tempdir().unwrap();
-        let hook = tmp.path().join("hang.sh");
+        let hook = tmp.path().join("slow.sh");
         std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let mut cfg = cfg_with_share(None);
-        cfg.ganesha.post_generate_hook = Some(hook.display().to_string());
-        let err = run_post_generate_hooks(&cfg).expect_err("hung hook must time out");
-        std::env::remove_var("NFS_KLLDAP_POST_GENERATE_HOOK_TIMEOUT_SECS");
-        assert!(err.to_string().contains("ceiling"), "{err}");
+        let cfg = cfg_with_share(None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_trigger = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stop_trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let err = run_hook_for_share(&hook, &cfg, &cfg.shares[0], || {
+            stop.load(Ordering::Relaxed)
+        })
+        .expect_err("shutdown request must end the hook");
+        assert!(err.to_string().contains("shutdown"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "ended promptly");
     }
 }

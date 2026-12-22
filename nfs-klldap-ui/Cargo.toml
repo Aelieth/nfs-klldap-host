@@ -42,7 +42,6 @@ axum = { workspace = true }
 # ring CryptoProvider is installed at startup in main.rs.
 axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { workspace = true }
-rustls-pemfile = "2.2"
 rcgen = { version = "0.14", features = ["pem"] }
 askama = { workspace = true }
 

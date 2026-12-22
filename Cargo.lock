@@ -893,7 +893,6 @@ dependencies = [
  "rand",
  "rcgen",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2",

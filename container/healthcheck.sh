@@ -59,11 +59,8 @@ case "${HOST_NFS_RAW,,}" in
     *)             HOST_NFS_MODE=0 ;;
 esac
 
-# Resolve configured WebUI TCP port (env overrides [webui] bind; default 9630).
+# Resolve configured WebUI TCP port from NFS_KLLDAP_WEBUI_BIND (default 9630).
 WEBUI_BIND_RAW="${NFS_KLLDAP_WEBUI_BIND:-}"
-if [ -z "$WEBUI_BIND_RAW" ]; then
-    WEBUI_BIND_RAW="$(toml_section_value webui bind)"
-fi
 WEBUI_PORT="${WEBUI_BIND_RAW##*:}"
 if ! [[ "$WEBUI_PORT" =~ ^[0-9]+$ ]] || [ "$WEBUI_PORT" -lt 1 ] || [ "$WEBUI_PORT" -gt 65535 ]; then
     WEBUI_PORT="9630"

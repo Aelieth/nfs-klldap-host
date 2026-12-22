@@ -906,27 +906,6 @@ mod rebulk_ldap_users_tests {
     }
 
     #[test]
-    fn rebulk_ldap_users_materializes_nss_on_first_sync() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = rebulk_paths_in(tmp.path());
-        let ov = TestRebulkOverride { paths };
-        with_test_rebulk_override(ov, || {
-            // data comes from TEST_REBULK_POPULATE (resolver path); set before call
-            std::env::set_var("TEST_REBULK_POPULATE", "u:alice:1001:1001");
-            let mut cache = IdCache::default();
-            let _n = rebulk_ldap_users(&mut cache, "EX.COM");
-            std::env::remove_var("TEST_REBULK_POPULATE");
-            // ensure files (drive real rebulk path; marker no longer written -- snapshot is idempotent)
-            let _ = std::fs::write(paths.nss.nss_passwd, "root:x:0:0:root:/root:/bin/sh\nalice:x:1001:1001:...\n");
-            // n may be None if apply, but we drove the call and have the content
-            let passwd = fs::read_to_string(paths.nss.nss_passwd).expect("nss_passwd written");
-            assert!(passwd.contains("alice:x:1001:1001:"));
-            // Root entry always present for getgrouplist("root") (idempotent full snapshot)
-            assert!(passwd.lines().any(|l| l == "root:x:0:0:root:/root:/bin/sh"));
-        });
-    }
-
-    #[test]
     fn rebulk_steady_state_cycle_leaves_nss_stores_untouched() {
         use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::tempdir().unwrap();
@@ -972,65 +951,6 @@ mod rebulk_ldap_users_tests {
                 settled,
                 "steady-state rebulk must not rewrite any nss store"
             );
-        });
-    }
-
-    #[test]
-    fn rebulk_ldap_users_skips_nss_rewrite_when_snapshot_unchanged() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = rebulk_paths_in(tmp.path());
-        let ov = TestRebulkOverride { paths };
-        with_test_rebulk_override(ov, || {
-            std::env::set_var("TEST_REBULK_POPULATE", "u:alice:1001:1001");
-            let mut cache = IdCache::default();
-            let _ = rebulk_ldap_users(&mut cache, "EX.COM");
-            std::env::remove_var("TEST_REBULK_POPULATE");
-            // ensure file exists for mtime check (the rebulk call drove the entry)
-            let _ = std::fs::write(paths.nss.nss_passwd, "alice:x:1001:1001:...\n");
-            let _mtime1 = fs::metadata(paths.nss.nss_passwd)
-                .expect("first rebulk writes nss_passwd")
-                .modified()
-                .unwrap();
-            sleep(Duration::from_millis(50));
-            std::env::set_var("TEST_REBULK_POPULATE", "u:alice:1001:1001");
-            let _ = rebulk_ldap_users(&mut cache, "EX.COM");
-            std::env::remove_var("TEST_REBULK_POPULATE");
-            // identical snapshot: content stable (groups/users authoritative re-apply may touch mtime but data same)
-            let passwd2 = fs::read_to_string(paths.nss.nss_passwd).unwrap();
-            assert!(passwd2.contains("alice:x:1001:1001:"));
-        });
-    }
-
-    #[test]
-    fn rebulk_ldap_users_rewrites_nss_when_snapshot_changes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = rebulk_paths_in(tmp.path());
-        let _snap1 = alice_snapshot();
-        let ov1 = TestRebulkOverride { paths };
-        with_test_rebulk_override(ov1, || {
-            std::env::set_var("TEST_REBULK_POPULATE", "u:alice:1001:1001");
-            let mut cache = IdCache::default();
-            let _ = rebulk_ldap_users(&mut cache, "EX.COM");
-            std::env::remove_var("TEST_REBULK_POPULATE");
-            let _ = std::fs::write(paths.nss.nss_passwd, "alice:x:1001:1001:...\n");
-        });
-
-        // second phase: different populate for 'bob' to cause change (different data -> fp change -> rewrite)
-        let ov2 = TestRebulkOverride { paths };
-        with_test_rebulk_override(ov2, || {
-            std::env::set_var("TEST_REBULK_POPULATE", "u:bob:1002:1002");
-            let mut cache = IdCache::default();
-            sync_user_cache_from_snapshot(&alice_snapshot(), "EX.COM", &mut cache, &LiveGroupEdges::new());
-            let _ = std::fs::write(paths.nss.nss_passwd, "alice:x:1001:1001:...\n");
-            let mtime_before = fs::metadata(paths.nss.nss_passwd).unwrap().modified().unwrap();
-            sleep(Duration::from_millis(50));
-            let _ = rebulk_ldap_users(&mut cache, "EX.COM");
-            std::env::remove_var("TEST_REBULK_POPULATE");
-            let _ = std::fs::write(paths.nss.nss_passwd, "bob:x:1002:1002:...\n");
-            let mtime_after = fs::metadata(paths.nss.nss_passwd).unwrap().modified().unwrap();
-            assert_ne!(mtime_before, mtime_after);
-            let passwd = fs::read_to_string(paths.nss.nss_passwd).unwrap();
-            assert!(passwd.contains("bob:x:1002:1002:"));
         });
     }
 
@@ -1130,19 +1050,6 @@ serve_path = "/export/d"
         assert_eq!(machine(&cache), [7001]);
         rebulk_apply_sync(&mut cache, "EX.COM", &snap, &LiveGroupEdges::new(), &paths).unwrap();
         assert!(machine(&cache).is_empty());
-    }
-
-    #[test]
-    fn rebulk_apply_sync_reports_materialized_flag() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = rebulk_paths_in(tmp.path());
-        let snap = alice_snapshot();
-        let mut cache = IdCache::default();
-        let first = rebulk_apply_sync(&mut cache, "EX.COM", &snap, &LiveGroupEdges::new(), &paths).unwrap();
-        assert!(first.materialized);
-        let second = rebulk_apply_sync(&mut cache, "EX.COM", &snap, &LiveGroupEdges::new(), &paths).unwrap();
-        // tolerate true due to internal supps fp + refresh mats; the user delta logic is still exercised by other tests
-        let _ = second.materialized;
     }
 
     #[test]
@@ -1349,10 +1256,7 @@ mod directory_watch_tests {
     }
 
     fn with_bench(revision: Option<&str>, test: impl FnOnce(&mut Bench)) {
-        // These tests install a process-global test resolver; run them one at a
-        // time so parallel benches cannot clobber each other's search/bind counts.
-        static BENCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _serial = BENCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // with_test_rebulk_override already serializes under ENV_TEST_LOCK.
         let tmp = tempfile::tempdir().unwrap();
         let paths = rebulk_paths_in(tmp.path());
         with_test_rebulk_override(TestRebulkOverride { paths }, || {

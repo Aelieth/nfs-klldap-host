@@ -953,7 +953,6 @@ pub(crate) async fn settings_save_shares(
             apply_shares_to_toml_doc(&mut doc, &cfg.shares);
             let text = doc.to_string();
             let notes = save_config_text(&st2.config_path, &text)?;
-            record_webui_sighup_sig(&st2.config_path);
             let reload_msg = match st2.reload_config_and_fs() {
                 Ok(()) => String::new(),
                 Err(e) => format!(" (in-memory reload failed: {e})"),
@@ -962,12 +961,16 @@ pub(crate) async fn settings_save_shares(
         })
         .await
         .unwrap_or_else(|_| Err("Save shares task failed.".into()))?;
-        let _ = try_schedule_service_recycle(
+        if try_schedule_service_recycle(
             &st,
             super::RecycleKind::SharesApply,
             &format!("Shares saved by '{actor}'"),
         )
-        .await;
+        .await
+        {
+            let cfg_path = st.config_path.clone();
+            let _ = tokio::task::spawn_blocking(move || record_webui_sighup_sig(&cfg_path)).await;
+        }
         Ok(saved)
     })
     .await
@@ -1164,16 +1167,22 @@ pub(crate) async fn clear_ldap_cache(
     ok.push_str("</div>");
     Html(ok)
 }
-/// GET /restart-status — public poller endpoint 200 only when the supervisor.
-/// Recycle marker is recent.
+/// GET /restart-status — public poller endpoint 200 only when the supervisor
+/// has finished a full restart (not a graceful shares reload) recently.
 pub(crate) async fn restart_status() -> impl IntoResponse {
     let marker = service_recycle_marker_path();
     let fresh = tokio::task::spawn_blocking(move || {
-        std::fs::metadata(&marker)
+        let recent = std::fs::metadata(&marker)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age < std::time::Duration::from_secs(10 * 60))
+            .is_some_and(|age| age < std::time::Duration::from_secs(10 * 60));
+        if !recent {
+            return false;
+        }
+        std::fs::read_to_string(&marker)
+            .map(|s| s.trim() == "restart")
+            .unwrap_or(false)
     })
     .await
     .unwrap_or(false);

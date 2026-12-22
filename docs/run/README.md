@@ -151,7 +151,7 @@ Use this if the Docker host runs NFS itself. The container gives you the WebUI a
 ```yaml
 volumes:
   - /etc/ganesha:/etc/ganesha:rw   # the host's server reads these files; its SELinux label is host-managed (no :z)
-  - /media/SSD-01:/export:rw,z
+  - /srv/nfs:/export:rw,z
   - ./config:/config:rw,z
   - ./secrets/krb5.keytab:/etc/krb5.keytab:ro
 environment:

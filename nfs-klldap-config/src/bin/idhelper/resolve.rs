@@ -453,13 +453,24 @@ fn load_resolver_from_config() -> Option<(IdLdapResolver, String, String)> {
         return Some((r, "dn".into(), "pw".into()));
     }
     let path = std::env::var("NFS_CONFIG").unwrap_or_else(|_| "/config/nfs-klldap.conf".to_string());
-    let cfg = NfsKlldapConfig::load(std::path::Path::new(&path)).ok()?;
-    if cfg.standalone
+    let mut cfg = NfsKlldapConfig::load_lenient(std::path::Path::new(&path)).ok()?;
+    let effective_standalone = match std::env::var("NFS_KLLDAP_EFFECTIVE_STANDALONE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("1") => true,
+        Some("0") => false,
+        _ => cfg.standalone,
+    };
+    cfg.standalone = effective_standalone;
+    if effective_standalone
         || cfg.sssd.ldap_default_bind_dn.trim().is_empty()
         || cfg.sssd.ldap_default_authtok.trim().is_empty()
     {
         return None;
     }
+    cfg.validate_and_derive().ok()?;
     let resolver = from_sssd_section(&cfg.ldap_uri, &cfg.sssd, &cfg.effective_realm());
     Some((resolver, cfg.sssd.ldap_default_bind_dn.clone(), cfg.sssd.ldap_default_authtok.clone()))
 }

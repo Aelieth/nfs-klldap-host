@@ -45,6 +45,11 @@ impl SignInError {
             Self::Unreachable(_) => "KLLDAP cannot be reached. Check that KLLDAP is running. If \
                 it is, sign in as localhost and check ldap_uri in System Settings."
                 .into(),
+            Self::CertificateRefused(CertRefusal::Other(_)) => {
+                "KLLDAP's certificate could not be checked. The container's log has the reason. \
+                 Until that is done, only localhost can sign in."
+                    .into()
+            }
             Self::CertificateRefused(refusal) => format!(
                 "{} Until that is done, only localhost can sign in.",
                 certificate_problem_text(refusal)
@@ -483,6 +488,7 @@ mod tests {
     fn messages_keep_the_technical_detail_for_the_log() {
         for error in [
             SignInError::Unreachable("DETAIL".into()),
+            SignInError::CertificateRefused(CertRefusal::Other("DETAIL".into())),
             SignInError::ServiceAccountRefused("DETAIL".into()),
             SignInError::ServiceAccountCannotSearch("DETAIL".into()),
             SignInError::Refused("DETAIL".into()),

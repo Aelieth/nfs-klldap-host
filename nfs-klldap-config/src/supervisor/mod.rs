@@ -739,7 +739,7 @@ while :; do :; done
                         // redirects to /login the moment the marker appears, so
                         // touching it earlier sends the user to the old, about-
                         // to-be-killed process (handle_sighup orders it the same).
-                        self.touch_recycle_marker();
+                        self.touch_recycle_marker("restart");
                         if readiness_ok {
                             self.log_info("Container is ready.");
                         } else {
@@ -777,7 +777,8 @@ while :; do :; done
         // A cold HUP has nothing running to reload gracefully: fall back to the
         // full plan so an external HUP racing bring-up still starts every
         // service (the pre-scoped-plan behavior).
-        let plan = if self.services_started {
+        let was_started = self.services_started;
+        let plan = if was_started {
             plan_from_changes(
                 changes.exports_changed,
                 changes.identity_changed,
@@ -794,7 +795,7 @@ while :; do :; done
         if changes.avahi_changed && !plan.restart_avahi {
             self.reload_avahi_services();
         }
-        self.finish_recycle();
+        self.finish_recycle(if was_started { "reload" } else { "restart" });
         Ok(())
     }
 
@@ -811,7 +812,7 @@ while :; do :; done
         self.regenerate_and_diff(false)?;
         let plan = plan_full_recycle(self.env.host_nfs_mode);
         self.execute_recycle_plan(plan);
-        self.finish_recycle();
+        self.finish_recycle("restart");
         Ok(())
     }
 
@@ -913,17 +914,17 @@ while :; do :; done
 
     /// Shared recycle epilogue: completion log (greped by tests and operators),
     /// first-recycle bootstrap, and the marker the restarting page polls.
-    fn finish_recycle(&mut self) {
+    fn finish_recycle(&mut self, kind: &str) {
         self.log_info("Services recycled after config apply.");
         if !self.services_started {
             self.services_started = true;
             let _ = services::start_watcher(self);
         }
-        self.touch_recycle_marker();
+        self.touch_recycle_marker(kind);
     }
 
-    /// Signals the WebUI poller when core services are up.
-    fn touch_recycle_marker(&self) {
+    /// Signals the WebUI poller ("reload" for SIGHUP, "restart" for full restart).
+    fn touch_recycle_marker(&self, kind: &str) {
         if let Ok(mut f) = OpenOptions::new()
             .write(true)
             .create(true)
@@ -931,7 +932,7 @@ while :; do :; done
             .open(env::recycle_marker_path())
         {
             use std::io::Write;
-            let _ = writeln!(f, "ok");
+            let _ = writeln!(f, "{kind}");
         }
     }
 
@@ -1406,6 +1407,9 @@ while :; do :; done
     /// Keeps the WebUI up when the services can't start, because that is where
     /// the cause gets fixed.
     fn services_did_not_start(&mut self, why: &str) {
+        if shutdown_requested() {
+            return;
+        }
         self.log_error(&format!(
             "The services could not start: {why}. The lines above say more. The WebUI stays \
              open. Fix the setup there; the services start by themselves after the next save."
@@ -1416,7 +1420,7 @@ while :; do :; done
             if let Err(e) = self.start_webui() {
                 self.log_error(&format!("The WebUI could not start: {e}"));
             }
-            self.touch_recycle_marker();
+            self.touch_recycle_marker("restart");
         }
     }
 
@@ -1848,6 +1852,10 @@ while :; do :; done
         self.log_info("Starting nfs-klldap-idhelper...");
         let mut cmd = Command::new(&self.env.idhelper_bin);
         cmd.arg("daemon")
+            .env(
+                "NFS_KLLDAP_EFFECTIVE_STANDALONE",
+                if self.standalone() { "1" } else { "0" },
+            )
             .env("NSS_EXTRAUSERS_PASSWD", &self.env.extrausers_passwd)
             .env("NSS_EXTRAUSERS_GROUP", &self.env.extrausers_group);
         match OpenOptions::new()

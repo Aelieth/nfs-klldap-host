@@ -529,9 +529,7 @@ pub(crate) async fn create_share(
                 let st2 = st.clone();
                 let group_owned = group.clone();
                 tokio::task::spawn_blocking(move || {
-                    let made = create(&st2.config_path, &mountinfo(&st2), gid, &group_owned, &host_folder)?;
-                    record_webui_sighup_sig(&st2.config_path);
-                    Ok(made)
+                    create(&st2.config_path, &mountinfo(&st2), gid, &group_owned, &host_folder)
                 })
                 .await
                 .unwrap_or_else(|_| Err("Something went wrong creating the share.".into()))
@@ -551,7 +549,10 @@ pub(crate) async fn create_share(
             message = format!("{message} (in-memory reload failed: {e})");
         }
         let log = format!("Share '{}' created from a group", made.name);
-        let _ = try_schedule_service_recycle(&st, super::RecycleKind::SharesApply, &log).await;
+        if try_schedule_service_recycle(&st, super::RecycleKind::SharesApply, &log).await {
+            let cfg_path = st.config_path.clone();
+            let _ = tokio::task::spawn_blocking(move || record_webui_sighup_sig(&cfg_path)).await;
+        }
         Ok::<_, String>((made.name, message))
     })
     .await

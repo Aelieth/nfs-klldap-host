@@ -284,9 +284,11 @@ fn print_share_probe_line(cfg: &NfsKlldapConfig, s: &Share, dry_run: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn effective_standalone_override_keeps_running_directory_mode_and_strips_sys() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let conf = tmp.path().join("nfs-klldap.conf");
         std::fs::write(
@@ -310,5 +312,30 @@ security = "sys"
         assert!(!cfg.standalone, "running directory mode must win before validate_and_derive");
         assert!(cfg.shares[0].security.is_none(), "security=sys must be cleared under running directory mode");
         assert_eq!(cfg.nfsv4_domain(), "TEST.EXAMPLE");
+    }
+
+    #[test]
+    fn effective_standalone_override_keeps_running_standalone_mode_when_file_turns_klldap_on() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let conf = tmp.path().join("nfs-klldap.conf");
+        std::fs::write(
+            &conf,
+            r#"standalone = false
+ldap_uri = "ldaps://klldap.test.example:6360"
+[sssd]
+ldap_default_bind_dn = "uid=svc,ou=people,dc=test,dc=example"
+ldap_default_authtok = "sekret"
+[[shares]]
+name = "data"
+host_path = "/srv/data"
+container_path = "/export/data"
+"#,
+        )
+        .unwrap();
+        std::env::set_var("NFS_KLLDAP_EFFECTIVE_STANDALONE", "1");
+        let cfg = load_config_for_generate(&conf).expect("loads under running standalone mode");
+        std::env::remove_var("NFS_KLLDAP_EFFECTIVE_STANDALONE");
+        assert!(cfg.standalone, "running standalone mode must stay active until full restart");
     }
 }

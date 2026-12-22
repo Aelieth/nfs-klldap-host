@@ -5,8 +5,7 @@ use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 
 use rcgen::{CertificateParams, DistinguishedName, DnType};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls_pemfile::Item;
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use thiserror::Error;
 
 pub(crate) const DEFAULT_CERT_PATH: &str = "/var/lib/nfs-klldap/webui-certs/webui.crt";
@@ -265,32 +264,18 @@ fn generate_self_signed(hostname: &str, sans: &[String]) -> Result<(String, Stri
 
 /// Validates PEM material the same way axum-server loads it at serve time.
 fn tls_material_valid(cert_pem: &str, key_pem: &str) -> bool {
-    let certs: Vec<Vec<u8>> = match rustls_pemfile::certs(&mut cert_pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(certs) if !certs.is_empty() => certs.into_iter().map(|c| c.to_vec()).collect(),
-        _ => return false,
-    };
-
-    let mut key_vec: Vec<Vec<u8>> = rustls_pemfile::read_all(&mut key_pem.as_bytes())
-        .filter_map(|item| match item.ok()? {
-            Item::Sec1Key(key) => Some(key.secret_sec1_der().to_vec()),
-            Item::Pkcs1Key(key) => Some(key.secret_pkcs1_der().to_vec()),
-            Item::Pkcs8Key(key) => Some(key.secret_pkcs8_der().to_vec()),
-            _ => None,
-        })
-        .collect();
-
-    if key_vec.len() != 1 {
-        return false;
-    }
-
     let cert_chain: Vec<CertificateDer<'static>> =
-        certs.into_iter().map(CertificateDer::from).collect();
-    let key = match PrivateKeyDer::try_from(key_vec.pop().unwrap()) {
-        Ok(k) => k,
-        Err(_) => return false,
-    };
+        match CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>() {
+            Ok(certs) if !certs.is_empty() => certs,
+            _ => return false,
+        };
+
+    let keys: Vec<PrivateKeyDer<'static>> =
+        match PrivateKeyDer::pem_slice_iter(key_pem.as_bytes()).collect::<Result<Vec<_>, _>>() {
+            Ok(keys) if keys.len() == 1 => keys,
+            _ => return false,
+        };
+    let key = keys.into_iter().next().unwrap();
 
     rustls::ServerConfig::builder()
         .with_no_client_auth()

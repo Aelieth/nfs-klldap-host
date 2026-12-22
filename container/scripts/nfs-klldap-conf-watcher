@@ -11,7 +11,6 @@ CONFIG_DIR="$(dirname "$CONFIG_PATH")"
 CONFIG_BASE="$(basename "$CONFIG_PATH")"
 DEBOUNCE="${WATCHER_DEBOUNCE_SECONDS:-2}"
 CONFIG_BIN="/usr/local/bin/nfs-klldap-config"
-RECYCLE_MARKER="${NFS_KLLDAP_RECYCLE_MARKER:-/var/run/nfs-klldap/last_recycle}"
 WEBUI_SIG_FILE="${NFS_KLLDAP_WEBUI_SIGHUP_SIG:-/var/run/nfs-klldap/webui_sighup_sig}"
 SUPERVISOR_PID="${NFS_KLLDAP_SUPERVISOR_PID:-1}"
 
@@ -62,11 +61,6 @@ while true; do
         if [ -n "$CUR_SIG" ] && [ -f "$WEBUI_SIG_FILE" ] && [ "$(cat "$WEBUI_SIG_FILE" 2>/dev/null || true)" = "$CUR_SIG" ]; then
             LAST_SIGNALED_SIG="$CUR_SIG"
             log "WebUI already scheduled SIGHUP for this save; skipping duplicate"
-            continue
-        fi
-        if [ -f "$RECYCLE_MARKER" ] && [ -f "$CONFIG_PATH" ] && [ "$RECYCLE_MARKER" -nt "$CONFIG_PATH" ]; then
-            LAST_SIGNALED_SIG="$CUR_SIG"
-            log "Supervisor already recycled after this save; skipping duplicate SIGHUP"
             continue
         fi
 
